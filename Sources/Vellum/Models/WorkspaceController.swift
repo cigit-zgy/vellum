@@ -7,8 +7,8 @@ public enum WorkspacePane: Equatable {
     case right
 }
 
-/// Manages PDF Expert-style document tabs inside a window PLUS optional side-by-side Split View
-/// so two PDFs (or two sections of the same PDF) can be compared simultaneously.
+/// Manages PDF Expert-style document tabs inside a window (reorderable + detachable into new windows)
+/// PLUS side-by-side Split View for comparing the same PDF or two different PDFs.
 @MainActor
 public final class WorkspaceController: ObservableObject {
     @Published public var tabs: [ReaderState]
@@ -16,8 +16,8 @@ public final class WorkspaceController: ObservableObject {
     @Published public var splitState: ReaderState? = nil
     @Published public var activePane: WorkspacePane = .left
 
-    public init() {
-        let initial = ReaderState()
+    public init(initialState: ReaderState? = nil) {
+        let initial = initialState ?? ReaderState()
         self.tabs = [initial]
         self.activeTabID = initial.windowID
     }
@@ -40,7 +40,6 @@ public final class WorkspaceController: ObservableObject {
     public func openURL(_ url: URL) {
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath().path
 
-        // If already open in a left tab, focus it
         if let existing = tabs.first(where: {
             $0.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == canonical
         }) {
@@ -49,14 +48,12 @@ public final class WorkspaceController: ObservableObject {
             return
         }
 
-        // Reuse an empty active tab if present
         if activeLeftTab.document == nil {
             activeLeftTab.openFile(url)
             activePane = .left
             return
         }
 
-        // Open as a new PDF Expert tab inside this window
         let newTab = ReaderState(initialURL: url)
         tabs.append(newTab)
         activeTabID = newTab.windowID
@@ -75,7 +72,6 @@ public final class WorkspaceController: ObservableObject {
         tabs[idx].saveCurrentPosition(immediate: true)
 
         if tabs.count == 1 {
-            // Reset last tab to clean empty welcome screen
             let fresh = ReaderState()
             tabs = [fresh]
             activeTabID = fresh.windowID
@@ -90,6 +86,30 @@ public final class WorkspaceController: ObservableObject {
         }
     }
 
+    /// Reorders tabs cleanly when dragging left/right across the Preview tab bar.
+    public func moveTab(id: UUID, toIndex targetIndex: Int) {
+        guard let fromIndex = tabs.firstIndex(where: { $0.windowID == id }) else { return }
+        let clamped = max(0, min(tabs.count - 1, targetIndex))
+        guard fromIndex != clamped else { return }
+        let tab = tabs.remove(at: fromIndex)
+        tabs.insert(tab, at: clamped)
+    }
+
+    /// Detaches a tab out of this window into its own brand-new independent Vellum window,
+    /// preserving the exact ReaderState (page, zoom, annotations, scroll position) seamlessly.
+    public func detachTabToNewWindow(_ id: UUID) {
+        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.windowID == id }) else { return }
+        let detached = tabs.remove(at: idx)
+        detached.saveCurrentPosition(immediate: true)
+        if activeTabID == id {
+            let nextIdx = max(0, min(tabs.count - 1, idx - 1))
+            activeTabID = tabs[nextIdx].windowID
+        }
+        WindowRouter.shared.openDetachedTab(detached)
+    }
+
+    /// Toggles PDF Expert-style side-by-side Split View (defaults to opening the SAME PDF on both sides
+    /// with independent scrolling/zooming/thumbnails for instant cross-section comparison).
     public func toggleSplitView(referenceTab: ReaderState? = nil) {
         if let existing = splitState {
             existing.saveCurrentPosition(immediate: true)

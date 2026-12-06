@@ -1,7 +1,10 @@
 import SwiftUI
 
-/// PDF Expert-style floating Liquid Glass popover shown immediately after selecting text.
-/// Supports background Highlight, Underline, Strikethrough, 5K soft 6-color swatches, and quick Note.
+/// PDF Expert-style floating annotation bar shown immediately after selecting text:
+/// - 1-click Highlight (any of the 6 Claude dark color dots)
+/// - 1-click Underline (immediately applies underline in the current default color)
+/// - 1-click Strikethrough (immediately applies strikethrough in the current default color)
+/// - 1-click Highlight + Note
 public struct SelectionAnnotationBubble: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
@@ -9,72 +12,73 @@ public struct SelectionAnnotationBubble: View {
     let containerSize: CGSize
 
     public var body: some View {
-        let pos = clampedPosition(anchor: context.anchorPoint, bubbleWidth: 376, bubbleHeight: 48)
+        let pos = clampedPosition(anchor: context.anchorPoint, bubbleWidth: 380, bubbleHeight: 46)
         VellumGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
-                // Markup style selector: Highlight (background color) / Underline / Strikethrough
-                HStack(spacing: 2) {
-                    ForEach([AnnotationKind.highlight, .underline, .strikeOut], id: \.id) { kind in
-                        Button {
-                            state.activeMarkupKind = kind
-                        } label: {
-                            Image(systemName: kind.iconName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .frame(width: 28, height: 26)
-                                .background(
-                                    state.activeMarkupKind == kind
-                                    ? Color.accentColor.opacity(0.24)
-                                    : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                )
-                                .foregroundStyle(state.activeMarkupKind == kind ? Color.accentColor : .primary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(kind.label(english: settings.isEnglish))
-                    }
-                }
-
-                Divider().frame(height: 18)
-
-                // 5K eye-care 6-color swatches — 1 click applies selected markup style immediately
+                // 6-color swatches — 1 click immediately applies Highlight in that color
                 HStack(spacing: 7) {
                     ForEach(AnnotationColor.allCases) { swatch in
                         Button {
-                            state.applyTextAnnotation(kind: state.activeMarkupKind, color: swatch)
+                            state.applyTextAnnotation(kind: .highlight, color: swatch)
                         } label: {
                             Circle()
                                 .fill(swatch.swiftUIColor)
                                 .frame(width: 20, height: 20)
                                 .overlay(
                                     Circle().strokeBorder(
-                                        swatch == settings.defaultAnnotationColor ? Color.primary.opacity(0.75) : Color.black.opacity(0.18),
+                                        swatch == settings.defaultAnnotationColor ? Color.primary.opacity(0.85) : Color.black.opacity(0.24),
                                         lineWidth: swatch == settings.defaultAnnotationColor ? 1.8 : 0.8
                                     )
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help("\(state.activeMarkupKind.label(english: settings.isEnglish)) · \(swatch.label(english: settings.isEnglish))")
+                        .help("\(AnnotationKind.highlight.label(english: settings.isEnglish)) · \(swatch.label(english: settings.isEnglish))")
                     }
                 }
 
                 Divider().frame(height: 18)
 
-                // Quick Highlight + Collapsible Sticky Note
-                Button {
-                    state.applyTextAnnotation(
-                        kind: state.activeMarkupKind,
-                        color: settings.defaultAnnotationColor,
-                        openNoteEditorAfter: true
-                    )
-                } label: {
-                    Image(systemName: "note.text.badge.plus")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 26, height: 26)
+                // Direct 1-click Underline & Strikethrough (exact PDF Expert interaction)
+                HStack(spacing: 4) {
+                    Button {
+                        state.applyTextAnnotation(kind: .underline, color: settings.defaultAnnotationColor)
+                    } label: {
+                        Image(systemName: "underline")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .frame(width: 28, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t("添加下划线", "Underline"))
+
+                    Button {
+                        state.applyTextAnnotation(kind: .strikeOut, color: settings.defaultAnnotationColor)
+                    } label: {
+                        Image(systemName: "strikethrough")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .frame(width: 28, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t("添加删除线", "Strikethrough"))
+
+                    Button {
+                        state.applyTextAnnotation(
+                            kind: .highlight,
+                            color: settings.defaultAnnotationColor,
+                            openNoteEditorAfter: true
+                        )
+                    } label: {
+                        Image(systemName: "note.text.badge.plus")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .frame(width: 28, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t("高亮并添加便签笔记", "Highlight & add note"))
                 }
-                .buttonStyle(.plain)
-                .help(settings.t("标注并添加便签笔记", "Annotate & add note"))
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .vellumGlassRounded(5, interactive: true)
         }
@@ -90,8 +94,8 @@ public struct SelectionAnnotationBubble: View {
     }
 }
 
-/// PDF Expert-style floating Liquid Glass popover shown when clicking an existing annotation.
-/// Allows 1-click recolor, switching highlight/underline/strikethrough, collapsible note editing, and deletion.
+/// PDF Expert-style floating edit popover shown when clicking an existing annotation.
+/// Supports 1-click recolor, switching highlight/underline/strikethrough, collapsible note editing, and deletion.
 public struct EditAnnotationBubble: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
@@ -129,7 +133,6 @@ public struct EditAnnotationBubble: View {
                     Divider().frame(height: 16)
                 }
 
-                // 6-color recolor swatches
                 HStack(spacing: 6) {
                     ForEach(AnnotationColor.allCases) { swatch in
                         Button {
@@ -140,7 +143,7 @@ public struct EditAnnotationBubble: View {
                                 .frame(width: 19, height: 19)
                                 .overlay(
                                     Circle().strokeBorder(
-                                        swatch == context.color ? Color.primary : Color.black.opacity(0.18),
+                                        swatch == context.color ? Color.primary : Color.black.opacity(0.22),
                                         lineWidth: swatch == context.color ? 2.0 : 0.8
                                     )
                                 )
@@ -152,7 +155,6 @@ public struct EditAnnotationBubble: View {
 
                 Divider().frame(height: 16)
 
-                // Toggle collapsible sticky note editor
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showNoteField.toggle()
@@ -164,9 +166,8 @@ public struct EditAnnotationBubble: View {
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
-                .help(settings.t("展开 / 编辑便签笔记", "Toggle / edit note"))
+                .help(settings.t("展开或编辑便签笔记", "Toggle or edit note"))
 
-                // Delete annotation
                 Button(role: .destructive) {
                     state.deleteEditingAnnotation()
                 } label: {
@@ -239,8 +240,7 @@ public struct EditAnnotationBubble: View {
     }
 }
 
-/// Floating Liquid Glass control pill revealed ONLY when the cursor approaches the top edge
-/// during Preview-style Pure Full Screen mode.
+/// Floating control pill revealed ONLY when the cursor approaches the top edge during Pure Full Screen mode.
 public struct PureFullScreenTopBar: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
@@ -283,7 +283,7 @@ public struct PureFullScreenTopBar: View {
                     .foregroundStyle(state.isAreaSelectionMode ? Color.accentColor : .primary)
             }
             .buttonStyle(.plain)
-            .help(settings.t("区域框选标注（公式/图表）", "Area box annotation (equations/figures)"))
+            .help(settings.t("区域框选标注", "Area box annotation"))
 
             Button {
                 let all = ReadingAppearance.allCases
@@ -300,13 +300,13 @@ public struct PureFullScreenTopBar: View {
             Button {
                 state.togglePureFullScreen()
             } label: {
-                Label(settings.t("退出完全全屏 (Esc)", "Exit Pure Full Screen (Esc)"), systemImage: "arrow.down.right.and.arrow.up.left")
+                Label(settings.t("退出完全全屏", "Exit Pure Full Screen"), systemImage: "arrow.down.right.and.arrow.up.left")
                     .font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .vellumGlassCapsule(interactive: true)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .vellumGlassRounded(5, interactive: true)
     }
 }

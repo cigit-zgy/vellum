@@ -44,7 +44,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable {
     public func label(english: Bool) -> String {
         switch self {
         case .system: return english ? "Follow System" : "跟随系统"
-        case .zhHans: return english ? "Simplified Chinese" : "简体中文"
+        case .zhHans: return english ? "Chinese (Simplified)" : "简体中文"
         case .en: return english ? "English" : "英文"
         }
     }
@@ -58,20 +58,12 @@ public enum AppLanguage: String, CaseIterable, Identifiable {
             return !preferred.hasPrefix("zh")
         }
     }
-}
 
-public enum GlassVisualStyle: String, CaseIterable, Identifiable {
-    case liquidRegular
-    case liquidClear
-    case classicMaterial
-
-    public var id: String { rawValue }
-
-    public func label(english: Bool) -> String {
+    public var locale: Locale {
         switch self {
-        case .liquidRegular: return english ? "Liquid Glass (90% Frosted)" : "液态玻璃（90% 高斯遮罩）"
-        case .liquidClear: return english ? "Liquid Glass (Translucent)" : "液态玻璃（通透遮罩）"
-        case .classicMaterial: return english ? "Classic Frosted Blur" : "经典高斯毛玻璃"
+        case .system: return Locale.autoupdatingCurrent
+        case .zhHans: return Locale(identifier: "zh-Hans")
+        case .en: return Locale(identifier: "en")
         }
     }
 }
@@ -163,12 +155,12 @@ public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendab
 
     public var rgb: (r: CGFloat, g: CGFloat, b: CGFloat) {
         switch self {
-        case .amberGold:     return (0.851, 0.576, 0.149) // #D99326 (Claude warning gold, rich marker)
-        case .terracotta:    return (0.851, 0.467, 0.341) // #D97757 (Claude signature terracotta)
-        case .emerald:       return (0.184, 0.659, 0.400) // #2FA866 (Dracula emerald deepened)
-        case .midnightCyan:  return (0.184, 0.557, 0.722) // #2F8EB8 (Dracula At Night cyan deepened)
-        case .draculaViolet: return (0.541, 0.361, 0.847) // #8A5CD8 (Dracula violet deepened)
-        case .crimsonRose:   return (0.839, 0.306, 0.420) // #D64E6B (Claude crimson-rose deepened)
+        case .amberGold:     return (0.851, 0.576, 0.149) // #D99326
+        case .terracotta:    return (0.851, 0.467, 0.341) // #D97757
+        case .emerald:       return (0.184, 0.659, 0.400) // #2FA866
+        case .midnightCyan:  return (0.184, 0.557, 0.722) // #2F8EB8
+        case .draculaViolet: return (0.541, 0.361, 0.847) // #8A5CD8
+        case .crimsonRose:   return (0.839, 0.306, 0.420) // #D64E6B
         }
     }
 
@@ -212,8 +204,16 @@ public final class AppSettings: ObservableObject {
 
     // Language & Theme
     @Published public var language: AppLanguage {
-        didSet { defaults.set(language.rawValue, forKey: "vellum.language") }
+        didSet {
+            defaults.set(language.rawValue, forKey: "vellum.language")
+            syncAppleLanguages()
+            if language != oldValue {
+                needsRelaunchForSystemMenus = true
+            }
+        }
     }
+    @Published public var needsRelaunchForSystemMenus: Bool = false
+
     @Published public var appTheme: AppThemeMode {
         didSet {
             defaults.set(appTheme.rawValue, forKey: "vellum.appTheme")
@@ -221,7 +221,7 @@ public final class AppSettings: ObservableObject {
         }
     }
 
-    // Appearance & Liquid Glass
+    // Appearance & Liquid Glass (explicit toggle + macOS-style opacity/frost slider)
     @Published public var defaultAppearance: ReadingAppearance {
         didSet { defaults.set(defaultAppearance.rawValue, forKey: "vellum.appearance") }
     }
@@ -231,8 +231,12 @@ public final class AppSettings: ObservableObject {
     @Published public var darkContrast: Double {
         didSet { defaults.set(darkContrast, forKey: "vellum.darkContrast") }
     }
-    @Published public var glassStyle: GlassVisualStyle {
-        didSet { defaults.set(glassStyle.rawValue, forKey: "vellum.glassStyle") }
+    @Published public var enableLiquidGlass: Bool {
+        didSet { defaults.set(enableLiquidGlass, forKey: "vellum.enableLiquidGlass") }
+    }
+    /// Controls frosted tint opacity over Liquid Glass (0.15 = pure macOS clear glass ... 0.92 = high-contrast frosted mask).
+    @Published public var glassTintOpacity: Double {
+        didSet { defaults.set(glassTintOpacity, forKey: "vellum.glassTintOpacity") }
     }
     @Published public var showStatusToast: Bool {
         didSet { defaults.set(showStatusToast, forKey: "vellum.showStatusToast") }
@@ -278,8 +282,8 @@ public final class AppSettings: ObservableObject {
     }
 
     public var isEnglish: Bool { language.isEnglishEffective }
+    public var effectiveLocale: Locale { language.locale }
 
-    /// Strict single-language string selector (100% Chinese or 100% English).
     public func t(_ zh: String, _ en: String) -> String {
         isEnglish ? en : zh
     }
@@ -292,13 +296,15 @@ public final class AppSettings: ObservableObject {
         self.warmthIntensity = savedWarmth ?? 1.0
         let savedContrast = defaults.object(forKey: "vellum.darkContrast") as? Double
         self.darkContrast = savedContrast ?? 0.88
-        self.glassStyle = GlassVisualStyle(rawValue: defaults.string(forKey: "vellum.glassStyle") ?? "") ?? .liquidRegular
+        self.enableLiquidGlass = (defaults.object(forKey: "vellum.enableLiquidGlass") as? Bool) ?? true
+        let savedGlassOpacity = defaults.object(forKey: "vellum.glassTintOpacity") as? Double
+        self.glassTintOpacity = savedGlassOpacity ?? 0.82
         self.showStatusToast = (defaults.object(forKey: "vellum.showStatusToast") as? Bool) ?? true
         self.fullScreenBackground = FullScreenBackgroundStyle(rawValue: defaults.string(forKey: "vellum.fullScreenBackground") ?? "") ?? .pureInk
 
         self.defaultAnnotationColor = AnnotationColor(rawValue: defaults.string(forKey: "vellum.defaultAnnotationColorV2") ?? "") ?? .amberGold
         let savedOpacity = defaults.object(forKey: "vellum.highlightOpacityV2") as? Double
-        self.highlightOpacity = savedOpacity ?? 0.58
+        self.highlightOpacity = savedOpacity ?? 0.50
         self.autoSaveAnnotations = (defaults.object(forKey: "vellum.autoSaveAnnotations") as? Bool) ?? true
 
         self.autoHotReload = (defaults.object(forKey: "vellum.autoHotReload") as? Bool) ?? true
@@ -310,6 +316,32 @@ public final class AppSettings: ObservableObject {
         self.defaultZoomPreset = DefaultZoomPreset(rawValue: defaults.string(forKey: "vellum.defaultZoomPreset") ?? "") ?? .fitWidth
         self.rememberPosition = (defaults.object(forKey: "vellum.rememberPosition") as? Bool) ?? true
         self.rememberWindowSize = (defaults.object(forKey: "vellum.rememberWindowSize") as? Bool) ?? true
+
+        syncAppleLanguages()
+    }
+
+    public func syncAppleLanguages() {
+        switch language {
+        case .system:
+            defaults.removeObject(forKey: "AppleLanguages")
+        case .zhHans:
+            defaults.set(["zh-Hans"], forKey: "AppleLanguages")
+        case .en:
+            defaults.set(["en"], forKey: "AppleLanguages")
+        }
+    }
+
+    public func relaunchApplication() {
+        syncAppleLanguages()
+        defaults.synchronize()
+        let bundleURL = Bundle.main.bundleURL
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     public func applyAppTheme() {
@@ -322,11 +354,12 @@ public final class AppSettings: ObservableObject {
         defaultAppearance = .original
         warmthIntensity = 1.0
         darkContrast = 0.88
-        glassStyle = .liquidRegular
+        enableLiquidGlass = true
+        glassTintOpacity = 0.82
         showStatusToast = true
         fullScreenBackground = .pureInk
         defaultAnnotationColor = .amberGold
-        highlightOpacity = 0.58
+        highlightOpacity = 0.50
         autoSaveAnnotations = true
         autoHotReload = true
         hotReloadDebounce = 0.25

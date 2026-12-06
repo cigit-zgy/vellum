@@ -85,20 +85,66 @@ public enum AnnotationUndoAction {
     case modified(annotation: PDFAnnotation, oldColor: NSColor, oldInterior: NSColor?, oldType: String?, oldContents: String?)
 }
 
-/// Custom Highlight annotation that renders crisp fluorescent marker bands with a subtle 3pt corner radius
-/// (instead of macOS PDFKit's overly rounded semicircular pill endcaps), while serializing as a standard
-/// ISO 32000 PDF Highlight annotation for full compatibility with Preview & PDF Expert.
-public final class VellumHighlightAnnotation: PDFAnnotation {
+/// Unified custom PDF markup renderer for Highlight, Underline, and StrikeOut:
+/// - Highlight: snug PDF Expert fluorescent marker band with refined 5pt corners and multiply blend
+/// - Underline: crisp 1.5pt solid line neatly beneath each text line
+/// - StrikeOut: crisp 1.5pt solid horizontal line right through the vertical midpoint of each line
+/// Serializes as 100% standard ISO 32000 PDF annotations interoperable with Apple Preview & PDF Expert.
+public final class VellumMarkupAnnotation: PDFAnnotation {
     public override func draw(with box: PDFDisplayBox, in context: CGContext) {
-        guard type == "Highlight" else {
+        let rects = lineRectsInPageSpace()
+        guard !rects.isEmpty else {
             super.draw(with: box, in: context)
             return
         }
-        context.saveGState()
-        context.setBlendMode(.multiply)
-        context.setFillColor(color.cgColor)
 
+        switch type {
+        case "Highlight":
+            context.saveGState()
+            context.setBlendMode(.multiply)
+            context.setFillColor(color.cgColor)
+            for rect in rects {
+                let radius = min(5.0, min(rect.width, rect.height) * 0.35)
+                let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                context.addPath(path)
+                context.fillPath()
+            }
+            context.restoreGState()
+
+        case "Underline":
+            context.saveGState()
+            context.setStrokeColor(color.cgColor)
+            context.setLineWidth(1.5)
+            context.setLineCap(.round)
+            for rect in rects {
+                let y = rect.minY + 1.0
+                context.move(to: CGPoint(x: rect.minX, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX, y: y))
+            }
+            context.strokePath()
+            context.restoreGState()
+
+        case "StrikeOut":
+            context.saveGState()
+            context.setStrokeColor(color.cgColor)
+            context.setLineWidth(1.5)
+            context.setLineCap(.round)
+            for rect in rects {
+                let y = rect.midY
+                context.move(to: CGPoint(x: rect.minX, y: y))
+                context.addLine(to: CGPoint(x: rect.maxX, y: y))
+            }
+            context.strokePath()
+            context.restoreGState()
+
+        default:
+            super.draw(with: box, in: context)
+        }
+    }
+
+    private func lineRectsInPageSpace() -> [CGRect] {
         if let quads = quadrilateralPoints, quads.count >= 4 {
+            var result: [CGRect] = []
             var idx = 0
             while idx + 3 < quads.count {
                 let pts = (0..<4).map { quads[idx + $0].pointValue }
@@ -106,31 +152,21 @@ public final class VellumHighlightAnnotation: PDFAnnotation {
                 let maxX = pts.map(\.x).max() ?? 0
                 let minY = pts.map(\.y).min() ?? 0
                 let maxY = pts.map(\.y).max() ?? 0
-                let rect = CGRect(
+                result.append(CGRect(
                     x: bounds.minX + minX,
                     y: bounds.minY + minY,
                     width: max(1, maxX - minX),
                     height: max(1, maxY - minY)
-                )
-                let radius = min(5.0, min(rect.width, rect.height) * 0.35)
-                let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-                context.addPath(path)
-                context.fillPath()
+                ))
                 idx += 4
             }
-        } else {
-            let radius = min(5.0, min(bounds.width, bounds.height) * 0.35)
-            let path = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
-            context.addPath(path)
-            context.fillPath()
+            return result
         }
-        context.restoreGState()
+        return [bounds]
     }
 }
 
 /// Factory & utilities for ISO 32000-compliant PDFKit annotations.
-/// For `.highlight`, generously expands each text line's vertical height & horizontal end-caps
-/// to look like a real fluorescent marker pen rather than a thin glyph-hugging strip.
 public enum AnnotationEngine {
     public static func createTextMarkup(
         from selection: PDFSelection,
@@ -148,7 +184,6 @@ public enum AnnotationEngine {
                 let raw = line.bounds(for: page)
                 guard !raw.isNull, !raw.isEmpty, raw.width > 0.5, raw.height > 0.5 else { continue }
 
-                // PDF Expert-style snug highlighter padding (never bleeds into adjacent lines)
                 let adjusted: CGRect
                 if kind == .highlight {
                     let padY = max(1.0, raw.height * 0.08)
@@ -171,9 +206,7 @@ public enum AnnotationEngine {
         for group in rectsByPage {
             guard let first = group.rects.first else { continue }
             let unionBounds = group.rects.dropFirst().reduce(first) { $0.union($1) }
-            let annot: PDFAnnotation = (kind == .highlight)
-                ? VellumHighlightAnnotation(bounds: unionBounds, forType: .highlight, withProperties: nil)
-                : PDFAnnotation(bounds: unionBounds, forType: kind.pdfSubtype, withProperties: nil)
+            let annot = VellumMarkupAnnotation(bounds: unionBounds, forType: kind.pdfSubtype, withProperties: nil)
 
             var quadValues: [NSValue] = []
             for r in group.rects {
@@ -234,15 +267,17 @@ public enum AnnotationEngine {
         }
     }
 
-    /// Replaces loaded PDFKit Highlight annotations in memory with VellumHighlightAnnotation
-    /// so every existing highlight also renders with crisp 3pt fluorescent marker corners.
+    /// Upgrades loaded Highlight/Underline/StrikeOut annotations in memory to VellumMarkupAnnotation
+    /// so every annotation renders crisply with 5pt corners and razor-sharp underline/strikeout strokes.
     public static func upgradeHighlightAppearances(in doc: PDFDocument) {
         for pageIdx in 0..<doc.pageCount {
             guard let page = doc.page(at: pageIdx) else { continue }
             let existing = page.annotations
             for annot in existing {
-                guard annot.type == "Highlight", !(annot is VellumHighlightAnnotation) else { continue }
-                let upgraded = VellumHighlightAnnotation(bounds: annot.bounds, forType: .highlight, withProperties: nil)
+                guard let kind = AnnotationKind.from(annotation: annot),
+                      kind.isTextMarkup,
+                      !(annot is VellumMarkupAnnotation) else { continue }
+                let upgraded = VellumMarkupAnnotation(bounds: annot.bounds, forType: kind.pdfSubtype, withProperties: nil)
                 upgraded.color = annot.color
                 upgraded.quadrilateralPoints = annot.quadrilateralPoints
                 upgraded.contents = annot.contents
@@ -257,7 +292,8 @@ public enum AnnotationEngine {
         var result: [AnnotationItem] = []
         for pageIdx in 0..<doc.pageCount {
             guard let page = doc.page(at: pageIdx) else { continue }
-            let pageLabel = page.label ?? "\(pageIdx + 1)"
+            // Always use physical 1-based page numbers
+            let physicalLabel = "\(pageIdx + 1)"
             for (aIdx, annot) in page.annotations.enumerated() {
                 guard let kind = AnnotationKind.from(annotation: annot) else { continue }
                 let color = AnnotationColor.nearest(to: annot.color)
@@ -275,7 +311,7 @@ public enum AnnotationEngine {
                 result.append(AnnotationItem(
                     id: uid,
                     pageIndex: pageIdx,
-                    pageLabel: pageLabel,
+                    pageLabel: physicalLabel,
                     kind: kind,
                     color: color,
                     quotedText: String(quoted.prefix(240)),

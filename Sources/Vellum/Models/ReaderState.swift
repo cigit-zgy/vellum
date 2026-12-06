@@ -311,7 +311,7 @@ public final class ReaderState: ObservableObject {
             performSearch(searchQuery)
         }
         let s = AppSettings.shared
-        showToast(s.t("PDF 已更新 · 已保持原位置", "PDF reloaded · Position preserved"))
+        showToast(s.t("文档已更新 · 已保持原位置", "Document reloaded · Position preserved"))
     }
 
     // MARK: - Viewport & Navigation
@@ -625,7 +625,7 @@ public final class ReaderState: ObservableObject {
             watcher?.syncSignatureAfterSelfWrite()
             hasUnsavedAnnotations = false
             if !silent {
-                showToast(s.t("标注已保存到 PDF", "Annotations saved to PDF"))
+                showToast(s.t("标注已保存", "Annotations saved"))
             }
             return true
         } catch {
@@ -647,7 +647,7 @@ public final class ReaderState: ObservableObject {
         let md = AnnotationEngine.exportMarkdown(title: title, items: items, english: s.isEnglish)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(md, forType: .string)
-        showToast(s.t("已复制 \(items.count) 条 Markdown 标注", "Copied \(items.count) annotations as Markdown"))
+        showToast(s.t("已复制 \(items.count) 条标注摘录", "Copied \(items.count) annotations as Markdown"))
     }
 
     public func exportAnnotationsToMarkdownFile() {

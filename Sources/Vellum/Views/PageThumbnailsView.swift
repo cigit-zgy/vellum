@@ -3,36 +3,120 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// High-speed in-memory cache for Retina page thumbnails invalidated whenever pages mutate.
+/// High-speed async Retina thumbnail cache keeping Contact Sheet & Sidebar scrolling locked at 120fps.
 @MainActor
 final class ThumbnailImageCache {
     static let shared = ThumbnailImageCache()
     private let cache = NSCache<NSString, NSImage>()
+    private let renderQueue = DispatchQueue(label: "local.vellum.thumbs", qos: .userInitiated, attributes: .concurrent)
 
     private init() {
-        cache.countLimit = 400
+        cache.countLimit = 500
     }
 
-    func thumbnail(for page: PDFPage, docID: ObjectIdentifier, mutationToken: Int, index: Int, pixelWidth: CGFloat) -> NSImage {
+    func cachedThumbnail(docID: ObjectIdentifier, mutationToken: Int, index: Int, rotation: Int, pixelWidth: CGFloat) -> NSImage? {
         let bucket = Int((pixelWidth / 40.0).rounded()) * 40
-        let key = "\(docID)-\(mutationToken)-\(index)-\(page.rotation)-\(bucket)" as NSString
+        let key = "\(docID)-\(mutationToken)-\(index)-\(rotation)-\(bucket)" as NSString
+        return cache.object(forKey: key)
+    }
+
+    func loadThumbnailAsync(for page: PDFPage, docID: ObjectIdentifier, mutationToken: Int, index: Int, pixelWidth: CGFloat) async -> NSImage {
+        let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
+        let rot = page.rotation
+        let keyStr = "\(docID)-\(mutationToken)-\(index)-\(rot)-\(bucket)"
+        let key = keyStr as NSString
         if let hit = cache.object(forKey: key) {
             return hit
         }
         let targetSize = CGSize(width: CGFloat(bucket) * 2.0, height: CGFloat(bucket) * 2.8)
-        let img = page.thumbnail(of: targetSize, for: .cropBox)
+        let box: PDFDisplayBox = .cropBox
+        nonisolated(unsafe) let pageRef = page
+        let img: NSImage = await withCheckedContinuation { cont in
+            renderQueue.async {
+                let rendered = pageRef.thumbnail(of: targetSize, for: box)
+                cont.resume(returning: rendered)
+            }
+        }
         cache.setObject(img, forKey: key)
         return img
     }
 }
 
-/// PDF Expert-style full Page Thumbnails manager grid:
+private struct ContactSheetCardImage: View {
+    let doc: PDFDocument
+    let page: PDFPage
+    let index: Int
+    let mutationToken: Int
+    let cardWidth: CGFloat
+    let isSelected: Bool
+    let isDropHover: Bool
+
+    @State private var image: NSImage? = nil
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .aspectRatio(0.72, contentMode: .fit)
+                }
+            }
+            .frame(maxWidth: cardWidth, maxHeight: cardWidth * 1.42)
+            .background(Color.white)
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .shadow(color: .black.opacity(isSelected ? 0.28 : 0.16), radius: isSelected ? 10 : 5, y: 3)
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(
+                        isDropHover ? Color.orange : (isSelected ? Color.accentColor : Color.primary.opacity(0.12)),
+                        lineWidth: isDropHover ? 2.8 : (isSelected ? 2.4 : 0.7)
+                    )
+            )
+
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.white, Color.accentColor)
+                    .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+                    .offset(x: 6, y: -6)
+            }
+        }
+        .onAppear {
+            if let hit = ThumbnailImageCache.shared.cachedThumbnail(
+                docID: ObjectIdentifier(doc),
+                mutationToken: mutationToken,
+                index: index,
+                rotation: page.rotation,
+                pixelWidth: cardWidth
+            ) {
+                image = hit
+            }
+        }
+        .task(id: "\(ObjectIdentifier(doc))-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))") {
+            image = await ThumbnailImageCache.shared.loadThumbnailAsync(
+                for: page,
+                docID: ObjectIdentifier(doc),
+                mutationToken: mutationToken,
+                index: index,
+                pixelWidth: cardWidth
+            )
+        }
+    }
+}
+
+/// PDF Expert-style full Contact Sheet / Page Thumbnails manager grid with silky 120fps async thumbnails:
 /// - Click / Cmd+Click multi-select / Shift+Click range select / Cmd+A select all
 /// - Drag-and-drop single or multi-page reorder + external PDF drop to insert
-/// - Liquid Glass action bar: Insert Page, Append File, Rotate, Copy, Paste, Extract, Delete
+/// - Action bar: Insert Page, Append File, Rotate, Copy, Paste, Extract, Delete
 public struct PageThumbnailsView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var cardWidth: Double = 164
     @State private var draggingPageIndex: Int? = nil
@@ -48,7 +132,9 @@ public struct PageThumbnailsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
 
-            Divider()
+            Rectangle()
+                .fill(VellumPalette.hairlineBorder(colorScheme))
+                .frame(height: 0.5)
 
             ScrollView {
                 if let doc = state.document, doc.pageCount > 0 {
@@ -70,25 +156,10 @@ public struct PageThumbnailsView: View {
                 handleExternalPDFDrop(providers, at: nil)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .onKeyPress(.delete) {
-            if !state.selectedPageIndices.isEmpty {
-                state.deleteSelectedPages()
-                return .handled
-            }
-            return .ignored
-        }
-        .onKeyPress(.escape) {
-            if !state.selectedPageIndices.isEmpty {
-                state.clearThumbnailSelection()
-            } else {
-                state.showPageThumbnails = false
-            }
-            return .handled
-        }
+        .background(VellumPalette.canvasBackground(colorScheme))
     }
 
-    // MARK: - PDF Expert Liquid Glass Action Bar
+    // MARK: - Action Bar
 
     private var actionHeaderBar: some View {
         HStack(spacing: 10) {
@@ -103,7 +174,7 @@ public struct PageThumbnailsView: View {
                     }
 
                     toolbarActionButton(
-                        title: settings.t("追加 PDF", "Append File"),
+                        title: settings.t("追加文件", "Append File"),
                         icon: "folder.badge.plus",
                         disabled: state.document == nil
                     ) {
@@ -155,12 +226,11 @@ public struct PageThumbnailsView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .vellumGlassCapsule(interactive: true)
+                .vellumGlassRounded(5, interactive: true)
             }
 
             Spacer(minLength: 8)
 
-            // Selection summary + Select All
             HStack(spacing: 8) {
                 if !state.selectedPageIndices.isEmpty {
                     Text(settings.t("已选 \(state.selectedPageIndices.count) 页", "\(state.selectedPageIndices.count) selected"))
@@ -185,7 +255,9 @@ public struct PageThumbnailsView: View {
                     .help(settings.t("调整缩略图大小", "Resize thumbnails"))
 
                 Button(settings.t("完成", "Done")) {
-                    state.showPageThumbnails = false
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        state.showPageThumbnails = false
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -211,7 +283,7 @@ public struct PageThumbnailsView: View {
             .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -223,66 +295,44 @@ public struct PageThumbnailsView: View {
         let isSelected = state.selectedPageIndices.contains(index)
         let isCurrent = state.currentPageIndex == index
         let isDropHover = dropTargetIndex == index
-        let thumb = ThumbnailImageCache.shared.thumbnail(
-            for: page,
-            docID: ObjectIdentifier(doc),
-            mutationToken: state.pageMutationToken,
-            index: index,
-            pixelWidth: cardWidth
-        )
 
         return VStack(spacing: 8) {
-            ZStack(alignment: .topTrailing) {
-                Image(nsImage: thumb)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: cardWidth, maxHeight: cardWidth * 1.42)
-                    .background(Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .shadow(color: .black.opacity(isSelected ? 0.28 : 0.16), radius: isSelected ? 10 : 5, y: 3)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(
-                                isDropHover ? Color.orange : (isSelected ? Color.accentColor : Color.primary.opacity(0.12)),
-                                lineWidth: isDropHover ? 3.0 : (isSelected ? 2.5 : 0.7)
-                            )
-                    )
-
-                // Selection checkmark badge (PDF Expert style)
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.white, Color.accentColor)
-                        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
-                        .offset(x: 6, y: -6)
-                }
-            }
+            ContactSheetCardImage(
+                doc: doc,
+                page: page,
+                index: index,
+                mutationToken: state.pageMutationToken,
+                cardWidth: cardWidth,
+                isSelected: isSelected,
+                isDropHover: isDropHover
+            )
             .overlay(alignment: .leading) {
                 if isDropHover {
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 2)
                         .fill(Color.accentColor)
                         .frame(width: 4)
                         .offset(x: -10)
                 }
             }
 
-            HStack(spacing: 4) {
-                Text("\(index + 1)")
-                    .font(.system(size: 11.5, weight: isSelected || isCurrent ? .semibold : .regular, design: .monospaced))
-                    .foregroundStyle(isSelected ? Color.white : (isCurrent ? Color.accentColor : .secondary))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(
-                        isSelected ? Color.accentColor : (isCurrent ? Color.accentColor.opacity(0.14) : Color.clear),
-                        in: Capsule()
-                    )
-            }
+            // Physical 1-based page number
+            Text("\(index + 1)")
+                .font(.system(size: 12, weight: isSelected || isCurrent ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(isSelected ? Color.white : (isCurrent ? Color.accentColor : .secondary))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(
+                    isSelected ? Color.accentColor : (isCurrent ? Color.accentColor.opacity(0.14) : Color.clear),
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
         }
         .padding(6)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             state.jumpToPage(index + 1)
-            state.showPageThumbnails = false
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                state.showPageThumbnails = false
+            }
         }
         .onTapGesture {
             let flags = NSEvent.modifierFlags
@@ -321,7 +371,7 @@ public struct PageThumbnailsView: View {
             Button {
                 state.promptAppendPDFFile(at: index + 1)
             } label: {
-                Label(settings.t("在之后插入 PDF 文件…", "Append PDF File After…"), systemImage: "folder.badge.plus")
+                Label(settings.t("在之后插入文档…", "Append File After…"), systemImage: "folder.badge.plus")
             }
 
             Divider()
@@ -360,7 +410,7 @@ public struct PageThumbnailsView: View {
                 ensureTargetSelected(index)
                 state.extractSelectedPages()
             } label: {
-                Label(settings.t("提取为新 PDF…", "Extract as New PDF…"), systemImage: "arrow.up.doc")
+                Label(settings.t("提取为新文档…", "Extract as New PDF…"), systemImage: "arrow.up.doc")
             }
 
             Divider()
@@ -428,7 +478,6 @@ private struct PageCardDropDelegate: DropDelegate {
             draggingPageIndex = nil
         }
 
-        // 1. Internal page reorder drag
         if let src = draggingPageIndex {
             if src != targetIndex {
                 state.movePages(draggedSourceIndex: src, to: targetIndex)
@@ -436,7 +485,6 @@ private struct PageCardDropDelegate: DropDelegate {
             return true
         }
 
-        // 2. External PDF file dropped right onto a page card -> insert right after it
         let fileProviders = info.itemProviders(for: [.fileURL])
         guard !fileProviders.isEmpty else { return false }
         for provider in fileProviders {

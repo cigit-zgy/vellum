@@ -2,25 +2,66 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-struct NativeThumbnailView: NSViewRepresentable {
-    weak var pdfView: PDFView?
-    let reloadToken: Int
-    let attachToken: Int
+/// Async thumbnail card displaying physical 1-based page numbers (always 1, 2, 3...)
+/// rather than embedded journal page labels (like 318, 319...).
+private struct SidebarThumbnailCell: View {
+    let doc: PDFDocument
+    let page: PDFPage
+    let pageIndex: Int
+    let mutationToken: Int
+    let isCurrent: Bool
+    let accentColor: Color
 
-    func makeNSView(context: Context) -> PDFThumbnailView {
-        let tv = PDFThumbnailView()
-        tv.thumbnailSize = NSSize(width: 128, height: 168)
-        tv.backgroundColor = .clear
-        tv.pdfView = pdfView
-        return tv
-    }
+    @State private var image: NSImage? = nil
 
-    func updateNSView(_ tv: PDFThumbnailView, context: Context) {
-        if tv.pdfView !== pdfView {
-            tv.pdfView = pdfView
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .aspectRatio(0.72, contentMode: .fit)
+                }
+            }
+            .frame(maxWidth: 136, maxHeight: 192)
+            .background(Color.white)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(
+                        isCurrent ? accentColor : Color.primary.opacity(0.14),
+                        lineWidth: isCurrent ? 2.2 : 0.7
+                    )
+            )
+            .shadow(color: .black.opacity(isCurrent ? 0.24 : 0.12), radius: isCurrent ? 6 : 3, y: 2)
+
+            // Physical 1-based page number (always starts from 1)
+            Text("\(pageIndex + 1)")
+                .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(isCurrent ? Color.white : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(
+                    isCurrent ? accentColor : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
         }
-        _ = reloadToken
-        _ = attachToken
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .task(id: "\(ObjectIdentifier(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)") {
+            image = await ThumbnailImageCache.shared.loadThumbnailAsync(
+                for: page,
+                docID: ObjectIdentifier(doc),
+                mutationToken: mutationToken,
+                index: pageIndex,
+                pixelWidth: 140
+            )
+        }
     }
 }
 
@@ -59,13 +100,36 @@ struct SidebarView: View {
 
             switch state.sidebarTab {
             case .thumbnails:
-                if state.document != nil {
-                    NativeThumbnailView(
-                        pdfView: state.pdfView,
-                        reloadToken: state.reloadTriggerCount,
-                        attachToken: state.pdfViewAttachToken
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let doc = state.document, doc.pageCount > 0 {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 12) {
+                                ForEach(0..<doc.pageCount, id: \.self) { idx in
+                                    if let page = doc.page(at: idx) {
+                                        SidebarThumbnailCell(
+                                            doc: doc,
+                                            page: page,
+                                            pageIndex: idx,
+                                            mutationToken: state.pageMutationToken,
+                                            isCurrent: state.currentPageIndex == idx,
+                                            accentColor: VellumPalette.accent(colorScheme)
+                                        )
+                                        .id(idx)
+                                        .onTapGesture {
+                                            state.jumpToPage(idx + 1)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 10)
+                        }
+                        .onChange(of: state.currentPageIndex) { _, newIdx in
+                            withAnimation(.easeOut(duration: 0.20)) {
+                                proxy.scrollTo(newIdx, anchor: .center)
+                            }
+                        }
+                    }
                 } else {
                     emptyHint(settings.t("打开文档后显示页面缩略图", "Open a PDF to browse thumbnails"))
                 }
@@ -85,8 +149,8 @@ struct SidebarView: View {
                                     .lineLimit(2)
                                     .font(.system(size: 12.5))
                                 Spacer(minLength: 4)
-                                if !node.pageLabel.isEmpty {
-                                    Text(node.pageLabel)
+                                if let page = node.destination?.page, let doc = state.document {
+                                    Text("\(doc.index(for: page) + 1)")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
@@ -115,7 +179,6 @@ struct SidebarView: View {
 
     private var annotationsTab: some View {
         VStack(spacing: 0) {
-            // Minimal color filter strip only (no Copy Notes / Export buttons)
             if !state.annotations.isEmpty {
                 HStack(spacing: 7) {
                     ForEach(AnnotationColor.allCases) { swatch in
@@ -165,7 +228,7 @@ struct SidebarView: View {
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Text(settings.t("第 \(item.pageLabel) 页", "Page \(item.pageLabel)"))
+                                    Text(settings.t("第 \(item.pageIndex + 1) 页", "Page \(item.pageIndex + 1)"))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }

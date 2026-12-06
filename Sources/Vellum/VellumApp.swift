@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Window Focus & Multi-Tab Routing
+// MARK: - Window Focus, Multi-Tab Routing & Tab Tear-Off
 
 private struct ActiveWorkspaceKey: FocusedValueKey {
     typealias Value = WorkspaceController
@@ -27,7 +27,19 @@ final class WindowRouter: ObservableObject {
     private var entries: [WeakEntry] = []
     private(set) weak var lastActiveWorkspace: WorkspaceController?
     var pendingExternalURLs: [URL] = []
+    var pendingDetachedStates: [ReaderState] = []
     var openNewReaderWindow: (() -> Void)?
+
+    func dequeueInitialDetachedState() -> ReaderState? {
+        guard !pendingDetachedStates.isEmpty else { return nil }
+        return pendingDetachedStates.removeFirst()
+    }
+
+    func openDetachedTab(_ state: ReaderState) {
+        pendingDetachedStates.append(state)
+        openNewReaderWindow?()
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     func register(_ workspace: WorkspaceController) {
         prune()
@@ -111,8 +123,13 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct ReaderWindowRoot: View {
-    @StateObject private var workspace = WorkspaceController()
+    @StateObject private var workspace: WorkspaceController
     @Environment(\.openWindow) private var openWindow
+
+    init() {
+        let detached = WindowRouter.shared.dequeueInitialDetachedState()
+        _workspace = StateObject(wrappedValue: WorkspaceController(initialState: detached))
+    }
 
     var body: some View {
         ContentView(workspace: workspace)
@@ -143,6 +160,7 @@ struct VellumApp: App {
         WindowGroup(id: "reader") {
             ReaderWindowRoot()
                 .preferredColorScheme(settings.appTheme.colorScheme)
+                .environment(\.locale, settings.effectiveLocale)
                 .tint(Color(red: 0.851, green: 0.467, blue: 0.341))
         }
         .handlesExternalEvents(matching: ["vellum-open"])
@@ -154,6 +172,7 @@ struct VellumApp: App {
         Settings {
             PreferencesView()
                 .preferredColorScheme(settings.appTheme.colorScheme)
+                .environment(\.locale, settings.effectiveLocale)
                 .tint(Color(red: 0.851, green: 0.467, blue: 0.341))
         }
     }
@@ -184,7 +203,7 @@ struct VellumCommands: Commands {
             }
             .keyboardShortcut("n", modifiers: .command)
 
-            Button(settings.t("打开文件…", "Open PDF…")) {
+            Button(settings.t("打开文件…", "Open File…")) {
                 let panel = NSOpenPanel()
                 panel.allowedContentTypes = [.pdf]
                 panel.allowsMultipleSelection = true
@@ -213,7 +232,7 @@ struct VellumCommands: Commands {
 
             Divider()
 
-            Button(settings.t("保存标注至文件", "Save Annotations to PDF")) {
+            Button(settings.t("保存标注至文件", "Save Annotations")) {
                 active?.saveAnnotationsToPDF(silent: false)
             }
             .keyboardShortcut("s", modifiers: .command)
@@ -241,9 +260,11 @@ struct VellumCommands: Commands {
             .disabled(!((active?.canUndoAnnotation ?? false) || (active?.canUndoPageEdit ?? false)))
         }
 
-        CommandMenu(settings.t("视图与阅读", "View & Reading")) {
-            Button(settings.t("页面缩略图管理", "Page Thumbnails Manager")) {
-                active?.togglePageThumbnails()
+        CommandMenu(settings.t("阅读", "Reading")) {
+            Button(settings.t("页面缩略图管理", "Page Thumbnails")) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                    active?.togglePageThumbnails()
+                }
             }
             .keyboardShortcut("t", modifiers: [.command, .shift])
             .disabled(active?.document == nil)
@@ -251,26 +272,26 @@ struct VellumCommands: Commands {
             Button(
                 (workspace?.isSplitViewActive ?? false)
                     ? settings.t("关闭左右分屏对比", "Close Split View")
-                    : settings.t("左右分屏对比", "Split View")
+                    : settings.t("左右分屏对比当前文档", "Split View (Compare Same PDF)")
             ) {
                 workspace?.toggleSplitView()
             }
             .keyboardShortcut("\\", modifiers: .command)
             .disabled(active?.document == nil)
 
-            Button(settings.t("在右侧分屏打开其他文件…", "Open File in Split View…")) {
+            Button(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…")) {
                 workspace?.promptOpenFileInSplitView()
             }
 
             Divider()
 
-            Button(settings.t("完全全屏（无边纯净画布）", "Pure Full Screen (Zero Chrome)")) {
+            Button(settings.t("完全全屏（无边纯净画布）", "Pure Full Screen")) {
                 workspace?.activeLeftTab.togglePureFullScreen()
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
             .disabled(active?.document == nil)
 
-            Button(settings.t("显示 / 隐藏侧边栏", "Toggle Sidebar")) {
+            Button(settings.t("显示或隐藏侧边栏", "Toggle Sidebar")) {
                 workspace?.activeLeftTab.showSidebar.toggle()
             }
             .keyboardShortcut("s", modifiers: [.command, .control])
@@ -294,7 +315,7 @@ struct VellumCommands: Commands {
             }
             .keyboardShortcut("d", modifiers: [.command, .shift])
 
-            Menu(settings.t("界面主题（白天 / 黑夜）", "App Theme (Light / Dark)")) {
+            Menu(settings.t("界面主题", "App Theme")) {
                 ForEach(AppThemeMode.allCases) { mode in
                     Button {
                         settings.appTheme = mode
@@ -314,7 +335,7 @@ struct VellumCommands: Commands {
                 .keyboardShortcut("+", modifiers: .command)
             Button(settings.t("缩小", "Zoom Out")) { active?.zoomOut() }
                 .keyboardShortcut("-", modifiers: .command)
-            Button(settings.t("实际大小 (100%)", "Actual Size (100%)")) { active?.zoomActualSize() }
+            Button(settings.t("实际大小", "Actual Size")) { active?.zoomActualSize() }
                 .keyboardShortcut("0", modifiers: .command)
             Button(settings.t("适应窗口", "Fit Window")) { active?.zoomToFit() }
                 .keyboardShortcut("9", modifiers: .command)
@@ -332,7 +353,7 @@ struct VellumCommands: Commands {
         }
 
         CommandMenu(settings.t("标注", "Annotations")) {
-            Button(settings.t("区域框选标注（公式 / 图表）", "Area Box Annotation (Equations / Figures)")) {
+            Button(settings.t("区域框选标注（公式与图表）", "Area Box Annotation")) {
                 active?.isAreaSelectionMode.toggle()
             }
             .keyboardShortcut("b", modifiers: [.command, .shift])
@@ -340,13 +361,13 @@ struct VellumCommands: Commands {
 
             Divider()
 
-            Button(settings.t("查看所有标注（侧边栏）", "Show Annotations Sidebar")) {
+            Button(settings.t("查看所有标注", "Show Annotations Sidebar")) {
                 workspace?.activeLeftTab.showSidebar = true
                 active?.sidebarTab = .annotations
             }
             .disabled(active?.document == nil)
 
-            Button(settings.t("复制标注摘录", "Copy Annotations as Markdown")) {
+            Button(settings.t("复制标注摘录", "Copy Annotations")) {
                 active?.copyAnnotationsAsMarkdown()
             }
             .disabled(active?.annotations.isEmpty ?? true)
@@ -358,8 +379,10 @@ struct VellumCommands: Commands {
         }
 
         CommandMenu(settings.t("页面", "Pages")) {
-            Button(settings.t("打开 / 关闭页面缩略图管理", "Toggle Page Thumbnails")) {
-                active?.togglePageThumbnails()
+            Button(settings.t("打开或关闭页面缩略图", "Toggle Page Thumbnails")) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                    active?.togglePageThumbnails()
+                }
             }
             .disabled(active?.document == nil)
 

@@ -27,12 +27,12 @@ public struct ContentView: View {
             SidebarView(state: focusedState)
         } detail: {
             VStack(spacing: 0) {
-                // Authentic macOS Preview-style equal-width tab bar (appears when 2+ tabs are open)
+                // Authentic macOS Preview-style equal-width tab bar (larger 13pt text, drag-reorder & tear-off)
                 if !isPureFullScreen && workspace.tabs.count > 1 {
                     PreviewTabBar(workspace: workspace)
                 }
 
-                // Single pane OR Left + Right side-by-side Split View comparison
+                // Single pane OR Left + Right side-by-side Split View (same PDF or two different PDFs)
                 if let rightState = workspace.splitState {
                     HSplitView {
                         ReaderPaneView(
@@ -75,7 +75,6 @@ public struct ContentView: View {
         .toolbar(isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
         .navigationTitle(windowTitle)
         .toolbar {
-            // Single clean top-left folder menu holding Open / Show in Finder / Close Tab / Split View / Page Thumbnails
             ToolbarItemGroup(placement: .navigation) {
                 Menu {
                     Button {
@@ -105,8 +104,8 @@ public struct ContentView: View {
                     } label: {
                         Label(
                             workspace.isSplitViewActive
-                                ? settings.t("关闭分屏对比", "Close Split View")
-                                : settings.t("分屏对比", "Split View"),
+                                ? settings.t("关闭左右分屏对比", "Close Split View")
+                                : settings.t("左右分屏对比当前文档", "Split View (Compare Same PDF)"),
                             systemImage: "rectangle.split.2x1"
                         )
                     }
@@ -115,13 +114,13 @@ public struct ContentView: View {
                     Button {
                         workspace.promptOpenFileInSplitView()
                     } label: {
-                        Label(settings.t("在右侧分屏打开其他文件…", "Open File in Split View…"), systemImage: "doc.badge.plus")
+                        Label(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…"), systemImage: "doc.badge.plus")
                     }
 
                     Divider()
 
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
                             focusedState.togglePageThumbnails()
                         }
                     } label: {
@@ -134,7 +133,6 @@ public struct ContentView: View {
                 .menuIndicator(.hidden)
                 .help(settings.t("文件与分屏菜单", "File & Split View Menu"))
             }
-            // No top page counter and no top-right toolbar icons — ultra-clean Preview minimalism.
         }
         .frame(minWidth: 780, minHeight: 540)
     }
@@ -162,90 +160,121 @@ public struct ContentView: View {
     }
 }
 
-// MARK: - Authentic Apple Preview Native Equal-Width Tab Bar
+// MARK: - Apple Preview-Style Equal-Width Tab Bar (13pt text, drag-reorder, drag-off to new window)
 
 private struct PreviewTabBar: View {
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
+
     @State private var hoveredTabID: UUID? = nil
+    @State private var draggingTabID: UUID? = nil
+    @State private var dragTranslation: CGSize = .zero
+
+    private var isTearOffActive: Bool {
+        draggingTabID != nil && abs(dragTranslation.height) > 44 && workspace.tabs.count > 1
+    }
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(workspace.tabs.enumerated()), id: \.element.windowID) { idx, tab in
-                if idx > 0 {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.10))
-                        .frame(width: 0.5)
-                        .padding(.vertical, 4)
+        GeometryReader { geo in
+            let plusWidth: CGFloat = 34
+            let tabCount = max(1, workspace.tabs.count)
+            let singleTabWidth = max(80, (geo.size.width - plusWidth) / CGFloat(tabCount))
+
+            HStack(spacing: 0) {
+                ForEach(Array(workspace.tabs.enumerated()), id: \.element.windowID) { idx, tab in
+                    if idx > 0 {
+                        Rectangle()
+                            .fill(VellumPalette.hairlineBorder(colorScheme))
+                            .frame(width: 0.5)
+                            .padding(.vertical, 5)
+                    }
+                    previewTabCell(tab, index: idx, tabWidth: singleTabWidth)
                 }
-                previewTabCell(tab)
-            }
 
-            Rectangle()
-                .fill(Color.primary.opacity(0.10))
-                .frame(width: 0.5)
+                Rectangle()
+                    .fill(VellumPalette.hairlineBorder(colorScheme))
+                    .frame(width: 0.5)
 
-            Button {
-                workspace.openNewEmptyTab()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 28)
-                    .contentShape(Rectangle())
+                Button {
+                    workspace.openNewEmptyTab()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: plusWidth, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(VellumPalette.sidebarBackground(colorScheme))
+                .help(settings.t("新建标签页 (⌘T)", "New Tab (⌘T)"))
             }
-            .buttonStyle(.plain)
-            .background(inactiveTabBackground)
-            .help(settings.t("新建标签页 (⌘T)", "New Tab (⌘T)"))
         }
-        .frame(height: 28)
+        .frame(height: 34)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color.primary.opacity(0.10))
+                .fill(VellumPalette.hairlineBorder(colorScheme))
                 .frame(height: 0.5)
         }
+        .overlay(alignment: .bottom) {
+            if isTearOffActive {
+                Text(settings.t("松开即可分离为独立窗口", "Release to detach into a new window"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .vellumGlassRounded(5)
+                    .offset(y: 34)
+                    .allowsHitTesting(false)
+            }
+        }
+        .zIndex(50)
     }
 
-    private var inactiveTabBackground: Color {
-        VellumPalette.sidebarBackground(colorScheme)
-    }
-
-    private func previewTabCell(_ tab: ReaderState) -> some View {
+    private func previewTabCell(_ tab: ReaderState, index: Int, tabWidth: CGFloat) -> some View {
         let isActive = tab.windowID == workspace.activeTabID
         let isHovered = hoveredTabID == tab.windowID
+        let isDragging = draggingTabID == tab.windowID
         let title = tab.fileURL?.lastPathComponent ?? settings.t("未命名", "Untitled")
 
         return ZStack {
-            // Subtle hover close button on the left (exact Apple Preview / Safari tab layout)
             HStack {
                 Button {
                     workspace.closeTab(tab.windowID)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 15, height: 15)
+                        .frame(width: 17, height: 17)
                         .background(
                             isHovered ? Color.primary.opacity(0.11) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
                 .opacity(isHovered ? 1.0 : 0.0)
-                .padding(.leading, 8)
+                .padding(.leading, 9)
                 Spacer()
             }
 
             Text(tab.hasUnsavedAnnotations ? "\(title) •" : title)
-                .font(.system(size: 11.5, weight: isActive ? .medium : .regular))
+                .font(.system(size: 13, weight: isActive ? .medium : .regular))
                 .foregroundStyle(isActive ? .primary : .secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(isActive ? VellumPalette.canvasBackground(colorScheme) : inactiveTabBackground)
+        .background(isActive ? VellumPalette.canvasBackground(colorScheme) : VellumPalette.sidebarBackground(colorScheme))
+        .overlay(
+            RoundedRectangle(cornerRadius: isDragging && isTearOffActive ? 5 : 0, style: .continuous)
+                .strokeBorder(
+                    isDragging && isTearOffActive ? VellumPalette.accent(colorScheme) : Color.clear,
+                    lineWidth: 1.5
+                )
+        )
+        .offset(x: isDragging ? dragTranslation.width * 0.35 : 0, y: isDragging && isTearOffActive ? 6 : 0)
+        .opacity(isDragging && isTearOffActive ? 0.82 : 1.0)
+        .zIndex(isDragging ? 20 : 0)
         .contentShape(Rectangle())
         .onHover { inside in
             hoveredTabID = inside ? tab.windowID : (hoveredTabID == tab.windowID ? nil : hoveredTabID)
@@ -254,6 +283,45 @@ private struct PreviewTabBar: View {
             workspace.activeTabID = tab.windowID
             workspace.activePane = .left
         }
+        .gesture(
+            DragGesture(minimumDistance: 6)
+                .onChanged { value in
+                    if draggingTabID == nil {
+                        draggingTabID = tab.windowID
+                        workspace.activeTabID = tab.windowID
+                        workspace.activePane = .left
+                    }
+                    dragTranslation = value.translation
+
+                    // Live horizontal tab swap when dragging sideways inside the tab strip
+                    if abs(value.translation.height) <= 44,
+                       let currentIdx = workspace.tabs.firstIndex(where: { $0.windowID == tab.windowID }) {
+                        let threshold = tabWidth * 0.55
+                        if value.translation.width > threshold && currentIdx < workspace.tabs.count - 1 {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                workspace.moveTab(id: tab.windowID, toIndex: currentIdx + 1)
+                            }
+                            dragTranslation.width = 0
+                        } else if value.translation.width < -threshold && currentIdx > 0 {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                workspace.moveTab(id: tab.windowID, toIndex: currentIdx - 1)
+                            }
+                            dragTranslation.width = 0
+                        }
+                    }
+                }
+                .onEnded { value in
+                    let shouldDetach = abs(value.translation.height) > 44 && workspace.tabs.count > 1
+                    let targetID = tab.windowID
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        draggingTabID = nil
+                        dragTranslation = .zero
+                    }
+                    if shouldDetach {
+                        workspace.detachTabToNewWindow(targetID)
+                    }
+                }
+        )
         .contextMenu {
             Button {
                 workspace.showFileInFinder(tab.fileURL)
@@ -268,6 +336,14 @@ private struct PreviewTabBar: View {
                 Label(settings.t("关闭标签页", "Close Tab"), systemImage: "xmark.square")
             }
 
+            if workspace.tabs.count > 1 {
+                Button {
+                    workspace.detachTabToNewWindow(tab.windowID)
+                } label: {
+                    Label(settings.t("移至独立窗口", "Move Tab to New Window"), systemImage: "macwindow.badge.plus")
+                }
+            }
+
             Divider()
 
             Button {
@@ -275,8 +351,8 @@ private struct PreviewTabBar: View {
             } label: {
                 Label(
                     workspace.isSplitViewActive
-                        ? settings.t("关闭分屏对比", "Close Split View")
-                        : settings.t("分屏对比", "Split View"),
+                        ? settings.t("关闭左右分屏对比", "Close Split View")
+                        : settings.t("左右分屏对比当前文档", "Split View (Compare Same PDF)"),
                     systemImage: "rectangle.split.2x1"
                 )
             }
@@ -284,7 +360,7 @@ private struct PreviewTabBar: View {
             Button {
                 workspace.promptOpenFileInSplitView()
             } label: {
-                Label(settings.t("在右侧分屏打开其他文件…", "Open File in Split View…"), systemImage: "doc.badge.plus")
+                Label(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…"), systemImage: "doc.badge.plus")
             }
         }
     }
@@ -296,12 +372,13 @@ private struct SplitPaneHeaderBar: View {
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject var rightState: ReaderState
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
     let isFocused: Bool
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Text(rightState.fileURL?.lastPathComponent ?? settings.t("右侧对比视图", "Comparison Pane"))
-                .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
+                .font(.system(size: 12.5, weight: isFocused ? .semibold : .regular))
                 .foregroundStyle(isFocused ? .primary : .secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -309,28 +386,40 @@ private struct SplitPaneHeaderBar: View {
             Spacer()
 
             Button {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                    rightState.togglePageThumbnails()
+                }
+            } label: {
+                Image(systemName: rightState.showPageThumbnails ? "square.grid.2x2.fill" : "square.grid.2x2")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(rightState.showPageThumbnails ? VellumPalette.accent(colorScheme) : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(settings.t("右侧页面缩略图", "Right Pane Page Thumbnails"))
+
+            Button {
                 workspace.promptOpenFileInSplitView()
             } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help(settings.t("在右侧打开其他文件对比", "Open another file in split pane"))
+            .help(settings.t("在右侧打开其他文档对比", "Open another PDF in split pane"))
 
             Button {
                 workspace.closeSplitView()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help(settings.t("关闭分屏对比", "Close Split View"))
+            .help(settings.t("关闭左右分屏对比", "Close Split View"))
         }
         .padding(.horizontal, 12)
-        .frame(height: 28)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(height: 30)
+        .background(VellumPalette.canvasBackground(colorScheme))
         .contentShape(Rectangle())
         .onTapGesture {
             workspace.activePane = .right
@@ -346,7 +435,7 @@ private struct SplitPaneHeaderBar: View {
             Button {
                 workspace.promptOpenFileInSplitView()
             } label: {
-                Label(settings.t("打开其他文件对比…", "Open Another File…"), systemImage: "doc.badge.plus")
+                Label(settings.t("打开其他文档对比…", "Open Another PDF…"), systemImage: "doc.badge.plus")
             }
 
             Button {
@@ -360,13 +449,13 @@ private struct SplitPaneHeaderBar: View {
             Button {
                 workspace.closeSplitView()
             } label: {
-                Label(settings.t("关闭分屏对比", "Close Split View"), systemImage: "xmark.square")
+                Label(settings.t("关闭左右分屏对比", "Close Split View"), systemImage: "xmark.square")
             }
         }
     }
 }
 
-// MARK: - Reusable Single Reader Pane
+// MARK: - Reusable Single Reader Pane (With Silky 1:1 Preview Contact Sheet Zoom Spring Transition)
 
 private struct ReaderPaneView: View {
     @ObservedObject var state: ReaderState
@@ -378,26 +467,33 @@ private struct ReaderPaneView: View {
     let onActivatePane: () -> Void
     let onOpenFilePanel: () -> Void
 
+    private var contactSheetSpring: Animation {
+        .spring(response: 0.34, dampingFraction: 0.87)
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 if state.document != nil {
+                    // Main PDF canvas smoothly zooms out & fades when entering Contact Sheet (exact Apple Preview feel)
                     VellumPDFView(state: state)
                         .ignoresSafeArea(state.isPureFullScreen ? .all : .container, edges: state.isPureFullScreen ? .all : .bottom)
+                        .scaleEffect(state.showPageThumbnails ? 1.045 : 1.0)
                         .opacity(state.showPageThumbnails ? 0 : 1)
                         .allowsHitTesting(!state.showPageThumbnails)
+                        .animation(contactSheetSpring, value: state.showPageThumbnails)
 
                     if state.showPageThumbnails {
                         PageThumbnailsView(state: state)
-                            .transition(.opacity)
+                            .transition(.scale(scale: 0.93).combined(with: .opacity))
                             .zIndex(18)
                     }
                 } else {
                     welcomeDropZone
                 }
 
-                // PDF Expert floating color/style bubble right above selected text (5pt corners)
-                if let selCtx = state.selectionPopover, state.document != nil {
+                // PDF Expert floating color/underline/strikeout bubble (5pt corners)
+                if let selCtx = state.selectionPopover, state.document != nil, !state.showPageThumbnails {
                     SelectionAnnotationBubble(
                         state: state,
                         context: selCtx,
@@ -407,8 +503,8 @@ private struct ReaderPaneView: View {
                     .zIndex(30)
                 }
 
-                // PDF Expert floating edit/recolor/note/delete bubble for clicked annotation (5pt corners)
-                if let editCtx = state.editingAnnotation, state.document != nil {
+                // PDF Expert floating edit/recolor/note/delete bubble (5pt corners)
+                if let editCtx = state.editingAnnotation, state.document != nil, !state.showPageThumbnails {
                     EditAnnotationBubble(
                         state: state,
                         context: editCtx,
@@ -431,7 +527,7 @@ private struct ReaderPaneView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "rectangle.dashed")
                             .foregroundStyle(settings.defaultAnnotationColor.swiftUIColor)
-                        Text(settings.t("拖动框选公式或图表区域 · 按 Esc 退出", "Drag to box an equation or figure · Press Esc to exit"))
+                        Text(settings.t("拖动框选公式或图表区域 · 按返回键退出", "Drag to box an equation or figure · Press Esc to exit"))
                             .font(.system(size: 12, weight: .medium))
                         Button {
                             state.isAreaSelectionMode = false
@@ -475,27 +571,8 @@ private struct ReaderPaneView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .zIndex(20)
                 }
-
-                // Bottom-right dynamic page indicator — appears ONLY while scrolling (page / total)
-                if state.showScrollPageHUD && state.pageCount > 0 && !state.showPageThumbnails {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            Text("\(state.currentPageIndex + 1) / \(state.pageCount)")
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .vellumGlassRounded(5)
-                                .padding(.trailing, 18)
-                                .padding(.bottom, 16)
-                        }
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                    .zIndex(22)
-                }
             }
+            .animation(contactSheetSpring, value: state.showPageThumbnails)
         }
         .simultaneousGesture(TapGesture().onEnded {
             if !isFocusedPane {
@@ -552,7 +629,7 @@ private struct ReaderPaneView: View {
             Text("Vellum")
                 .font(.system(size: 26, weight: .semibold))
             Text(settings.t(
-                "拖入任意文档，或按 ⌘O 打开\n划词即弹彩色标注 · 顶部菜单支持分屏对比 · ⇧⌘F 纯净全屏",
+                "拖入任意文档，或按 ⌘O 打开\n划词即弹彩色标注 · 顶部菜单支持左右分屏对比 · ⇧⌘F 纯净全屏",
                 "Drop any PDF here or press ⌘O to open\nSelect text to annotate · Split View in top menu · ⇧⌘F Pure Full Screen"
             ))
             .font(.system(size: 13))
