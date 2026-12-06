@@ -24,12 +24,7 @@ public struct ContentView: View {
 
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
-                    // Authentic macOS Preview-style equal-width tab bar (13pt text, drag-reorder & tear-off)
-                    if !workspace.isPureFullScreen && workspace.tabs.count > 1 {
-                        PreviewTabBar(workspace: workspace)
-                    }
-
-                    // Single pane OR Left + Right side-by-side Split View (same PDF or two different PDFs)
+                    // Single pane OR Left + Right side-by-side Split View (tabs live in the unified top titlebar — zero duplicate bar!)
                     if let rightState = workspace.splitState {
                         HSplitView {
                             ReaderPaneView(
@@ -104,7 +99,7 @@ public struct ContentView: View {
         }
         .background(PureFullScreenBridge(workspace: workspace))
         .toolbar(workspace.isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
-        .navigationTitle(windowTitle)
+        .navigationTitle(workspace.tabs.count > 1 ? "" : windowTitle)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 // 1:1 Apple Preview View / Hide Sidebar dropdown menu (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6)
@@ -236,6 +231,14 @@ public struct ContentView: View {
                 .menuIndicator(.hidden)
                 .help(settings.t("文件与分屏菜单", "File & Split View Menu"))
             }
+
+            // Unified titlebar tabs: when 2+ tabs are open, tabs replace the title directly in the single top bar
+            if !workspace.isPureFullScreen && workspace.tabs.count > 1 {
+                ToolbarItem(placement: .principal) {
+                    PreviewTabBar(workspace: workspace)
+                        .frame(minWidth: 360, idealWidth: 960, maxWidth: .infinity)
+                }
+            }
         }
         .frame(minWidth: 780, minHeight: 540)
     }
@@ -289,7 +292,7 @@ private struct PreviewTabBar: View {
 
     var body: some View {
         GeometryReader { geo in
-            let plusWidth: CGFloat = 34
+            let plusWidth: CGFloat = 30
             let tabCount = max(1, workspace.tabs.count)
             let singleTabWidth = max(80, (geo.size.width - plusWidth) / CGFloat(tabCount))
 
@@ -307,27 +310,31 @@ private struct PreviewTabBar: View {
                 Rectangle()
                     .fill(VellumPalette.hairlineBorder(colorScheme))
                     .frame(width: 0.5)
+                    .padding(.vertical, 5)
 
                 Button {
                     workspace.openNewEmptyTab()
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: plusWidth, height: 34)
+                        .frame(width: plusWidth, height: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .background(VellumPalette.sidebarBackground(colorScheme))
                 .help(settings.t("新建标签页 (⌘T)", "New Tab (⌘T)"))
             }
         }
-        .frame(height: 34)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(VellumPalette.hairlineBorder(colorScheme))
-                .frame(height: 0.5)
-        }
+        .frame(height: 28)
+        .background(
+            Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.6)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay(alignment: .bottom) {
             if isTearOffActive {
                 Text(settings.t("松开即可分离为独立窗口", "Release to detach into a new window"))
@@ -376,7 +383,7 @@ private struct PreviewTabBar: View {
                 .padding(.horizontal, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(isActive ? VellumPalette.canvasBackground(colorScheme) : VellumPalette.sidebarBackground(colorScheme))
+        .background(isActive ? Color(nsColor: .windowBackgroundColor) : Color.clear)
         .overlay(
             RoundedRectangle(cornerRadius: isDragging && isTearOffActive ? 5 : 0, style: .continuous)
                 .strokeBorder(

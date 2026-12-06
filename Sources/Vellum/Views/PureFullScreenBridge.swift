@@ -28,6 +28,12 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             if window.representedURL != url {
                 window.representedURL = url
             }
+            if !workspace.isPureFullScreen {
+                let desiredVis: NSWindow.TitleVisibility = workspace.tabs.count > 1 ? .hidden : .visible
+                if window.titleVisibility != desiredVis {
+                    window.titleVisibility = desiredVis
+                }
+            }
         }
     }
 
