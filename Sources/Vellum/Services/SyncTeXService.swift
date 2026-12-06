@@ -1,36 +1,36 @@
 import AppKit
 import Foundation
-import PDFKit
 
-/// Inverse SyncTeX lookup (Cmd+Shift+Click on a PDF page -> open source file at exact line).
+public struct SyncTeXLocation: Sendable {
+    public let file: String
+    public let line: Int
+    public let column: Int
+}
+
+/// Inverse SyncTeX lookup (Cmd+Shift+Click on PDF -> jump to source line in Cursor / VS Code / Zed / system editor).
 public enum SyncTeXService {
-    public struct Location: Sendable {
-        public let file: String
-        public let line: Int
-        public let column: Int
-    }
+    private static let synctexCandidates = [
+        "/Library/TeX/texbin/synctex",
+        "/opt/homebrew/bin/synctex",
+        "/usr/local/bin/synctex",
+        "/usr/bin/synctex"
+    ]
 
-    public static func inverseSearch(pdfURL: URL, pageIndex: Int, pagePoint: NSPoint, pageHeight: CGFloat) -> Location? {
-        // Check whether a companion .synctex.gz or .synctex exists next to the PDF
-        let base = pdfURL.deletingPathExtension()
-        let gz = URL(fileURLWithPath: base.path + ".synctex.gz")
-        let plain = URL(fileURLWithPath: base.path + ".synctex")
-        guard FileManager.default.fileExists(atPath: gz.path) || FileManager.default.fileExists(atPath: plain.path) else {
+    public static func inverseSearch(pdfURL: URL, pageIndex: Int, pagePoint: NSPoint, pageHeight: CGFloat) -> SyncTeXLocation? {
+        guard let synctexBin = synctexCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             return nil
         }
 
-        guard let synctexBin = findSyncTeXBinary() else {
-            return nil
-        }
-
-        // SyncTeX coordinates: 1-based page, origin at TOP-LEFT of page (PDFKit is bottom-left)
-        let pageNum = pageIndex + 1
-        let x = pagePoint.x
-        let y = max(0, pageHeight - pagePoint.y)
+        // SyncTeX expects 1-based page and top-left origin Y (PDFKit uses bottom-left)
+        let page1 = pageIndex + 1
+        let x = Int(pagePoint.x.rounded())
+        let y = Int(max(0, pageHeight - pagePoint.y).rounded())
+        let spec = "\(page1):\(x):\(y):\(pdfURL.path)"
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: synctexBin)
-        proc.arguments = ["edit", "-o", "\(pageNum):\(Int(x.rounded())):\(Int(y.rounded())):\(pdfURL.path)"]
+        proc.arguments = ["edit", "-o", spec]
+
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = Pipe()
@@ -43,58 +43,73 @@ public enum SyncTeXService {
         }
 
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let output = String(data: data, encoding: .utf8) else { return nil }
+        guard let out = String(data: data, encoding: .utf8) else { return nil }
 
         var inputFile: String?
         var lineNum: Int?
         var colNum = 1
 
-        for rawLine in output.components(separatedBy: .newlines) {
-            if rawLine.hasPrefix("Input:") {
-                inputFile = String(rawLine.dropFirst("Input:".count)).trimmingCharacters(in: .whitespaces)
-            } else if rawLine.hasPrefix("Line:") {
-                lineNum = Int(rawLine.dropFirst("Line:".count).trimmingCharacters(in: .whitespaces))
-            } else if rawLine.hasPrefix("Column:") {
-                colNum = max(1, Int(rawLine.dropFirst("Column:".count).trimmingCharacters(in: .whitespaces)) ?? 1)
-            }
-        }
-
-        guard let file = inputFile, let line = lineNum, line > 0 else { return nil }
-        return Location(file: file, line: line, column: colNum)
-    }
-
-    @MainActor
-    public static func openInEditor(_ loc: Location) -> String {
-        let candidates: [(String, String, [String])] = [
-            ("Cursor", "/usr/local/bin/cursor", ["-g", "\(loc.file):\(loc.line):\(loc.column)"]),
-            ("Cursor", "/Applications/Cursor.app/Contents/Resources/app/bin/cursor", ["-g", "\(loc.file):\(loc.line):\(loc.column)"]),
-            ("VS Code", "/usr/local/bin/code", ["-g", "\(loc.file):\(loc.line):\(loc.column)"]),
-            ("VS Code", "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code", ["-g", "\(loc.file):\(loc.line):\(loc.column)"]),
-            ("Zed", "/usr/local/bin/zed", ["\(loc.file):\(loc.line):\(loc.column)"]),
-        ]
-        for (name, path, args) in candidates {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: path)
-                proc.arguments = args
-                if (try? proc.run()) != nil {
-                    let fname = URL(fileURLWithPath: loc.file).lastPathComponent
-                    return "SyncTeX → \(name): \(fname):\(loc.line)"
+        for raw in out.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Input:") {
+                inputFile = String(line.dropFirst("Input:".count)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("Line:") {
+                lineNum = Int(line.dropFirst("Line:".count).trimmingCharacters(in: .whitespaces))
+            } else if line.hasPrefix("Column:") {
+                if let c = Int(line.dropFirst("Column:".count).trimmingCharacters(in: .whitespaces)), c > 0 {
+                    colNum = c
                 }
             }
         }
-        NSWorkspace.shared.open(URL(fileURLWithPath: loc.file))
-        let fname = URL(fileURLWithPath: loc.file).lastPathComponent
-        return "SyncTeX → \(fname):\(loc.line)"
+
+        guard let file = inputFile, let lineNumber = lineNum else { return nil }
+        return SyncTeXLocation(file: file, line: lineNumber, column: colNum)
     }
 
-    private static func findSyncTeXBinary() -> String? {
-        let paths = [
-            "/Library/TeX/texbin/synctex",
-            "/opt/homebrew/bin/synctex",
-            "/usr/local/bin/synctex",
-            "/usr/bin/synctex",
-        ]
-        return paths.first { FileManager.default.isExecutableFile(atPath: $0) }
+    @MainActor
+    public static func openInEditor(
+        _ loc: SyncTeXLocation,
+        preferred: SyncTeXEditorChoice = .auto,
+        english: Bool = false
+    ) -> String {
+        let target = "\(loc.file):\(loc.line):\(loc.column)"
+        let name = URL(fileURLWithPath: loc.file).lastPathComponent
+
+        let cursorBins = ["/usr/local/bin/cursor", "/opt/homebrew/bin/cursor", "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"]
+        let codeBins = ["/usr/local/bin/code", "/opt/homebrew/bin/code", "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"]
+        let zedBins = ["/usr/local/bin/zed", "/opt/homebrew/bin/zed", "/Applications/Zed.app/Contents/MacOS/cli"]
+
+        func launchCLI(_ candidates: [String], args: [String], editorName: String) -> String? {
+            guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                return nil
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: bin)
+            proc.arguments = args
+            try? proc.run()
+            return english
+                ? "Jumped to \(name):\(loc.line) (\(editorName))"
+                : "已跳转 \(name):\(loc.line)（\(editorName)）"
+        }
+
+        switch preferred {
+        case .cursor:
+            if let msg = launchCLI(cursorBins, args: ["-g", target], editorName: "Cursor") { return msg }
+        case .vscode:
+            if let msg = launchCLI(codeBins, args: ["-g", target], editorName: "VS Code") { return msg }
+        case .zed:
+            if let msg = launchCLI(zedBins, args: [target], editorName: "Zed") { return msg }
+        case .system:
+            break
+        case .auto:
+            if let msg = launchCLI(cursorBins, args: ["-g", target], editorName: "Cursor") { return msg }
+            if let msg = launchCLI(codeBins, args: ["-g", target], editorName: "VS Code") { return msg }
+            if let msg = launchCLI(zedBins, args: [target], editorName: "Zed") { return msg }
+        }
+
+        NSWorkspace.shared.open(URL(fileURLWithPath: loc.file))
+        return english
+            ? "Opened \(name) (line \(loc.line))"
+            : "已打开 \(name)（第 \(loc.line) 行）"
     }
 }

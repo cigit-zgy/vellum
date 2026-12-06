@@ -3,10 +3,12 @@ import PDFKit
 
 /// Watches a PDF file AND its parent directory so both in-place overwrites (pdflatex/xelatex)
 /// and atomic temporary-file renames (typst/pandoc/quarto) reliably trigger a debounced reload
-/// once the new PDF is completely written on disk.
+/// once the new PDF is completely written on disk, while ignoring Vellum's own annotation saves.
 public final class PDFFileWatcher: @unchecked Sendable {
     private let fileURL: URL
     private let onReload: @Sendable () -> Void
+    private let debounceProvider: @Sendable () -> TimeInterval
+    private let enabledProvider: @Sendable () -> Bool
     private let queue = DispatchQueue(label: "local.vellum.filewatcher", qos: .utility)
 
     private var dirSource: DispatchSourceFileSystemObject?
@@ -15,6 +17,7 @@ public final class PDFFileWatcher: @unchecked Sendable {
     private var fileFD: Int32 = -1
     private var debounceWork: DispatchWorkItem?
     private var lastSignature: FileSignature?
+    private var suppressedUntil: Date = .distantPast
 
     private struct FileSignature: Equatable {
         let modTime: TimeInterval
@@ -22,8 +25,15 @@ public final class PDFFileWatcher: @unchecked Sendable {
         let inode: UInt64
     }
 
-    public init(url: URL, onReload: @escaping @Sendable () -> Void) {
+    public init(
+        url: URL,
+        debounceProvider: @escaping @Sendable () -> TimeInterval = { 0.25 },
+        enabledProvider: @escaping @Sendable () -> Bool = { true },
+        onReload: @escaping @Sendable () -> Void
+    ) {
         self.fileURL = url.standardizedFileURL
+        self.debounceProvider = debounceProvider
+        self.enabledProvider = enabledProvider
         self.onReload = onReload
     }
 
@@ -51,6 +61,29 @@ public final class PDFFileWatcher: @unchecked Sendable {
         }
     }
 
+    /// Suppresses hot-reload callbacks briefly while Vellum writes annotations back to disk,
+    /// then refreshes the recorded file signature so self-writes never trigger a reload.
+    public func suppressSelfWrite(duration: TimeInterval = 1.4) {
+        queue.sync {
+            suppressedUntil = Date().addingTimeInterval(duration)
+            debounceWork?.cancel()
+            debounceWork = nil
+        }
+    }
+
+    public func syncSignatureAfterSelfWrite() {
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            if let sig = self.readSignature() {
+                let inodeChanged = self.lastSignature?.inode != sig.inode
+                self.lastSignature = sig
+                if inodeChanged {
+                    self.attachFileWatcher()
+                }
+            }
+        }
+    }
+
     private func attachDirectoryWatcher() {
         let dirURL = fileURL.deletingLastPathComponent()
         let fd = open(dirURL.path, O_EVTONLY)
@@ -62,7 +95,8 @@ public final class PDFFileWatcher: @unchecked Sendable {
             queue: queue
         )
         src.setEventHandler { [weak self] in
-            self?.scheduleCheck(delay: 0.25, retriesRemaining: 6)
+            guard let self else { return }
+            self.scheduleCheck(delay: max(0.15, self.debounceProvider()), retriesRemaining: 6)
         }
         src.setCancelHandler {
             close(fd)
@@ -83,7 +117,8 @@ public final class PDFFileWatcher: @unchecked Sendable {
             queue: queue
         )
         src.setEventHandler { [weak self] in
-            self?.scheduleCheck(delay: 0.22, retriesRemaining: 6)
+            guard let self else { return }
+            self.scheduleCheck(delay: max(0.15, self.debounceProvider()), retriesRemaining: 6)
         }
         src.setCancelHandler {
             close(fd)
@@ -102,6 +137,13 @@ public final class PDFFileWatcher: @unchecked Sendable {
     }
 
     private func checkAndTrigger(retriesRemaining: Int) {
+        guard enabledProvider() else { return }
+        if Date() < suppressedUntil {
+            if let sig = readSignature() {
+                lastSignature = sig
+            }
+            return
+        }
         guard let sig = readSignature() else {
             if retriesRemaining > 0 {
                 scheduleCheck(delay: 0.25, retriesRemaining: retriesRemaining - 1)
@@ -110,7 +152,6 @@ public final class PDFFileWatcher: @unchecked Sendable {
         }
         guard sig != lastSignature else { return }
 
-        // Ensure the PDF is fully written (valid header + %%EOF trailer) before reloading
         guard isCompletePDF(at: fileURL) else {
             if retriesRemaining > 0 {
                 scheduleCheck(delay: 0.30, retriesRemaining: retriesRemaining - 1)

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PDFKit
 import SwiftUI
@@ -8,6 +9,14 @@ public enum ReadingAppearance: String, CaseIterable, Identifiable {
     case dark = "深色护眼"
 
     public var id: String { rawValue }
+
+    public func label(english: Bool) -> String {
+        switch self {
+        case .original: return english ? "Original" : "原色"
+        case .vellum: return english ? "Warm Vellum" : "暖羊皮纸"
+        case .dark: return english ? "Smart Dark" : "深色护眼"
+        }
+    }
 
     public var iconName: String {
         switch self {
@@ -24,6 +33,14 @@ public enum DisplayLayoutMode: String, CaseIterable, Identifiable {
     case twoUp = "双页对照"
 
     public var id: String { rawValue }
+
+    public func label(english: Bool) -> String {
+        switch self {
+        case .continuous: return english ? "Continuous" : "连续滚动"
+        case .singlePage: return english ? "Single Page" : "单页"
+        case .twoUp: return english ? "Two-Page" : "双页对照"
+        }
+    }
 
     public var pdfDisplayMode: PDFDisplayMode {
         switch self {
@@ -51,11 +68,21 @@ public enum DisplayLayoutMode: String, CaseIterable, Identifiable {
 }
 
 public enum SidebarTab: String, CaseIterable, Identifiable {
-    case thumbnails = "缩略图"
-    case outline = "目录"
-    case search = "搜索"
+    case thumbnails
+    case outline
+    case annotations
+    case search
 
     public var id: String { rawValue }
+
+    public func label(english: Bool) -> String {
+        switch self {
+        case .thumbnails: return english ? "Pages" : "缩略图"
+        case .outline: return english ? "Outline" : "目录"
+        case .annotations: return english ? "Notes" : "标注"
+        case .search: return english ? "Search" : "搜索"
+        }
+    }
 }
 
 public struct OutlineNode: Identifiable {
@@ -65,24 +92,24 @@ public struct OutlineNode: Identifiable {
     public let destination: PDFDestination?
     public let children: [OutlineNode]?
 
-    public static func buildTree(from root: PDFOutline?) -> [OutlineNode] {
+    public static func buildTree(from root: PDFOutline?, english: Bool) -> [OutlineNode] {
         guard let root else { return [] }
         return (0..<root.numberOfChildren).compactMap { idx in
             guard let child = root.child(at: idx) else { return nil }
-            return makeNode(child)
+            return makeNode(child, english: english)
         }
     }
 
-    private static func makeNode(_ item: PDFOutline) -> OutlineNode {
+    private static func makeNode(_ item: PDFOutline, english: Bool) -> OutlineNode {
         let title = (item.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = item.destination ?? (item.action as? PDFActionGoTo)?.destination
         let pageLabel = dest?.page?.label ?? ""
         let kids: [OutlineNode] = (0..<item.numberOfChildren).compactMap { idx in
             guard let c = item.child(at: idx) else { return nil }
-            return makeNode(c)
+            return makeNode(c, english: english)
         }
         return OutlineNode(
-            label: title.isEmpty ? "（无标题）" : title,
+            label: title.isEmpty ? (english ? "(Untitled)" : "（无标题）") : title,
             pageLabel: pageLabel,
             destination: dest,
             children: kids.isEmpty ? nil : kids
@@ -98,15 +125,18 @@ public struct SearchHit: Identifiable {
     public let snippet: String
 }
 
+/// Per-window / per-tab independent reader state (enables native macOS multi-tab & multi-window).
 @MainActor
 public final class ReaderState: ObservableObject {
+    public let windowID = UUID()
+
     @Published public var fileURL: URL?
     @Published public var document: PDFDocument?
     @Published public var currentPageIndex: Int = 0
     @Published public var pageCount: Int = 0
     @Published public var scalePercent: Int = 100
-    @Published public var displayLayout: DisplayLayoutMode = .continuous
-    @Published public var appearance: ReadingAppearance = .original
+    @Published public var displayLayout: DisplayLayoutMode
+    @Published public var appearance: ReadingAppearance
     @Published public var sidebarTab: SidebarTab = .thumbnails
     @Published public var showSidebar: Bool = true
     @Published public var outlineNodes: [OutlineNode] = []
@@ -116,6 +146,21 @@ public final class ReaderState: ObservableObject {
     @Published public var searchHits: [SearchHit] = []
     @Published public var activeSearchIndex: Int = 0
     @Published public var showSearchBar: Bool = false
+
+    // Annotations (PDF Expert workflow)
+    @Published public var annotations: [AnnotationItem] = []
+    @Published public var annotationColorFilter: AnnotationColor? = nil
+    @Published public var activeMarkupKind: AnnotationKind = .highlight
+    @Published public var isAreaSelectionMode: Bool = false
+    @Published public var selectionPopover: SelectionPopoverContext? = nil
+    @Published public var editingAnnotation: ExistingAnnotationContext? = nil
+    @Published public var hasUnsavedAnnotations: Bool = false
+    @Published public var canUndoAnnotation: Bool = false
+
+    // Pure Full Screen (Preview-style zero-chrome canvas)
+    @Published public var isPureFullScreen: Bool = false
+    @Published public var showFullScreenHoverBar: Bool = false
+    public var sidebarVisibleBeforeFullScreen: Bool = true
 
     // Hot-reload & status toast
     @Published public var statusMessage: String?
@@ -129,17 +174,20 @@ public final class ReaderState: ObservableObject {
     private var watcher: PDFFileWatcher?
     private var statusDismissTask: DispatchWorkItem?
     private var searchTask: Task<Void, Never>?
+    private var undoStack: [AnnotationUndoAction] = []
 
-    public init() {
-        if let savedApp = UserDefaults.standard.string(forKey: "vellum.appearance"),
-           let mode = ReadingAppearance(rawValue: savedApp) {
-            self.appearance = mode
+    public init(initialURL: URL? = nil) {
+        let s = AppSettings.shared
+        self.appearance = s.defaultAppearance
+        self.displayLayout = s.defaultLayout
+        if let initialURL {
+            openFile(initialURL)
         }
     }
 
     public func setAppearance(_ mode: ReadingAppearance) {
         appearance = mode
-        UserDefaults.standard.set(mode.rawValue, forKey: "vellum.appearance")
+        AppSettings.shared.defaultAppearance = mode
     }
 
     public func openFile(_ url: URL) {
@@ -147,31 +195,51 @@ public final class ReaderState: ObservableObject {
         if let current = fileURL,
            current.standardizedFileURL.resolvingSymlinksInPath().path == canonicalNew,
            document != nil {
-            // Ignore duplicate open events (e.g. AppDelegate.open + SwiftUI onOpenURL firing together)
             return
         }
 
-        // Save previous file's position before switching
         saveCurrentPosition(immediate: true)
+        dismissAnnotationPopovers()
 
         guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
-            showToast("无法打开 PDF 文件")
+            let s = AppSettings.shared
+            showToast(s.t("无法打开 PDF 文件", "Unable to open PDF file"))
             return
         }
 
-        let saved = PositionStore.shared.position(for: url)
-        self.pendingRestorePosition = saved
+        let s = AppSettings.shared
+        let saved: SavedPosition? = s.rememberPosition ? PositionStore.shared.position(for: url) : nil
         if let saved {
+            self.pendingRestorePosition = saved
             self.displayLayout = DisplayLayoutMode.from(raw: saved.displayModeRaw)
+        } else {
+            self.displayLayout = s.defaultLayout
+            if let fixedScale = s.defaultZoomPreset.scaleFactor {
+                self.pendingRestorePosition = SavedPosition(
+                    pageIndex: 0,
+                    pointX: 0,
+                    pointY: 99999,
+                    scaleFactor: Double(fixedScale),
+                    autoScales: false,
+                    displayModeRaw: s.defaultLayout.pdfDisplayMode.rawValue
+                )
+            } else {
+                self.pendingRestorePosition = nil
+            }
         }
 
         self.fileURL = url
         self.document = doc
         self.pageCount = doc.pageCount
         self.currentPageIndex = min(saved?.pageIndex ?? 0, max(0, doc.pageCount - 1))
-        self.outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
+        self.outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot, english: s.isEnglish)
         self.searchHits = []
         self.searchQuery = ""
+        self.undoStack = []
+        self.canUndoAnnotation = false
+        self.hasUnsavedAnnotations = false
+        self.isAreaSelectionMode = false
+        refreshAnnotationsIndex()
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
 
         startWatching(url)
@@ -179,11 +247,22 @@ public final class ReaderState: ObservableObject {
 
     private func startWatching(_ url: URL) {
         watcher?.stop()
-        let w = PDFFileWatcher(url: url) { [weak self] in
-            Task { @MainActor in
-                self?.reloadCurrentDocumentPreservingPosition()
+        let w = PDFFileWatcher(
+            url: url,
+            debounceProvider: {
+                let d = UserDefaults.standard.double(forKey: "vellum.hotReloadDebounce")
+                return d > 0.05 ? d : 0.25
+            },
+            enabledProvider: {
+                if UserDefaults.standard.object(forKey: "vellum.autoHotReload") == nil { return true }
+                return UserDefaults.standard.bool(forKey: "vellum.autoHotReload")
+            },
+            onReload: { [weak self] in
+                Task { @MainActor in
+                    self?.reloadCurrentDocumentPreservingPosition()
+                }
             }
-        }
+        )
         w.start()
         self.watcher = w
     }
@@ -196,18 +275,24 @@ public final class ReaderState: ObservableObject {
             return
         }
 
+        dismissAnnotationPopovers()
         let snapshot = captureViewportSnapshot()
         self.pendingRestorePosition = snapshot
         self.document = newDoc
         self.pageCount = newDoc.pageCount
-        self.outlineNodes = OutlineNode.buildTree(from: newDoc.outlineRoot)
+        self.outlineNodes = OutlineNode.buildTree(from: newDoc.outlineRoot, english: AppSettings.shared.isEnglish)
         self.reloadTriggerCount += 1
+        self.hasUnsavedAnnotations = false
+        refreshAnnotationsIndex()
 
         if !searchQuery.isEmpty {
             performSearch(searchQuery)
         }
-        showToast("PDF 已更新 · 已保持原位置")
+        let s = AppSettings.shared
+        showToast(s.t("PDF 已更新 · 已保持原位置", "PDF reloaded · Position preserved"))
     }
+
+    // MARK: - Viewport & Navigation
 
     public func captureViewportSnapshot() -> SavedPosition? {
         guard let pdfView, let doc = pdfView.document else {
@@ -233,6 +318,7 @@ public final class ReaderState: ObservableObject {
     }
 
     public func saveCurrentPosition(immediate: Bool = false) {
+        guard AppSettings.shared.rememberPosition else { return }
         guard let url = fileURL, let snap = captureViewportSnapshot() else { return }
         PositionStore.shared.save(snap, for: url, immediate: immediate)
     }
@@ -245,13 +331,15 @@ public final class ReaderState: ObservableObject {
         }
     }
 
-    public func goToPreviousPage() {
-        pdfView?.goToPreviousPage(nil)
+    public func jumpToAnnotation(_ item: AnnotationItem) {
+        guard let pdfView else { return }
+        let topPoint = NSPoint(x: item.bounds.minX, y: item.bounds.maxY + 40)
+        let dest = PDFDestination(page: item.page, at: topPoint)
+        pdfView.go(to: dest)
     }
 
-    public func goToNextPage() {
-        pdfView?.goToNextPage(nil)
-    }
+    public func goToPreviousPage() { pdfView?.goToPreviousPage(nil) }
+    public func goToNextPage() { pdfView?.goToNextPage(nil) }
 
     public func zoomIn() {
         guard let pdfView else { return }
@@ -283,6 +371,299 @@ public final class ReaderState: ObservableObject {
         scalePercent = 100
         saveCurrentPosition()
     }
+
+    // MARK: - PDF Expert Annotations
+
+    public func dismissAnnotationPopovers() {
+        selectionPopover = nil
+        editingAnnotation = nil
+    }
+
+    public func refreshAnnotationsIndex() {
+        guard let doc = document else {
+            annotations = []
+            return
+        }
+        annotations = AnnotationEngine.extractAnnotations(from: doc)
+    }
+
+    public var filteredAnnotations: [AnnotationItem] {
+        guard let filter = annotationColorFilter else { return annotations }
+        return annotations.filter { $0.color == filter }
+    }
+
+    /// Applies highlight / underline / strikethrough to the current selection from the floating bubble.
+    public func applyTextAnnotation(
+        kind: AnnotationKind,
+        color: AnnotationColor,
+        openNoteEditorAfter: Bool = false
+    ) {
+        guard let ctx = selectionPopover else { return }
+        let s = AppSettings.shared
+        let created = AnnotationEngine.createTextMarkup(
+            from: ctx.selection,
+            kind: kind,
+            color: color,
+            highlightOpacity: s.highlightOpacity
+        )
+        guard let first = created.first else {
+            dismissAnnotationPopovers()
+            return
+        }
+
+        for pair in created {
+            undoStack.append(.added(page: pair.page, annotation: pair.annotation))
+        }
+        canUndoAnnotation = !undoStack.isEmpty
+        pdfView?.clearSelection()
+        activeMarkupKind = kind
+        s.defaultAnnotationColor = color
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+
+        if openNoteEditorAfter {
+            selectionPopover = nil
+            editingAnnotation = ExistingAnnotationContext(
+                annotation: first.annotation,
+                page: first.page,
+                kind: kind,
+                color: color,
+                anchorPoint: ctx.anchorPoint
+            )
+        } else {
+            dismissAnnotationPopovers()
+            showToast(s.t("已添加\(kind.label(english: false))", "\(kind.label(english: true)) added"))
+        }
+    }
+
+    /// Creates an area/rectangle box annotation on a page (for formulas / figures).
+    public func addRectangleAnnotation(page: PDFPage, rect: CGRect, anchorPoint: CGPoint) {
+        let s = AppSettings.shared
+        let color = s.defaultAnnotationColor
+        let annot = AnnotationEngine.createRectangle(
+            on: page,
+            rect: rect,
+            color: color,
+            highlightOpacity: s.highlightOpacity
+        )
+        undoStack.append(.added(page: page, annotation: annot))
+        canUndoAnnotation = !undoStack.isEmpty
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+        // Show edit popover right away so user can change color or attach a note
+        editingAnnotation = ExistingAnnotationContext(
+            annotation: annot,
+            page: page,
+            kind: .rectangle,
+            color: color,
+            anchorPoint: anchorPoint
+        )
+        showToast(s.t("已添加区域框选", "Area box added"))
+    }
+
+    public func updateEditingAnnotationColor(_ newColor: AnnotationColor) {
+        guard let ctx = editingAnnotation else { return }
+        let s = AppSettings.shared
+        undoStack.append(.modified(
+            annotation: ctx.annotation,
+            oldColor: ctx.annotation.color,
+            oldInterior: ctx.annotation.interiorColor,
+            oldType: ctx.annotation.type,
+            oldContents: ctx.annotation.contents
+        ))
+        canUndoAnnotation = !undoStack.isEmpty
+        AnnotationEngine.applyStyle(
+            to: ctx.annotation,
+            kind: ctx.kind,
+            color: newColor,
+            highlightOpacity: s.highlightOpacity
+        )
+        editingAnnotation = ExistingAnnotationContext(
+            annotation: ctx.annotation,
+            page: ctx.page,
+            kind: ctx.kind,
+            color: newColor,
+            anchorPoint: ctx.anchorPoint
+        )
+        s.defaultAnnotationColor = newColor
+        pdfView?.needsDisplay = true
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+    }
+
+    public func updateEditingAnnotationKind(_ newKind: AnnotationKind) {
+        guard let ctx = editingAnnotation, ctx.kind.isTextMarkup, newKind.isTextMarkup else { return }
+        let s = AppSettings.shared
+        undoStack.append(.modified(
+            annotation: ctx.annotation,
+            oldColor: ctx.annotation.color,
+            oldInterior: ctx.annotation.interiorColor,
+            oldType: ctx.annotation.type,
+            oldContents: ctx.annotation.contents
+        ))
+        canUndoAnnotation = !undoStack.isEmpty
+        AnnotationEngine.applyStyle(
+            to: ctx.annotation,
+            kind: newKind,
+            color: ctx.color,
+            highlightOpacity: s.highlightOpacity
+        )
+        editingAnnotation = ExistingAnnotationContext(
+            annotation: ctx.annotation,
+            page: ctx.page,
+            kind: newKind,
+            color: ctx.color,
+            anchorPoint: ctx.anchorPoint
+        )
+        pdfView?.needsDisplay = true
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+    }
+
+    public func updateEditingAnnotationNote(_ text: String) {
+        guard let ctx = editingAnnotation else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        undoStack.append(.modified(
+            annotation: ctx.annotation,
+            oldColor: ctx.annotation.color,
+            oldInterior: ctx.annotation.interiorColor,
+            oldType: ctx.annotation.type,
+            oldContents: ctx.annotation.contents
+        ))
+        canUndoAnnotation = !undoStack.isEmpty
+        ctx.annotation.contents = trimmed.isEmpty ? nil : trimmed
+        pdfView?.needsDisplay = true
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+        let s = AppSettings.shared
+        showToast(s.t("笔记已保存", "Note saved"))
+    }
+
+    public func deleteEditingAnnotation() {
+        guard let ctx = editingAnnotation else { return }
+        deleteAnnotation(ctx.annotation, on: ctx.page)
+        dismissAnnotationPopovers()
+    }
+
+    public func deleteAnnotation(_ annotation: PDFAnnotation, on page: PDFPage) {
+        page.removeAnnotation(annotation)
+        undoStack.append(.removed(page: page, annotation: annotation))
+        canUndoAnnotation = !undoStack.isEmpty
+        pdfView?.needsDisplay = true
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+        let s = AppSettings.shared
+        showToast(s.t("已删除标注", "Annotation deleted"))
+    }
+
+    public func undoLastAnnotation() {
+        guard let last = undoStack.popLast() else { return }
+        canUndoAnnotation = !undoStack.isEmpty
+        switch last {
+        case let .added(page, annotation):
+            page.removeAnnotation(annotation)
+        case let .removed(page, annotation):
+            page.addAnnotation(annotation)
+        case let .modified(annotation, oldColor, oldInterior, oldType, oldContents):
+            annotation.color = oldColor
+            annotation.interiorColor = oldInterior
+            annotation.type = oldType
+            annotation.contents = oldContents
+        }
+        dismissAnnotationPopovers()
+        pdfView?.needsDisplay = true
+        refreshAnnotationsIndex()
+        persistAnnotationsIfNeeded()
+        let s = AppSettings.shared
+        showToast(s.t("已撤销标注操作", "Annotation undone"))
+    }
+
+    private func persistAnnotationsIfNeeded() {
+        if AppSettings.shared.autoSaveAnnotations {
+            saveAnnotationsToPDF(silent: true)
+        } else {
+            hasUnsavedAnnotations = true
+        }
+    }
+
+    /// Atomically writes annotations back to the PDF file while suppressing PDFFileWatcher self-trigger.
+    @discardableResult
+    public func saveAnnotationsToPDF(silent: Bool = false) -> Bool {
+        guard let doc = document, let url = fileURL else { return false }
+        let s = AppSettings.shared
+        watcher?.suppressSelfWrite(duration: 1.6)
+        guard let pdfData = doc.dataRepresentation() else {
+            if !silent {
+                showToast(s.t("保存失败：无法序列化 PDF", "Save failed: unable to serialize PDF"))
+            }
+            return false
+        }
+        do {
+            try pdfData.write(to: url, options: .atomic)
+            watcher?.syncSignatureAfterSelfWrite()
+            hasUnsavedAnnotations = false
+            if !silent {
+                showToast(s.t("标注已保存到 PDF", "Annotations saved to PDF"))
+            }
+            return true
+        } catch {
+            if !silent {
+                showToast(s.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"))
+            }
+            return false
+        }
+    }
+
+    public func copyAnnotationsAsMarkdown() {
+        let s = AppSettings.shared
+        let items = filteredAnnotations
+        guard !items.isEmpty else {
+            showToast(s.t("暂无可导出的标注", "No annotations to export"))
+            return
+        }
+        let title = fileURL?.deletingPathExtension().lastPathComponent ?? "Vellum"
+        let md = AnnotationEngine.exportMarkdown(title: title, items: items, english: s.isEnglish)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        showToast(s.t("已复制 \(items.count) 条 Markdown 标注", "Copied \(items.count) annotations as Markdown"))
+    }
+
+    public func exportAnnotationsToMarkdownFile() {
+        let s = AppSettings.shared
+        let items = filteredAnnotations
+        guard !items.isEmpty else {
+            showToast(s.t("暂无可导出的标注", "No annotations to export"))
+            return
+        }
+        let title = fileURL?.deletingPathExtension().lastPathComponent ?? "Vellum"
+        let md = AnnotationEngine.exportMarkdown(title: title, items: items, english: s.isEnglish)
+
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(title)-notes.md"
+        panel.allowedContentTypes = [.plainText]
+        if panel.runModal() == .OK, let dest = panel.url {
+            try? md.write(to: dest, atomically: true, encoding: .utf8)
+            showToast(s.t("已导出至 \(dest.lastPathComponent)", "Exported to \(dest.lastPathComponent)"))
+        }
+    }
+
+    // MARK: - Pure Full Screen
+
+    public func togglePureFullScreen() {
+        if !isPureFullScreen {
+            sidebarVisibleBeforeFullScreen = showSidebar
+            showSidebar = false
+            dismissAnnotationPopovers()
+            isPureFullScreen = true
+            showFullScreenHoverBar = false
+        } else {
+            isPureFullScreen = false
+            showFullScreenHoverBar = false
+            showSidebar = sidebarVisibleBeforeFullScreen
+        }
+    }
+
+    // MARK: - Search
 
     public func performSearch(_ query: String) {
         searchTask?.cancel()
@@ -328,15 +709,11 @@ public final class ReaderState: ObservableObject {
         pdfView?.go(to: hit.selection)
     }
 
-    public func nextSearchHit() {
-        selectSearchHit(at: activeSearchIndex + 1)
-    }
-
-    public func previousSearchHit() {
-        selectSearchHit(at: activeSearchIndex - 1)
-    }
+    public func nextSearchHit() { selectSearchHit(at: activeSearchIndex + 1) }
+    public func previousSearchHit() { selectSearchHit(at: activeSearchIndex - 1) }
 
     public func showToast(_ text: String) {
+        guard AppSettings.shared.showStatusToast else { return }
         statusMessage = text
         statusDismissTask?.cancel()
         let item = DispatchWorkItem { [weak self] in
