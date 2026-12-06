@@ -143,6 +143,7 @@ struct VellumApp: App {
         WindowGroup(id: "reader") {
             ReaderWindowRoot()
                 .preferredColorScheme(settings.appTheme.colorScheme)
+                .tint(Color(red: 0.851, green: 0.467, blue: 0.341))
         }
         .handlesExternalEvents(matching: ["vellum-open"])
         .windowToolbarStyle(.unified)
@@ -153,6 +154,7 @@ struct VellumApp: App {
         Settings {
             PreferencesView()
                 .preferredColorScheme(settings.appTheme.colorScheme)
+                .tint(Color(red: 0.851, green: 0.467, blue: 0.341))
         }
     }
 }

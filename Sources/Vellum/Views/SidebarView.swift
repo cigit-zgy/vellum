@@ -27,10 +27,11 @@ struct NativeThumbnailView: NSViewRepresentable {
 struct SidebarView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
-            // Pure icon-only tab selector (no text labels)
+            // Minimal 3-icon switcher (Pages / Outline / Notes) — T3 Code Claude chrome
             HStack(spacing: 4) {
                 ForEach(SidebarTab.allCases) { tab in
                     Button {
@@ -40,10 +41,10 @@ struct SidebarView: View {
                             .font(.system(size: 13.5, weight: state.sidebarTab == tab ? .semibold : .regular))
                             .frame(maxWidth: .infinity, minHeight: 28)
                             .background(
-                                state.sidebarTab == tab ? Color.accentColor.opacity(0.18) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                state.sidebarTab == tab ? VellumPalette.controlSurface(colorScheme) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                             )
-                            .foregroundStyle(state.sidebarTab == tab ? Color.accentColor : .secondary)
+                            .foregroundStyle(state.sidebarTab == tab ? VellumPalette.accent(colorScheme) : .secondary)
                     }
                     .buttonStyle(.plain)
                     .help(tab.label(english: settings.isEnglish))
@@ -52,51 +53,26 @@ struct SidebarView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
 
-            Divider()
+            Rectangle()
+                .fill(VellumPalette.hairlineBorder(colorScheme))
+                .frame(height: 0.5)
 
             switch state.sidebarTab {
             case .thumbnails:
                 if state.document != nil {
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text(settings.t("共 \(state.pageCount) 页", "\(state.pageCount) pages"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    state.togglePageThumbnails()
-                                }
-                            } label: {
-                                Label(
-                                    state.showPageThumbnails
-                                        ? settings.t("返回阅读", "Reader")
-                                        : settings.t("管理页面", "Manage"),
-                                    systemImage: "square.grid.2x2"
-                                )
-                                .font(.system(size: 11, weight: .medium))
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-
-                        Divider()
-
-                        NativeThumbnailView(
-                            pdfView: state.pdfView,
-                            reloadToken: state.reloadTriggerCount,
-                            attachToken: state.pdfViewAttachToken
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                    NativeThumbnailView(
+                        pdfView: state.pdfView,
+                        reloadToken: state.reloadTriggerCount,
+                        attachToken: state.pdfViewAttachToken
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    emptyHint(settings.t("打开 PDF 后显示页面缩略图", "Open a PDF to browse thumbnails"))
+                    emptyHint(settings.t("打开文档后显示页面缩略图", "Open a PDF to browse thumbnails"))
                 }
 
             case .outline:
                 if state.outlineNodes.isEmpty {
-                    emptyHint(settings.t("该文档没有内置目录", "No table of contents in this document"))
+                    emptyHint(settings.t("该文档没有内置目录", "No table of contents"))
                 } else {
                     List(state.outlineNodes, children: \.children) { node in
                         Button {
@@ -126,7 +102,7 @@ struct SidebarView: View {
                 annotationsTab
             }
         }
-        .frame(minWidth: 210, idealWidth: 240, maxWidth: 340)
+        .frame(minWidth: 200, idealWidth: 230, maxWidth: 320)
     }
 
     private func iconName(for tab: SidebarTab) -> String {
@@ -139,29 +115,16 @@ struct SidebarView: View {
 
     private var annotationsTab: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Button {
-                        state.annotationColorFilter = nil
-                    } label: {
-                        Text(settings.t("全部", "All"))
-                            .font(.system(size: 11, weight: state.annotationColorFilter == nil ? .semibold : .regular))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                state.annotationColorFilter == nil ? Color.accentColor.opacity(0.20) : Color.clear,
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-
+            // Minimal color filter strip only (no Copy Notes / Export buttons)
+            if !state.annotations.isEmpty {
+                HStack(spacing: 7) {
                     ForEach(AnnotationColor.allCases) { swatch in
                         Button {
                             state.annotationColorFilter = (state.annotationColorFilter == swatch) ? nil : swatch
                         } label: {
                             Circle()
                                 .fill(swatch.swiftUIColor)
-                                .frame(width: 15, height: 15)
+                                .frame(width: 14, height: 14)
                                 .overlay(
                                     Circle().strokeBorder(
                                         state.annotationColorFilter == swatch ? Color.primary : Color.black.opacity(0.24),
@@ -174,40 +137,16 @@ struct SidebarView: View {
                     }
                     Spacer()
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
 
-                HStack(spacing: 6) {
-                    Text(settings.t("共 \(state.filteredAnnotations.count) 条标注", "\(state.filteredAnnotations.count) notes"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        state.copyAnnotationsAsMarkdown()
-                    } label: {
-                        Label(settings.t("复制摘录", "Copy Notes"), systemImage: "doc.on.doc")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.borderless)
-                    .help(settings.t("复制为 Markdown 笔记摘录", "Copy annotations as Markdown"))
-
-                    Button {
-                        state.exportAnnotationsToMarkdownFile()
-                    } label: {
-                        Label(settings.t("导出", "Export"), systemImage: "square.and.arrow.up")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.borderless)
-                    .help(settings.t("导出为笔记文件", "Export annotations file"))
-                }
+                Divider()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-
-            Divider()
 
             if state.filteredAnnotations.isEmpty {
                 emptyHint(settings.t(
-                    "划词选中文字即可弹出彩色标注气泡\n支持荧光高亮、下划线、删除线与便签笔记",
-                    "Select any text to open the color bubble\nSupports Highlight, Underline, Strikethrough & Notes"
+                    "划词选中文字即可添加标注",
+                    "Select text to annotate"
                 ))
             } else {
                 List(state.filteredAnnotations) { item in
@@ -217,16 +156,13 @@ struct SidebarView: View {
                         HStack(alignment: .top, spacing: 8) {
                             RoundedRectangle(cornerRadius: 2)
                                 .fill(item.color.swiftUIColor)
-                                .frame(width: 4)
+                                .frame(width: 3.5)
                                 .padding(.vertical, 2)
 
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 5) {
                                     Image(systemName: item.kind.iconName)
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary)
-                                    Text(item.kind.label(english: settings.isEnglish))
-                                        .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     Text(settings.t("第 \(item.pageLabel) 页", "Page \(item.pageLabel)"))
@@ -254,7 +190,7 @@ struct SidebarView: View {
                                     }
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 4)
-                                    .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 }
                             }
                         }

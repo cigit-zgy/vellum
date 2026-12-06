@@ -194,7 +194,7 @@ public final class InteractivePDFView: PDFView {
         }()
         shape.strokeColor = areaStrokeColor.cgColor
         shape.fillColor = areaStrokeColor.withAlphaComponent(0.14).cgColor
-        shape.path = CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil)
+        shape.path = CGPath(roundedRect: rect, cornerWidth: 5, cornerHeight: 5, transform: nil)
     }
 
     private func clearRubberBand() {
@@ -378,7 +378,8 @@ public struct VellumPDFView: NSViewRepresentable {
         switch mode {
         case .original:
             view.contentFilters = []
-            view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.14, green: 0.15, blue: 0.16, alpha: 1.0), inverted: false)
+            // Match T3 Code Claude warm charcoal canvas (#262624)
+            view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.149, green: 0.149, blue: 0.141, alpha: 1.0), inverted: false)
         case .vellum:
             // Scalable warm parchment tint tuned for 5K glossy screens (default #F6EEDB at 1.0)
             let rGain = 1.0 - (0.035 * warmth)
@@ -470,6 +471,7 @@ public struct VellumPDFView: NSViewRepresentable {
                         if self.state.selectionPopover != nil || self.state.editingAnnotation != nil {
                             self.state.dismissAnnotationPopovers()
                         }
+                        self.state.flashScrollPageHUD()
                         self.state.saveCurrentPosition(immediate: false)
                     }
                 })
@@ -482,6 +484,7 @@ public struct VellumPDFView: NSViewRepresentable {
                 let idx = doc.index(for: page)
                 if state.currentPageIndex != idx {
                     state.currentPageIndex = idx
+                    state.flashScrollPageHUD()
                 }
             }
             let pct = Int((view.scaleFactor * 100).rounded())

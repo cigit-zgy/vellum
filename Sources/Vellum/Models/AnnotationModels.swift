@@ -112,14 +112,14 @@ public final class VellumHighlightAnnotation: PDFAnnotation {
                     width: max(1, maxX - minX),
                     height: max(1, maxY - minY)
                 )
-                let radius = min(3.0, min(rect.width, rect.height) * 0.25)
+                let radius = min(5.0, min(rect.width, rect.height) * 0.35)
                 let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
                 context.addPath(path)
                 context.fillPath()
                 idx += 4
             }
         } else {
-            let radius = min(3.0, min(bounds.width, bounds.height) * 0.25)
+            let radius = min(5.0, min(bounds.width, bounds.height) * 0.35)
             let path = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
             context.addPath(path)
             context.fillPath()
@@ -148,11 +148,11 @@ public enum AnnotationEngine {
                 let raw = line.bounds(for: page)
                 guard !raw.isNull, !raw.isEmpty, raw.width > 0.5, raw.height > 0.5 else { continue }
 
-                // Expand fluorescent marker height generously for Highlight; keep exact text box for Underline/StrikeOut
+                // PDF Expert-style snug highlighter padding (never bleeds into adjacent lines)
                 let adjusted: CGRect
                 if kind == .highlight {
-                    let padY = max(3.2, raw.height * 0.26)
-                    let padX: CGFloat = 2.2
+                    let padY = max(1.0, raw.height * 0.08)
+                    let padX: CGFloat = 1.4
                     let pageBounds = page.bounds(for: .cropBox)
                     adjusted = raw.insetBy(dx: -padX, dy: -padY).intersection(pageBounds)
                 } else {

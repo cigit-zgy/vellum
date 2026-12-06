@@ -92,10 +92,16 @@ public struct OutlineNode: Identifiable {
 
     public static func buildTree(from root: PDFOutline?, english: Bool) -> [OutlineNode] {
         guard let root else { return [] }
-        return (0..<root.numberOfChildren).compactMap { idx in
+        var nodes: [OutlineNode] = (0..<root.numberOfChildren).compactMap { idx in
             guard let child = root.child(at: idx) else { return nil }
             return makeNode(child, english: english)
         }
+        // Auto-unwrap single top-level wrapper node (e.g., paper title wrapping all sections)
+        // so sections like Introduction / Materials / Results appear immediately at root level.
+        while nodes.count == 1, let kids = nodes[0].children, !kids.isEmpty {
+            nodes = kids
+        }
+        return nodes
     }
 
     private static func makeNode(_ item: PDFOutline, english: Bool) -> OutlineNode {
@@ -168,8 +174,9 @@ public final class ReaderState: ObservableObject {
     @Published public var canUndoPageEdit: Bool = false
     private var pageUndoSnapshots: [Data] = []
 
-    // Hot-reload & status toast
+    // Hot-reload & status toast + bottom-right scroll page HUD
     @Published public var statusMessage: String?
+    @Published public var showScrollPageHUD: Bool = false
     @Published public var reloadTriggerCount: Int = 0
     @Published public var pdfViewAttachToken: Int = 0
 
@@ -179,6 +186,7 @@ public final class ReaderState: ObservableObject {
 
     private var watcher: PDFFileWatcher?
     private var statusDismissTask: DispatchWorkItem?
+    private var scrollHUDDismissTask: DispatchWorkItem?
     private var searchTask: Task<Void, Never>?
     private var undoStack: [AnnotationUndoAction] = []
 
@@ -1001,6 +1009,25 @@ public final class ReaderState: ObservableObject {
 
     public func nextSearchHit() { selectSearchHit(at: activeSearchIndex + 1) }
     public func previousSearchHit() { selectSearchHit(at: activeSearchIndex - 1) }
+
+    public func flashScrollPageHUD() {
+        guard pageCount > 0 else { return }
+        if !showScrollPageHUD {
+            withAnimation(.easeOut(duration: 0.14)) {
+                showScrollPageHUD = true
+            }
+        }
+        scrollHUDDismissTask?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                withAnimation(.easeOut(duration: 0.28)) {
+                    self?.showScrollPageHUD = false
+                }
+            }
+        }
+        scrollHUDDismissTask = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
 
     public func showToast(_ text: String) {
         guard AppSettings.shared.showStatusToast else { return }

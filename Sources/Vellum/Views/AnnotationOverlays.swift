@@ -25,7 +25,7 @@ public struct SelectionAnnotationBubble: View {
                                     state.activeMarkupKind == kind
                                     ? Color.accentColor.opacity(0.24)
                                     : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 )
                                 .foregroundStyle(state.activeMarkupKind == kind ? Color.accentColor : .primary)
                         }
@@ -76,7 +76,7 @@ public struct SelectionAnnotationBubble: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .vellumGlassRounded(3, interactive: true)
+            .vellumGlassRounded(5, interactive: true)
         }
         .position(x: pos.x, y: pos.y)
     }
@@ -118,7 +118,7 @@ public struct EditAnnotationBubble: View {
                                     .frame(width: 26, height: 24)
                                     .background(
                                         context.kind == kind ? Color.accentColor.opacity(0.24) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     )
                                     .foregroundStyle(context.kind == kind ? Color.accentColor : .primary)
                             }
@@ -186,7 +186,7 @@ public struct EditAnnotationBubble: View {
                         .frame(width: 318, height: 64)
                         .scrollContentBackground(.hidden)
                         .padding(6)
-                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
 
                     HStack(spacing: 8) {
                         Button(settings.t("收起", "Close")) {
@@ -212,7 +212,7 @@ public struct EditAnnotationBubble: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .vellumGlassRounded(3, interactive: true)
+        .vellumGlassRounded(5, interactive: true)
         .position(x: pos.x, y: pos.y)
         .onAppear {
             let existing = (context.annotation.contents ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
