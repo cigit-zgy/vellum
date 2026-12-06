@@ -25,7 +25,7 @@ public final class InteractivePDFView: PDFView {
             window?.invalidateCursorRects(for: self)
         }
     }
-    public var areaStrokeColor: NSColor = AnnotationColor.softYellow.nsColor(alpha: 0.95)
+    public var areaStrokeColor: NSColor = AnnotationColor.amberGold.nsColor(alpha: 0.95)
 
     private var areaDragStart: NSPoint?
     private var areaDragCurrent: NSPoint?
@@ -194,7 +194,7 @@ public final class InteractivePDFView: PDFView {
         }()
         shape.strokeColor = areaStrokeColor.cgColor
         shape.fillColor = areaStrokeColor.withAlphaComponent(0.14).cgColor
-        shape.path = CGPath(roundedRect: rect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+        shape.path = CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil)
     }
 
     private func clearRubberBand() {

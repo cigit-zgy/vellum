@@ -25,7 +25,7 @@ public struct SelectionAnnotationBubble: View {
                                     state.activeMarkupKind == kind
                                     ? Color.accentColor.opacity(0.24)
                                     : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 )
                                 .foregroundStyle(state.activeMarkupKind == kind ? Color.accentColor : .primary)
                         }
@@ -74,9 +74,9 @@ public struct SelectionAnnotationBubble: View {
                 .buttonStyle(.plain)
                 .help(settings.t("标注并添加便签笔记", "Annotate & add note"))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .vellumGlassCapsule(interactive: true)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .vellumGlassRounded(3, interactive: true)
         }
         .position(x: pos.x, y: pos.y)
     }
@@ -118,7 +118,7 @@ public struct EditAnnotationBubble: View {
                                     .frame(width: 26, height: 24)
                                     .background(
                                         context.kind == kind ? Color.accentColor.opacity(0.24) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: 3, style: .continuous)
                                     )
                                     .foregroundStyle(context.kind == kind ? Color.accentColor : .primary)
                             }
@@ -186,7 +186,7 @@ public struct EditAnnotationBubble: View {
                         .frame(width: 318, height: 64)
                         .scrollContentBackground(.hidden)
                         .padding(6)
-                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
 
                     HStack(spacing: 8) {
                         Button(settings.t("收起", "Close")) {
@@ -210,9 +210,9 @@ public struct EditAnnotationBubble: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .vellumGlassRounded(showNoteField ? 16 : 22, interactive: true)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .vellumGlassRounded(3, interactive: true)
         .position(x: pos.x, y: pos.y)
         .onAppear {
             let existing = (context.annotation.contents ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

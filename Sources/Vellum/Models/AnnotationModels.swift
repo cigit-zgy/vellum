@@ -31,7 +31,7 @@ public enum AnnotationKind: String, CaseIterable, Identifiable, Sendable {
 
     public func label(english: Bool) -> String {
         switch self {
-        case .highlight: return english ? "Highlight" : "背景高亮"
+        case .highlight: return english ? "Highlight" : "荧光高亮"
         case .underline: return english ? "Underline" : "下划线"
         case .strikeOut: return english ? "Strikethrough" : "删除线"
         case .rectangle: return english ? "Area Box" : "区域框选"
@@ -53,7 +53,6 @@ public enum AnnotationKind: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Parsed annotation entry displayed in the Sidebar Annotations tab & Markdown export.
 public struct AnnotationItem: Identifiable {
     public let id: String
     public let pageIndex: Int
@@ -67,13 +66,11 @@ public struct AnnotationItem: Identifiable {
     public let page: PDFPage
 }
 
-/// Floating PDF Expert-style bar context shown immediately after selecting text.
 public struct SelectionPopoverContext {
     public let selection: PDFSelection
     public let anchorPoint: CGPoint
 }
 
-/// Floating PDF Expert-style edit bar context shown when clicking an existing annotation.
 public struct ExistingAnnotationContext {
     public let annotation: PDFAnnotation
     public let page: PDFPage
@@ -82,19 +79,59 @@ public struct ExistingAnnotationContext {
     public let anchorPoint: CGPoint
 }
 
-/// Undoable annotation action for Cmd+Z support.
 public enum AnnotationUndoAction {
     case added(page: PDFPage, annotation: PDFAnnotation)
     case removed(page: PDFPage, annotation: PDFAnnotation)
     case modified(annotation: PDFAnnotation, oldColor: NSColor, oldInterior: NSColor?, oldType: String?, oldContents: String?)
 }
 
-/// Factory & utilities for creating ISO 32000-compliant PDFKit annotations interoperable
-/// with Apple Preview, PDF Expert, and Adobe Acrobat.
+/// Custom Highlight annotation that renders crisp fluorescent marker bands with a subtle 3pt corner radius
+/// (instead of macOS PDFKit's overly rounded semicircular pill endcaps), while serializing as a standard
+/// ISO 32000 PDF Highlight annotation for full compatibility with Preview & PDF Expert.
+public final class VellumHighlightAnnotation: PDFAnnotation {
+    public override func draw(with box: PDFDisplayBox, in context: CGContext) {
+        guard type == "Highlight" else {
+            super.draw(with: box, in: context)
+            return
+        }
+        context.saveGState()
+        context.setBlendMode(.multiply)
+        context.setFillColor(color.cgColor)
+
+        if let quads = quadrilateralPoints, quads.count >= 4 {
+            var idx = 0
+            while idx + 3 < quads.count {
+                let pts = (0..<4).map { quads[idx + $0].pointValue }
+                let minX = pts.map(\.x).min() ?? 0
+                let maxX = pts.map(\.x).max() ?? 0
+                let minY = pts.map(\.y).min() ?? 0
+                let maxY = pts.map(\.y).max() ?? 0
+                let rect = CGRect(
+                    x: bounds.minX + minX,
+                    y: bounds.minY + minY,
+                    width: max(1, maxX - minX),
+                    height: max(1, maxY - minY)
+                )
+                let radius = min(3.0, min(rect.width, rect.height) * 0.25)
+                let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                context.addPath(path)
+                context.fillPath()
+                idx += 4
+            }
+        } else {
+            let radius = min(3.0, min(bounds.width, bounds.height) * 0.25)
+            let path = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            context.addPath(path)
+            context.fillPath()
+        }
+        context.restoreGState()
+    }
+}
+
+/// Factory & utilities for ISO 32000-compliant PDFKit annotations.
+/// For `.highlight`, generously expands each text line's vertical height & horizontal end-caps
+/// to look like a real fluorescent marker pen rather than a thin glyph-hugging strip.
 public enum AnnotationEngine {
-    /// Creates one standard PDF markup annotation per page spanned by `selection`,
-    /// populating `quadrilateralPoints` per text line so multi-line highlights/underlines/strikethroughs
-    /// act as a single cohesive annotation.
     public static func createTextMarkup(
         from selection: PDFSelection,
         kind: AnnotationKind,
@@ -105,16 +142,27 @@ public enum AnnotationEngine {
         let lineSelections = selection.selectionsByLine()
         let effectiveLines = lineSelections.isEmpty ? [selection] : lineSelections
 
-        // Group line bounds by PDFPage
         var rectsByPage: [(page: PDFPage, rects: [CGRect])] = []
         for line in effectiveLines {
             for page in line.pages {
-                let r = line.bounds(for: page)
-                guard !r.isNull, !r.isEmpty, r.width > 0.5, r.height > 0.5 else { continue }
-                if let idx = rectsByPage.firstIndex(where: { $0.page === page }) {
-                    rectsByPage[idx].rects.append(r)
+                let raw = line.bounds(for: page)
+                guard !raw.isNull, !raw.isEmpty, raw.width > 0.5, raw.height > 0.5 else { continue }
+
+                // Expand fluorescent marker height generously for Highlight; keep exact text box for Underline/StrikeOut
+                let adjusted: CGRect
+                if kind == .highlight {
+                    let padY = max(3.2, raw.height * 0.26)
+                    let padX: CGFloat = 2.2
+                    let pageBounds = page.bounds(for: .cropBox)
+                    adjusted = raw.insetBy(dx: -padX, dy: -padY).intersection(pageBounds)
                 } else {
-                    rectsByPage.append((page: page, rects: [r]))
+                    adjusted = raw
+                }
+
+                if let idx = rectsByPage.firstIndex(where: { $0.page === page }) {
+                    rectsByPage[idx].rects.append(adjusted)
+                } else {
+                    rectsByPage.append((page: page, rects: [adjusted]))
                 }
             }
         }
@@ -123,10 +171,10 @@ public enum AnnotationEngine {
         for group in rectsByPage {
             guard let first = group.rects.first else { continue }
             let unionBounds = group.rects.dropFirst().reduce(first) { $0.union($1) }
-            let annot = PDFAnnotation(bounds: unionBounds, forType: kind.pdfSubtype, withProperties: nil)
+            let annot: PDFAnnotation = (kind == .highlight)
+                ? VellumHighlightAnnotation(bounds: unionBounds, forType: .highlight, withProperties: nil)
+                : PDFAnnotation(bounds: unionBounds, forType: kind.pdfSubtype, withProperties: nil)
 
-            // Quadrilateral points are in annotation-local coordinates (relative to unionBounds.origin)
-            // PDF spec QuadPoints order per line: top-left, top-right, bottom-left, bottom-right
             var quadValues: [NSValue] = []
             for r in group.rects {
                 let x0 = r.minX - unionBounds.minX
@@ -146,7 +194,6 @@ public enum AnnotationEngine {
         return created
     }
 
-    /// Creates a crisp area/rectangle annotation for equations, tables, and figures.
     public static func createRectangle(
         on page: PDFPage,
         rect: CGRect,
@@ -173,21 +220,39 @@ public enum AnnotationEngine {
         switch kind {
         case .highlight:
             annot.type = "Highlight"
-            annot.color = color.nsColor(alpha: CGFloat(max(0.2, min(0.9, highlightOpacity))))
+            annot.color = color.nsColor(alpha: CGFloat(max(0.30, min(0.92, highlightOpacity))))
         case .underline:
             annot.type = "Underline"
-            annot.color = color.nsColor(alpha: 0.95)
+            annot.color = color.nsColor(alpha: 0.96)
         case .strikeOut:
             annot.type = "StrikeOut"
-            annot.color = color.nsColor(alpha: 0.95)
+            annot.color = color.nsColor(alpha: 0.96)
         case .rectangle:
             annot.type = "Square"
-            annot.color = color.nsColor(alpha: 0.95)
-            annot.interiorColor = color.nsColor(alpha: CGFloat(max(0.08, min(0.28, highlightOpacity * 0.28))))
+            annot.color = color.nsColor(alpha: 0.96)
+            annot.interiorColor = color.nsColor(alpha: CGFloat(max(0.10, min(0.32, highlightOpacity * 0.30))))
         }
     }
 
-    /// Extracts all Vellum-supported markup & box annotations in reading order.
+    /// Replaces loaded PDFKit Highlight annotations in memory with VellumHighlightAnnotation
+    /// so every existing highlight also renders with crisp 3pt fluorescent marker corners.
+    public static func upgradeHighlightAppearances(in doc: PDFDocument) {
+        for pageIdx in 0..<doc.pageCount {
+            guard let page = doc.page(at: pageIdx) else { continue }
+            let existing = page.annotations
+            for annot in existing {
+                guard annot.type == "Highlight", !(annot is VellumHighlightAnnotation) else { continue }
+                let upgraded = VellumHighlightAnnotation(bounds: annot.bounds, forType: .highlight, withProperties: nil)
+                upgraded.color = annot.color
+                upgraded.quadrilateralPoints = annot.quadrilateralPoints
+                upgraded.contents = annot.contents
+                upgraded.userName = annot.userName
+                page.removeAnnotation(annot)
+                page.addAnnotation(upgraded)
+            }
+        }
+    }
+
     public static func extractAnnotations(from doc: PDFDocument) -> [AnnotationItem] {
         var result: [AnnotationItem] = []
         for pageIdx in 0..<doc.pageCount {

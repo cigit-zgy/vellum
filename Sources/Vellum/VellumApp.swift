@@ -2,84 +2,71 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Multi-Window / Multi-Tab Focus & Routing
+// MARK: - Window Focus & Multi-Tab Routing
 
-private struct ActiveReaderStateKey: FocusedValueKey {
-    typealias Value = ReaderState
+private struct ActiveWorkspaceKey: FocusedValueKey {
+    typealias Value = WorkspaceController
 }
 
 extension FocusedValues {
-    var activeReaderState: ReaderState? {
-        get { self[ActiveReaderStateKey.self] }
-        set { self[ActiveReaderStateKey.self] = newValue }
+    var activeWorkspace: WorkspaceController? {
+        get { self[ActiveWorkspaceKey.self] }
+        set { self[ActiveWorkspaceKey.self] = newValue }
     }
 }
 
-/// Coordinates independent per-window ReaderState instances so multiple PDFs can be open
-/// side-by-side in native macOS tabs/windows without ever colliding on state or hot reload.
 @MainActor
 final class WindowRouter: ObservableObject {
     static let shared = WindowRouter()
 
     private struct WeakEntry {
-        weak var state: ReaderState?
+        weak var workspace: WorkspaceController?
         weak var window: NSWindow?
     }
 
     private var entries: [WeakEntry] = []
-    private(set) weak var lastActiveState: ReaderState?
+    private(set) weak var lastActiveWorkspace: WorkspaceController?
     var pendingExternalURLs: [URL] = []
     var openNewReaderWindow: (() -> Void)?
 
-    func register(_ state: ReaderState) {
+    func register(_ workspace: WorkspaceController) {
         prune()
-        if !entries.contains(where: { $0.state === state }) {
-            entries.append(WeakEntry(state: state, window: nil))
+        if !entries.contains(where: { $0.workspace === workspace }) {
+            entries.append(WeakEntry(workspace: workspace, window: nil))
         }
-        lastActiveState = state
-        if state.document == nil, !pendingExternalURLs.isEmpty {
+        lastActiveWorkspace = workspace
+        while !pendingExternalURLs.isEmpty {
             let next = pendingExternalURLs.removeFirst()
-            state.openFile(next)
+            workspace.openURL(next)
         }
     }
 
-    func unregister(_ state: ReaderState) {
-        state.saveCurrentPosition(immediate: true)
-        entries.removeAll { $0.state == nil || $0.state === state }
+    func unregister(_ workspace: WorkspaceController) {
+        workspace.saveAllPositionsImmediately()
+        entries.removeAll { $0.workspace == nil || $0.workspace === workspace }
     }
 
-    func markActive(_ state: ReaderState, window: NSWindow) {
+    func markActive(_ workspace: WorkspaceController, window: NSWindow) {
         prune()
-        if let idx = entries.firstIndex(where: { $0.state === state }) {
+        if let idx = entries.firstIndex(where: { $0.workspace === workspace }) {
             entries[idx].window = window
         } else {
-            entries.append(WeakEntry(state: state, window: window))
+            entries.append(WeakEntry(workspace: workspace, window: window))
         }
-        lastActiveState = state
+        lastActiveWorkspace = workspace
     }
 
     func routeExternalURL(_ url: URL) {
         prune()
-        let canonical = url.standardizedFileURL.resolvingSymlinksInPath().path
-
-        // 1. If already open in a tab/window, bring that window to front
-        if let existing = entries.first(where: {
-            $0.state?.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == canonical
-        }) {
-            existing.window?.makeKeyAndOrderFront(nil)
+        if let target = lastActiveWorkspace ?? entries.first?.workspace {
+            target.openURL(url)
+            if let win = entries.first(where: { $0.workspace === target })?.window {
+                win.makeKeyAndOrderFront(nil)
+            }
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        // 2. If there is an empty welcome window, open directly in it
-        if let empty = entries.first(where: { $0.state?.document == nil }), let st = empty.state {
-            st.openFile(url)
-            empty.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        // 3. Otherwise open a brand-new tab/window with its own independent ReaderState
         pendingExternalURLs.append(url)
         openNewReaderWindow?()
         NSApp.activate(ignoringOtherApps: true)
@@ -88,12 +75,12 @@ final class WindowRouter: ObservableObject {
     func saveAllPositionsImmediately() {
         prune()
         for entry in entries {
-            entry.state?.saveCurrentPosition(immediate: true)
+            entry.workspace?.saveAllPositionsImmediately()
         }
     }
 
     private func prune() {
-        entries.removeAll { $0.state == nil }
+        entries.removeAll { $0.workspace == nil }
     }
 }
 
@@ -123,22 +110,21 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Host view giving every native macOS window / tab its own independent ReaderState.
 struct ReaderWindowRoot: View {
-    @StateObject private var state = ReaderState()
+    @StateObject private var workspace = WorkspaceController()
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        ContentView(state: state)
-            .focusedSceneValue(\.activeReaderState, state)
+        ContentView(workspace: workspace)
+            .focusedSceneValue(\.activeWorkspace, workspace)
             .onAppear {
                 WindowRouter.shared.openNewReaderWindow = { [openWindow] in
                     openWindow(id: "reader")
                 }
-                WindowRouter.shared.register(state)
+                WindowRouter.shared.register(workspace)
             }
             .onDisappear {
-                WindowRouter.shared.unregister(state)
+                WindowRouter.shared.unregister(workspace)
             }
             .onOpenURL { url in
                 if url.isFileURL && url.pathExtension.lowercased() == "pdf" {
@@ -172,22 +158,31 @@ struct VellumApp: App {
 }
 
 struct VellumCommands: Commands {
-    @FocusedValue(\.activeReaderState) private var focusedState
+    @FocusedValue(\.activeWorkspace) private var focusedWorkspace
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.openWindow) private var openWindow
 
+    private var workspace: WorkspaceController? {
+        focusedWorkspace ?? WindowRouter.shared.lastActiveWorkspace
+    }
+
     private var active: ReaderState? {
-        focusedState ?? WindowRouter.shared.lastActiveState
+        workspace?.focusedState
     }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button(settings.t("新建标签页 / 窗口", "New Tab / Window")) {
-                openWindow(id: "reader")
+            Button(settings.t("新建标签页", "New Tab")) {
+                workspace?.openNewEmptyTab()
             }
             .keyboardShortcut("t", modifiers: .command)
 
-            Button(settings.t("打开 PDF…", "Open PDF…")) {
+            Button(settings.t("新建窗口", "New Window")) {
+                openWindow(id: "reader")
+            }
+            .keyboardShortcut("n", modifiers: .command)
+
+            Button(settings.t("打开文件…", "Open PDF…")) {
                 let panel = NSOpenPanel()
                 panel.allowedContentTypes = [.pdf]
                 panel.allowsMultipleSelection = true
@@ -201,7 +196,22 @@ struct VellumCommands: Commands {
 
             Divider()
 
-            Button(settings.t("保存标注至 PDF", "Save Annotations to PDF")) {
+            Button(settings.t("在访达中显示", "Show File in Finder")) {
+                workspace?.showFileInFinder(active?.fileURL)
+            }
+            .disabled(active?.fileURL == nil)
+
+            Button(settings.t("关闭当前标签页", "Close Tab")) {
+                if let ws = workspace {
+                    ws.closeTab(ws.activeTabID)
+                }
+            }
+            .keyboardShortcut("w", modifiers: .command)
+            .disabled(workspace == nil)
+
+            Divider()
+
+            Button(settings.t("保存标注至文件", "Save Annotations to PDF")) {
                 active?.saveAnnotationsToPDF(silent: false)
             }
             .keyboardShortcut("s", modifiers: .command)
@@ -230,20 +240,36 @@ struct VellumCommands: Commands {
         }
 
         CommandMenu(settings.t("视图与阅读", "View & Reading")) {
-            Button(settings.t("页面缩略图管理（PDF Expert 网格）", "Page Thumbnails Manager")) {
+            Button(settings.t("页面缩略图管理", "Page Thumbnails Manager")) {
                 active?.togglePageThumbnails()
             }
             .keyboardShortcut("t", modifiers: [.command, .shift])
             .disabled(active?.document == nil)
 
+            Button(
+                (workspace?.isSplitViewActive ?? false)
+                    ? settings.t("关闭左右分屏对比", "Close Split View")
+                    : settings.t("左右分屏对比", "Split View")
+            ) {
+                workspace?.toggleSplitView()
+            }
+            .keyboardShortcut("\\", modifiers: .command)
+            .disabled(active?.document == nil)
+
+            Button(settings.t("在右侧分屏打开其他文件…", "Open File in Split View…")) {
+                workspace?.promptOpenFileInSplitView()
+            }
+
+            Divider()
+
             Button(settings.t("完全全屏（无边纯净画布）", "Pure Full Screen (Zero Chrome)")) {
-                active?.togglePureFullScreen()
+                workspace?.activeLeftTab.togglePureFullScreen()
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
             .disabled(active?.document == nil)
 
             Button(settings.t("显示 / 隐藏侧边栏", "Toggle Sidebar")) {
-                active?.showSidebar.toggle()
+                workspace?.activeLeftTab.showSidebar.toggle()
             }
             .keyboardShortcut("s", modifiers: [.command, .control])
 
@@ -258,7 +284,7 @@ struct VellumCommands: Commands {
 
             Divider()
 
-            Button(settings.t("循环切换护眼外观", "Cycle Eye-Care Appearance")) {
+            Button(settings.t("循环切换护眼纸张", "Cycle Eye-Care Paper")) {
                 guard let active else { return }
                 let all = ReadingAppearance.allCases
                 let idx = all.firstIndex(of: active.appearance) ?? 0
@@ -313,24 +339,24 @@ struct VellumCommands: Commands {
             Divider()
 
             Button(settings.t("查看所有标注（侧边栏）", "Show Annotations Sidebar")) {
-                active?.showSidebar = true
+                workspace?.activeLeftTab.showSidebar = true
                 active?.sidebarTab = .annotations
             }
             .disabled(active?.document == nil)
 
-            Button(settings.t("复制标注为 Markdown", "Copy Annotations as Markdown")) {
+            Button(settings.t("复制标注摘录", "Copy Annotations as Markdown")) {
                 active?.copyAnnotationsAsMarkdown()
             }
             .disabled(active?.annotations.isEmpty ?? true)
 
-            Button(settings.t("导出标注为 .md 文件…", "Export Annotations to .md…")) {
+            Button(settings.t("导出标注笔记…", "Export Annotations…")) {
                 active?.exportAnnotationsToMarkdownFile()
             }
             .disabled(active?.annotations.isEmpty ?? true)
         }
 
         CommandMenu(settings.t("页面", "Pages")) {
-            Button(settings.t("打开 / 关闭页面缩略图网格", "Toggle Page Thumbnails Grid")) {
+            Button(settings.t("打开 / 关闭页面缩略图管理", "Toggle Page Thumbnails")) {
                 active?.togglePageThumbnails()
             }
             .disabled(active?.document == nil)
@@ -342,7 +368,7 @@ struct VellumCommands: Commands {
             }
             .disabled(active?.document == nil)
 
-            Button(settings.t("追加 / 插入 PDF 文件…", "Append PDF File…")) {
+            Button(settings.t("追加文件…", "Append File…")) {
                 active?.promptAppendPDFFile()
             }
             .disabled(active?.document == nil)
@@ -371,7 +397,7 @@ struct VellumCommands: Commands {
             }
             .disabled(!PDFPageClipboard.shared.hasPages || active?.document == nil)
 
-            Button(settings.t("提取选中页面为新 PDF…", "Extract Selected Pages…")) {
+            Button(settings.t("提取选中页面…", "Extract Selected Pages…")) {
                 active?.extractSelectedPages()
             }
             .disabled(active?.selectedPageIndices.isEmpty ?? true)

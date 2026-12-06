@@ -41,6 +41,14 @@ public enum AppLanguage: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    public func label(english: Bool) -> String {
+        switch self {
+        case .system: return english ? "Follow System" : "跟随系统"
+        case .zhHans: return english ? "Simplified Chinese" : "简体中文"
+        case .en: return english ? "English" : "英文"
+        }
+    }
+
     public var isEnglishEffective: Bool {
         switch self {
         case .en: return true
@@ -48,14 +56,6 @@ public enum AppLanguage: String, CaseIterable, Identifiable {
         case .system:
             let preferred = Locale.preferredLanguages.first?.lowercased() ?? "zh"
             return !preferred.hasPrefix("zh")
-        }
-    }
-
-    public func label(english: Bool) -> String {
-        switch self {
-        case .system: return english ? "Follow System" : "跟随系统"
-        case .zhHans: return "简体中文"
-        case .en: return "English"
         }
     }
 }
@@ -69,9 +69,9 @@ public enum GlassVisualStyle: String, CaseIterable, Identifiable {
 
     public func label(english: Bool) -> String {
         switch self {
-        case .liquidRegular: return english ? "Liquid Glass (Standard)" : "原生液态玻璃（标准）"
-        case .liquidClear: return english ? "Liquid Glass (Clear)" : "原生液态玻璃（通透）"
-        case .classicMaterial: return english ? "Classic Frosted Material" : "经典毛玻璃"
+        case .liquidRegular: return english ? "Liquid Glass (90% Frosted)" : "液态玻璃（90% 高斯遮罩）"
+        case .liquidClear: return english ? "Liquid Glass (Translucent)" : "液态玻璃（通透遮罩）"
+        case .classicMaterial: return english ? "Classic Frosted Blur" : "经典高斯毛玻璃"
         }
     }
 }
@@ -87,7 +87,7 @@ public enum FullScreenBackgroundStyle: String, CaseIterable, Identifiable {
         switch self {
         case .pureInk: return english ? "Pure Obsidian" : "纯黑沉浸"
         case .warmCharcoal: return english ? "Warm Charcoal" : "暖炭护眼"
-        case .matchAppearance: return english ? "Match Reading Mode" : "跟随阅读外观"
+        case .matchAppearance: return english ? "Match Paper Mode" : "跟随纸张外观"
         }
     }
 }
@@ -139,36 +139,36 @@ public enum DefaultZoomPreset: String, CaseIterable, Identifiable {
     }
 }
 
-/// 5K eye-care soft 6-color palette crafted for Original, Warm Vellum, and Smart Dark modes.
+/// Rich dark-series 6-color highlighter palette inspired by Claude × Dracula & Dracula At Night themes.
 public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendable {
-    case softYellow
-    case sageGreen
-    case mistBlue
-    case sakuraPink
-    case lavender
-    case amberOrange
+    case amberGold
+    case terracotta
+    case emerald
+    case midnightCyan
+    case draculaViolet
+    case crimsonRose
 
     public var id: String { rawValue }
 
     public func label(english: Bool) -> String {
         switch self {
-        case .softYellow: return english ? "Soft Yellow" : "柔黄"
-        case .sageGreen: return english ? "Sage Green" : "鼠尾草绿"
-        case .mistBlue: return english ? "Mist Blue" : "雾蓝"
-        case .sakuraPink: return english ? "Sakura Pink" : "樱花粉"
-        case .lavender: return english ? "Lavender" : "薰衣草紫"
-        case .amberOrange: return english ? "Amber Orange" : "琥珀橙"
+        case .amberGold: return english ? "Dark Amber" : "暗金"
+        case .terracotta: return english ? "Terracotta" : "陶土"
+        case .emerald: return english ? "Deep Emerald" : "翠绿"
+        case .midnightCyan: return english ? "Midnight Cyan" : "深青"
+        case .draculaViolet: return english ? "Deep Violet" : "暗紫"
+        case .crimsonRose: return english ? "Crimson Rose" : "绯红"
         }
     }
 
     public var rgb: (r: CGFloat, g: CGFloat, b: CGFloat) {
         switch self {
-        case .softYellow:  return (0.961, 0.863, 0.478) // #F5DC7A
-        case .sageGreen:   return (0.604, 0.831, 0.659) // #9AD4A8
-        case .mistBlue:    return (0.557, 0.773, 0.922) // #8EC5EB
-        case .sakuraPink:  return (0.941, 0.659, 0.745) // #F0A8BE
-        case .lavender:    return (0.757, 0.675, 0.910) // #C1ACE8
-        case .amberOrange: return (0.949, 0.722, 0.502) // #F2B880
+        case .amberGold:     return (0.851, 0.576, 0.149) // #D99326 (Claude warning gold, rich marker)
+        case .terracotta:    return (0.851, 0.467, 0.341) // #D97757 (Claude signature terracotta)
+        case .emerald:       return (0.184, 0.659, 0.400) // #2FA866 (Dracula emerald deepened)
+        case .midnightCyan:  return (0.184, 0.557, 0.722) // #2F8EB8 (Dracula At Night cyan deepened)
+        case .draculaViolet: return (0.541, 0.361, 0.847) // #8A5CD8 (Dracula violet deepened)
+        case .crimsonRose:   return (0.839, 0.306, 0.420) // #D64E6B (Claude crimson-rose deepened)
         }
     }
 
@@ -182,13 +182,12 @@ public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendab
         return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: alpha)
     }
 
-    /// Maps an arbitrary PDF annotation color back to the nearest palette swatch.
     public static func nearest(to color: NSColor?) -> AnnotationColor {
-        guard let srgb = color?.usingColorSpace(.sRGB) else { return .softYellow }
+        guard let srgb = color?.usingColorSpace(.sRGB) else { return .amberGold }
         let r = srgb.redComponent
         let g = srgb.greenComponent
         let b = srgb.blueComponent
-        var best: AnnotationColor = .softYellow
+        var best: AnnotationColor = .amberGold
         var bestDist = CGFloat.greatestFiniteMagnitude
         for candidate in AnnotationColor.allCases {
             let c = candidate.rgb
@@ -244,10 +243,10 @@ public final class AppSettings: ObservableObject {
 
     // Annotations
     @Published public var defaultAnnotationColor: AnnotationColor {
-        didSet { defaults.set(defaultAnnotationColor.rawValue, forKey: "vellum.defaultAnnotationColor") }
+        didSet { defaults.set(defaultAnnotationColor.rawValue, forKey: "vellum.defaultAnnotationColorV2") }
     }
     @Published public var highlightOpacity: Double {
-        didSet { defaults.set(highlightOpacity, forKey: "vellum.highlightOpacity") }
+        didSet { defaults.set(highlightOpacity, forKey: "vellum.highlightOpacityV2") }
     }
     @Published public var autoSaveAnnotations: Bool {
         didSet { defaults.set(autoSaveAnnotations, forKey: "vellum.autoSaveAnnotations") }
@@ -280,7 +279,7 @@ public final class AppSettings: ObservableObject {
 
     public var isEnglish: Bool { language.isEnglishEffective }
 
-    /// Concise bilingual string selector (Chinese / English).
+    /// Strict single-language string selector (100% Chinese or 100% English).
     public func t(_ zh: String, _ en: String) -> String {
         isEnglish ? en : zh
     }
@@ -297,9 +296,9 @@ public final class AppSettings: ObservableObject {
         self.showStatusToast = (defaults.object(forKey: "vellum.showStatusToast") as? Bool) ?? true
         self.fullScreenBackground = FullScreenBackgroundStyle(rawValue: defaults.string(forKey: "vellum.fullScreenBackground") ?? "") ?? .pureInk
 
-        self.defaultAnnotationColor = AnnotationColor(rawValue: defaults.string(forKey: "vellum.defaultAnnotationColor") ?? "") ?? .softYellow
-        let savedOpacity = defaults.object(forKey: "vellum.highlightOpacity") as? Double
-        self.highlightOpacity = savedOpacity ?? 0.48
+        self.defaultAnnotationColor = AnnotationColor(rawValue: defaults.string(forKey: "vellum.defaultAnnotationColorV2") ?? "") ?? .amberGold
+        let savedOpacity = defaults.object(forKey: "vellum.highlightOpacityV2") as? Double
+        self.highlightOpacity = savedOpacity ?? 0.58
         self.autoSaveAnnotations = (defaults.object(forKey: "vellum.autoSaveAnnotations") as? Bool) ?? true
 
         self.autoHotReload = (defaults.object(forKey: "vellum.autoHotReload") as? Bool) ?? true
@@ -326,8 +325,8 @@ public final class AppSettings: ObservableObject {
         glassStyle = .liquidRegular
         showStatusToast = true
         fullScreenBackground = .pureInk
-        defaultAnnotationColor = .softYellow
-        highlightOpacity = 0.48
+        defaultAnnotationColor = .amberGold
+        highlightOpacity = 0.58
         autoSaveAnnotations = true
         autoHotReload = true
         hotReloadDebounce = 0.25

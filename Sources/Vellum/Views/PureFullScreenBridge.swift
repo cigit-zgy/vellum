@@ -1,13 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Bridges SwiftUI's `state.isPureFullScreen` with native macOS NSWindow full-screen chrome,
-/// zero-toolbar presentation, Esc-to-exit key handling, and top-edge hover bar reveal.
+/// Bridges SwiftUI's Pure Full Screen & Page Thumbnails keyboard shortcuts with the hosting NSWindow.
 public struct PureFullScreenBridge: NSViewRepresentable {
-    @ObservedObject var state: ReaderState
+    @ObservedObject var workspace: WorkspaceController
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(state: state)
+        Coordinator(workspace: workspace)
     }
 
     public func makeNSView(context: Context) -> NSView {
@@ -23,13 +22,13 @@ public struct PureFullScreenBridge: NSViewRepresentable {
     public func updateNSView(_ nsView: NSView, context: Context) {
         if let window = nsView.window {
             context.coordinator.bind(window: window)
-            context.coordinator.syncPureFullScreen(desired: state.isPureFullScreen, on: window)
+            context.coordinator.syncPureFullScreen(desired: workspace.activeLeftTab.isPureFullScreen, on: window)
         }
     }
 
     @MainActor
     public final class Coordinator: NSObject {
-        private let state: ReaderState
+        private let workspace: WorkspaceController
         private weak var window: NSWindow?
         private var appliedPureFullScreen: Bool = false
         private var savedTitleVisibility: NSWindow.TitleVisibility = .visible
@@ -38,8 +37,8 @@ public struct PureFullScreenBridge: NSViewRepresentable {
         nonisolated(unsafe) private var mouseMonitor: Any?
         nonisolated(unsafe) private var notifTokens: [NSObjectProtocol] = []
 
-        init(state: ReaderState) {
-            self.state = state
+        init(workspace: WorkspaceController) {
+            self.workspace = workspace
         }
 
         deinit {
@@ -60,12 +59,13 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             notifTokens.append(center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    if self.state.isPureFullScreen {
+                    let mainTab = self.workspace.activeLeftTab
+                    if mainTab.isPureFullScreen {
                         self.restoreChrome(on: window)
                         self.appliedPureFullScreen = false
-                        self.state.isPureFullScreen = false
-                        self.state.showFullScreenHoverBar = false
-                        self.state.showSidebar = self.state.sidebarVisibleBeforeFullScreen
+                        mainTab.isPureFullScreen = false
+                        mainTab.showFullScreenHoverBar = false
+                        mainTab.showSidebar = mainTab.sidebarVisibleBeforeFullScreen
                     }
                 }
             })
@@ -73,11 +73,10 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             notifTokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    WindowRouter.shared.markActive(self.state, window: window)
+                    WindowRouter.shared.markActive(self.workspace, window: window)
                 }
             })
 
-            // Remember window frame size when user resizes if preference enabled
             if AppSettings.shared.rememberWindowSize {
                 window.setFrameAutosaveName("VellumReaderWindow")
             }
@@ -89,53 +88,56 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                     guard let self, event.window === self.window else { return event }
-                    // Page Thumbnails native keyboard shortcuts (when not typing in a text field)
-                    if self.state.showPageThumbnails, !(self.window?.firstResponder is NSTextView) {
+                    let state = self.workspace.focusedState
+
+                    // Page Thumbnails native keyboard shortcuts (only when not editing text)
+                    if state.showPageThumbnails, !(self.window?.firstResponder is NSTextView) {
                         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
                         if flags == .command && chars == "a" {
-                            self.state.selectAllThumbnails()
+                            state.selectAllThumbnails()
                             return nil
                         }
-                        if flags == .command && chars == "c" && !self.state.selectedPageIndices.isEmpty {
-                            self.state.copySelectedPages()
+                        if flags == .command && chars == "c" && !state.selectedPageIndices.isEmpty {
+                            state.copySelectedPages()
                             return nil
                         }
                         if flags == .command && chars == "v" && PDFPageClipboard.shared.hasPages {
-                            self.state.pasteCopiedPages()
+                            state.pasteCopiedPages()
                             return nil
                         }
-                        if (event.keyCode == 51 || event.keyCode == 117) && !self.state.selectedPageIndices.isEmpty {
-                            self.state.deleteSelectedPages()
+                        if (event.keyCode == 51 || event.keyCode == 117) && !state.selectedPageIndices.isEmpty {
+                            state.deleteSelectedPages()
                             return nil
                         }
                     }
 
                     // Escape key (53)
                     if event.keyCode == 53 {
-                        if self.state.showPageThumbnails {
-                            if !self.state.selectedPageIndices.isEmpty {
-                                self.state.clearThumbnailSelection()
+                        if state.showPageThumbnails {
+                            if !state.selectedPageIndices.isEmpty {
+                                state.clearThumbnailSelection()
                             } else {
-                                self.state.showPageThumbnails = false
+                                state.showPageThumbnails = false
                             }
                             return nil
                         }
-                        if self.state.selectionPopover != nil || self.state.editingAnnotation != nil {
-                            self.state.dismissAnnotationPopovers()
+                        if state.selectionPopover != nil || state.editingAnnotation != nil {
+                            state.dismissAnnotationPopovers()
                             return nil
                         }
-                        if self.state.isAreaSelectionMode {
-                            self.state.isAreaSelectionMode = false
+                        if state.isAreaSelectionMode {
+                            state.isAreaSelectionMode = false
                             return nil
                         }
-                        if self.state.showSearchBar {
-                            self.state.showSearchBar = false
-                            self.state.pdfView?.highlightedSelections = nil
+                        if state.showSearchBar {
+                            state.showSearchBar = false
+                            state.pdfView?.highlightedSelections = nil
                             return nil
                         }
-                        if self.state.isPureFullScreen {
-                            self.state.togglePureFullScreen()
+                        let mainTab = self.workspace.activeLeftTab
+                        if mainTab.isPureFullScreen {
+                            mainTab.togglePureFullScreen()
                             return nil
                         }
                     }
@@ -145,16 +147,18 @@ public struct PureFullScreenBridge: NSViewRepresentable {
 
             if mouseMonitor == nil {
                 mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                    guard let self, self.state.isPureFullScreen, let window = self.window else { return event }
+                    guard let self, let window = self.window else { return event }
+                    let mainTab = self.workspace.activeLeftTab
+                    guard mainTab.isPureFullScreen else { return event }
                     let loc = event.locationInWindow
                     let distFromTop = window.frame.height - loc.y
-                    if distFromTop <= 22 && !self.state.showFullScreenHoverBar {
+                    if distFromTop <= 22 && !mainTab.showFullScreenHoverBar {
                         withAnimation(.easeOut(duration: 0.18)) {
-                            self.state.showFullScreenHoverBar = true
+                            mainTab.showFullScreenHoverBar = true
                         }
-                    } else if distFromTop > 96 && self.state.showFullScreenHoverBar {
+                    } else if distFromTop > 96 && mainTab.showFullScreenHoverBar {
                         withAnimation(.easeIn(duration: 0.18)) {
-                            self.state.showFullScreenHoverBar = false
+                            mainTab.showFullScreenHoverBar = false
                         }
                     }
                     return event
@@ -180,7 +184,7 @@ public struct PureFullScreenBridge: NSViewRepresentable {
                     window.toggleFullScreen(nil)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    if self.state.isPureFullScreen {
+                    if self.workspace.activeLeftTab.isPureFullScreen {
                         window.toolbar?.isVisible = false
                         NSApp.presentationOptions = [.fullScreen, .autoHideMenuBar, .autoHideDock, .autoHideToolbar]
                     }

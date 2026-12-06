@@ -71,7 +71,6 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
     case thumbnails
     case outline
     case annotations
-    case search
 
     public var id: String { rawValue }
 
@@ -80,7 +79,6 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
         case .thumbnails: return english ? "Pages" : "缩略图"
         case .outline: return english ? "Outline" : "目录"
         case .annotations: return english ? "Notes" : "标注"
-        case .search: return english ? "Search" : "搜索"
         }
     }
 }
@@ -211,9 +209,10 @@ public final class ReaderState: ObservableObject {
 
         guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
             let s = AppSettings.shared
-            showToast(s.t("无法打开 PDF 文件", "Unable to open PDF file"))
+            showToast(s.t("无法打开文件", "Unable to open PDF file"))
             return
         }
+        AnnotationEngine.upgradeHighlightAppearances(in: doc)
 
         let s = AppSettings.shared
         let saved: SavedPosition? = s.rememberPosition ? PositionStore.shared.position(for: url) : nil
@@ -288,6 +287,7 @@ public final class ReaderState: ObservableObject {
         guard let newDoc = PDFDocument(url: url), newDoc.pageCount > 0 else {
             return
         }
+        AnnotationEngine.upgradeHighlightAppearances(in: newDoc)
 
         dismissAnnotationPopovers()
         let snapshot = captureViewportSnapshot()

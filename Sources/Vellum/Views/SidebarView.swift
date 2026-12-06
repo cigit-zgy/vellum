@@ -30,15 +30,27 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $state.sidebarTab) {
+            // Pure icon-only tab selector (no text labels)
+            HStack(spacing: 4) {
                 ForEach(SidebarTab.allCases) { tab in
-                    Text(tab.label(english: settings.isEnglish)).tag(tab)
+                    Button {
+                        state.sidebarTab = tab
+                    } label: {
+                        Image(systemName: iconName(for: tab))
+                            .font(.system(size: 13.5, weight: state.sidebarTab == tab ? .semibold : .regular))
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .background(
+                                state.sidebarTab == tab ? Color.accentColor.opacity(0.18) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .foregroundStyle(state.sidebarTab == tab ? Color.accentColor : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(tab.label(english: settings.isEnglish))
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
 
             Divider()
 
@@ -84,7 +96,7 @@ struct SidebarView: View {
 
             case .outline:
                 if state.outlineNodes.isEmpty {
-                    emptyHint(settings.t("该 PDF 没有内置目录", "No table of contents in this PDF"))
+                    emptyHint(settings.t("该文档没有内置目录", "No table of contents in this document"))
                 } else {
                     List(state.outlineNodes, children: \.children) { node in
                         Button {
@@ -112,17 +124,21 @@ struct SidebarView: View {
 
             case .annotations:
                 annotationsTab
-
-            case .search:
-                searchTab
             }
         }
         .frame(minWidth: 210, idealWidth: 240, maxWidth: 340)
     }
 
+    private func iconName(for tab: SidebarTab) -> String {
+        switch tab {
+        case .thumbnails: return "square.grid.2x2"
+        case .outline: return "list.bullet.indent"
+        case .annotations: return "highlighter"
+        }
+    }
+
     private var annotationsTab: some View {
         VStack(spacing: 0) {
-            // Color filter row + Markdown export buttons
             VStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Button {
@@ -148,7 +164,7 @@ struct SidebarView: View {
                                 .frame(width: 15, height: 15)
                                 .overlay(
                                     Circle().strokeBorder(
-                                        state.annotationColorFilter == swatch ? Color.primary : Color.black.opacity(0.18),
+                                        state.annotationColorFilter == swatch ? Color.primary : Color.black.opacity(0.24),
                                         lineWidth: state.annotationColorFilter == swatch ? 1.8 : 0.7
                                     )
                                 )
@@ -167,11 +183,11 @@ struct SidebarView: View {
                     Button {
                         state.copyAnnotationsAsMarkdown()
                     } label: {
-                        Label(settings.t("复制 MD", "Copy MD"), systemImage: "doc.on.doc")
+                        Label(settings.t("复制摘录", "Copy Notes"), systemImage: "doc.on.doc")
                             .font(.system(size: 11))
                     }
                     .buttonStyle(.borderless)
-                    .help(settings.t("复制为 Markdown 摘录", "Copy annotations as Markdown"))
+                    .help(settings.t("复制为 Markdown 笔记摘录", "Copy annotations as Markdown"))
 
                     Button {
                         state.exportAnnotationsToMarkdownFile()
@@ -180,7 +196,7 @@ struct SidebarView: View {
                             .font(.system(size: 11))
                     }
                     .buttonStyle(.borderless)
-                    .help(settings.t("导出为 .md 文件", "Export annotations to .md file"))
+                    .help(settings.t("导出为笔记文件", "Export annotations file"))
                 }
             }
             .padding(.horizontal, 10)
@@ -190,7 +206,7 @@ struct SidebarView: View {
 
             if state.filteredAnnotations.isEmpty {
                 emptyHint(settings.t(
-                    "划词选中文字即可弹出彩色标注气泡\n支持高亮、下划线、删除线与便签笔记",
+                    "划词选中文字即可弹出彩色标注气泡\n支持荧光高亮、下划线、删除线与便签笔记",
                     "Select any text to open the color bubble\nSupports Highlight, Underline, Strikethrough & Notes"
                 ))
             } else {
@@ -213,7 +229,7 @@ struct SidebarView: View {
                                         .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Text(settings.t("第 \(item.pageLabel) 页", "p.\(item.pageLabel)"))
+                                    Text(settings.t("第 \(item.pageLabel) 页", "Page \(item.pageLabel)"))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
@@ -253,60 +269,6 @@ struct SidebarView: View {
                             Label(settings.t("删除标注", "Delete Annotation"), systemImage: "trash")
                         }
                     }
-                }
-                .listStyle(.sidebar)
-            }
-        }
-    }
-
-    private var searchTab: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField(settings.t("搜索全文…", "Search document…"), text: $state.searchQuery)
-                    .textFieldStyle(.plain)
-                    .onSubmit { state.performSearch(state.searchQuery) }
-                if !state.searchQuery.isEmpty {
-                    Button {
-                        state.searchQuery = ""
-                        state.performSearch("")
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-
-            if state.searchHits.isEmpty {
-                emptyHint(state.searchQuery.isEmpty
-                    ? settings.t("输入关键词并回车搜索", "Type keywords and press Return")
-                    : settings.t("没有匹配项", "No matches found"))
-            } else {
-                List(Array(state.searchHits.enumerated()), id: \.element.id) { idx, hit in
-                    Button {
-                        state.selectSearchHit(at: idx, focus: hit)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(settings.t("第 \(hit.pageLabel) 页", "Page \(hit.pageLabel)"))
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(idx == state.activeSearchIndex ? Color.accentColor : .secondary)
-                            Text(hit.snippet)
-                                .font(.system(size: 12))
-                                .lineLimit(2)
-                                .foregroundStyle(.primary)
-                        }
-                        .padding(.vertical, 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
                 }
                 .listStyle(.sidebar)
             }

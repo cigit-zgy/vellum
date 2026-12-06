@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Native macOS Settings / Preferences window (Cmd+,) with live bilingual switching
-/// and controls for Eye-Care Appearance, Liquid Glass, Annotations, Reload/SyncTeX, and Reading Defaults.
+/// Native macOS Settings / Preferences window (Cmd+,) with strict single-language ZH / EN consistency.
 public struct PreferencesView: View {
     @ObservedObject private var settings = AppSettings.shared
 
@@ -26,17 +25,17 @@ public struct PreferencesView: View {
 
             reloadSyncTeXTab
                 .tabItem {
-                    Label(settings.t("热重载与 SyncTeX", "Reload & SyncTeX"), systemImage: "arrow.triangle.2.circlepath")
+                    Label(settings.t("热重载与跳转", "Reload & Sync"), systemImage: "arrow.triangle.2.circlepath")
                 }
         }
         .padding(18)
-        .frame(width: 540, height: 420)
+        .frame(width: 540, height: 440)
     }
 
     private var generalTab: some View {
         Form {
-            Section(settings.t("语言 / Language", "Language")) {
-                Picker(settings.t("界面语言", "Interface Language"), selection: $settings.language) {
+            Section(settings.t("界面语言", "Language")) {
+                Picker(settings.t("显示语言", "Interface Language"), selection: $settings.language) {
                     ForEach(AppLanguage.allCases) { lang in
                         Text(lang.label(english: settings.isEnglish)).tag(lang)
                     }
@@ -57,7 +56,7 @@ public struct PreferencesView: View {
                     }
                 }
 
-                Toggle(settings.t("记住每篇 PDF 的阅读页码与缩放位置", "Remember last reading page & zoom per PDF"), isOn: $settings.rememberPosition)
+                Toggle(settings.t("记住每篇文档的阅读页码与缩放位置", "Remember last reading page & zoom per document"), isOn: $settings.rememberPosition)
                 Toggle(settings.t("记住窗口尺寸与位置", "Remember window size & position"), isOn: $settings.rememberWindowSize)
             }
 
@@ -83,8 +82,8 @@ public struct PreferencesView: View {
                 .pickerStyle(.segmented)
             }
 
-            Section(settings.t("5K 护眼纸张外观", "5K Eye-Care Paper Mode")) {
-                Picker(settings.t("默认阅读外观", "Default Appearance"), selection: $settings.defaultAppearance) {
+            Section(settings.t("护眼纸张外观", "Eye-Care Paper Mode")) {
+                Picker(settings.t("默认纸张外观", "Default Paper Mode"), selection: $settings.defaultAppearance) {
                     ForEach(ReadingAppearance.allCases) { mode in
                         Label(mode.label(english: settings.isEnglish), systemImage: mode.iconName).tag(mode)
                     }
@@ -108,8 +107,8 @@ public struct PreferencesView: View {
                 }
             }
 
-            Section(settings.t("Liquid Glass 液态玻璃与全屏", "Liquid Glass & Full Screen")) {
-                Picker(settings.t("玻璃材质风格", "Glass Material Style"), selection: $settings.glassStyle) {
+            Section(settings.t("液态玻璃与全屏", "Glass & Full Screen")) {
+                Picker(settings.t("浮层玻璃遮罩风格", "Overlay Glass Style"), selection: $settings.glassStyle) {
                     ForEach(GlassVisualStyle.allCases) { style in
                         Text(style.label(english: settings.isEnglish)).tag(style)
                     }
@@ -121,7 +120,7 @@ public struct PreferencesView: View {
                     }
                 }
 
-                Toggle(settings.t("显示底部液态玻璃状态提示胶囊", "Show bottom Liquid Glass status pill"), isOn: $settings.showStatusToast)
+                Toggle(settings.t("显示底部状态提示胶囊", "Show bottom status pill"), isOn: $settings.showStatusToast)
             }
         }
         .formStyle(.grouped)
@@ -129,9 +128,9 @@ public struct PreferencesView: View {
 
     private var annotationsTab: some View {
         Form {
-            Section(settings.t("PDF Expert 风格标注", "PDF Expert Annotations")) {
+            Section(settings.t("荧光笔标注配色与浓度", "Highlighter Palette & Opacity")) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(settings.t("默认标注颜色（5K 护眼 6 色）", "Default Annotation Color (5K Soft 6-Color Palette)"))
+                    Text(settings.t("默认标注颜色（暗色系 6 色）", "Default Annotation Color (Dark 6-Color Palette)"))
                         .font(.system(size: 12.5))
                     HStack(spacing: 12) {
                         ForEach(AnnotationColor.allCases) { swatch in
@@ -144,7 +143,7 @@ public struct PreferencesView: View {
                                         .frame(width: 24, height: 24)
                                         .overlay(
                                             Circle().strokeBorder(
-                                                settings.defaultAnnotationColor == swatch ? Color.primary : Color.black.opacity(0.18),
+                                                settings.defaultAnnotationColor == swatch ? Color.primary : Color.black.opacity(0.24),
                                                 lineWidth: settings.defaultAnnotationColor == swatch ? 2.2 : 0.8
                                             )
                                         )
@@ -159,14 +158,14 @@ public struct PreferencesView: View {
                 }
 
                 HStack {
-                    Text(settings.t("背景高亮透明度", "Highlight Opacity"))
-                    Slider(value: $settings.highlightOpacity, in: 0.25...0.85, step: 0.03)
+                    Text(settings.t("荧光笔背景浓度", "Highlighter Opacity"))
+                    Slider(value: $settings.highlightOpacity, in: 0.30...0.88, step: 0.03)
                     Text("\(Int((settings.highlightOpacity * 100).rounded()))%")
                         .font(.system(size: 11.5, design: .monospaced))
                         .frame(width: 42, alignment: .trailing)
                 }
 
-                Toggle(settings.t("每次标注后自动直接回写原 PDF 文件", "Auto-save annotations directly back to PDF"), isOn: $settings.autoSaveAnnotations)
+                Toggle(settings.t("每次标注后自动直接回写原文件", "Auto-save annotations directly back to PDF"), isOn: $settings.autoSaveAnnotations)
             }
         }
         .formStyle(.grouped)
@@ -174,19 +173,19 @@ public struct PreferencesView: View {
 
     private var reloadSyncTeXTab: some View {
         Form {
-            Section(settings.t("无缝热重载（LaTeX / Typst / Pandoc）", "Seamless Hot Reload (LaTeX / Typst / Pandoc)")) {
+            Section(settings.t("重编译无缝热重载", "Seamless Hot Reload")) {
                 Toggle(settings.t("文件更新时自动无感刷新并保持原位置", "Auto-reload on disk change while preserving position"), isOn: $settings.autoHotReload)
 
                 HStack {
                     Text(settings.t("防抖延迟", "Debounce Delay"))
                     Slider(value: $settings.hotReloadDebounce, in: 0.15...1.0, step: 0.05)
-                    Text(String(format: "%.2fs", settings.hotReloadDebounce))
+                    Text(String(format: "%.2f %@", settings.hotReloadDebounce, settings.t("秒", "s")))
                         .font(.system(size: 11.5, design: .monospaced))
-                        .frame(width: 46, alignment: .trailing)
+                        .frame(width: 52, alignment: .trailing)
                 }
             }
 
-            Section(settings.t("SyncTeX 反向跳转（⌘⇧ + 单击）", "SyncTeX Inverse Search (⌘⇧ + Click)")) {
+            Section(settings.t("源码反向跳转（⌘⇧ + 单击）", "Source Inverse Jump (⌘⇧ + Click)")) {
                 Picker(settings.t("目标编辑器", "Target Editor"), selection: $settings.syncTeXEditor) {
                     ForEach(SyncTeXEditorChoice.allCases) { choice in
                         Text(choice.label(english: settings.isEnglish)).tag(choice)
