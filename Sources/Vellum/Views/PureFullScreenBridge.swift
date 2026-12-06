@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Bridges SwiftUI's Pure Full Screen & Page Thumbnails keyboard shortcuts with the hosting NSWindow.
+/// Bridges window-level Pure Full Screen, native proxy icon (`representedURL`),
+/// per-window mouse hover bar, and Contact Sheet keyboard shortcuts with proper lifecycle cleanup.
 public struct PureFullScreenBridge: NSViewRepresentable {
     @ObservedObject var workspace: WorkspaceController
 
@@ -22,8 +23,16 @@ public struct PureFullScreenBridge: NSViewRepresentable {
     public func updateNSView(_ nsView: NSView, context: Context) {
         if let window = nsView.window {
             context.coordinator.bind(window: window)
-            context.coordinator.syncPureFullScreen(desired: workspace.activeLeftTab.isPureFullScreen, on: window)
+            context.coordinator.syncPureFullScreen(desired: workspace.isPureFullScreen, on: window)
+            let url = workspace.focusedState.fileURL
+            if window.representedURL != url {
+                window.representedURL = url
+            }
         }
+    }
+
+    public static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.teardown()
     }
 
     @MainActor
@@ -33,6 +42,7 @@ public struct PureFullScreenBridge: NSViewRepresentable {
         private var appliedPureFullScreen: Bool = false
         private var savedTitleVisibility: NSWindow.TitleVisibility = .visible
         private var savedTitlebarTransparent: Bool = false
+        private var savedPresentationOptions: NSApplication.PresentationOptions = []
         nonisolated(unsafe) private var keyMonitor: Any?
         nonisolated(unsafe) private var mouseMonitor: Any?
         nonisolated(unsafe) private var notifTokens: [NSObjectProtocol] = []
@@ -49,31 +59,75 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             }
         }
 
+        func teardown() {
+            if let window, appliedPureFullScreen {
+                restoreChrome(on: window)
+                appliedPureFullScreen = false
+            }
+            if let km = keyMonitor { NSEvent.removeMonitor(km); keyMonitor = nil }
+            if let mm = mouseMonitor { NSEvent.removeMonitor(mm); mouseMonitor = nil }
+            for token in notifTokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+            notifTokens.removeAll()
+            window = nil
+        }
+
         func bind(window: NSWindow) {
             guard self.window !== window else { return }
+            // Tear down any previous window's observers before binding to a new window
+            for token in notifTokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+            notifTokens.removeAll()
+
             self.window = window
             window.collectionBehavior.insert(.fullScreenPrimary)
             window.tabbingMode = .automatic
 
             let center = NotificationCenter.default
-            notifTokens.append(center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    let mainTab = self.workspace.activeLeftTab
-                    if mainTab.isPureFullScreen {
-                        self.restoreChrome(on: window)
+            notifTokens.append(center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let win = self.window else { return }
+                    if self.workspace.isPureFullScreen {
+                        win.toolbar?.isVisible = false
+                        NSApp.presentationOptions = [.fullScreen, .autoHideMenuBar, .autoHideDock, .autoHideToolbar]
+                    }
+                }
+            })
+
+            notifTokens.append(center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let win = self.window else { return }
+                    if self.workspace.isPureFullScreen {
+                        self.restoreChrome(on: win)
                         self.appliedPureFullScreen = false
-                        mainTab.isPureFullScreen = false
-                        mainTab.showFullScreenHoverBar = false
-                        mainTab.showSidebar = mainTab.sidebarVisibleBeforeFullScreen
+                        self.workspace.syncExitedFullScreenFromSystem()
+                    }
+                }
+            })
+
+            notifTokens.append(center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let win = self.window else { return }
+                    if self.workspace.isPureFullScreen {
+                        self.restoreChrome(on: win)
+                        self.appliedPureFullScreen = false
+                        self.workspace.syncExitedFullScreenFromSystem()
                     }
                 }
             })
 
             notifTokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    WindowRouter.shared.markActive(self.workspace, window: window)
+                MainActor.assumeIsolated {
+                    guard let self, let win = self.window else { return }
+                    WindowRouter.shared.markActive(self.workspace, window: win)
+                }
+            })
+
+            notifTokens.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.teardown()
                 }
             })
 
@@ -87,11 +141,10 @@ public struct PureFullScreenBridge: NSViewRepresentable {
         private func installMonitorsIfNeeded() {
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    guard let self, event.window === self.window else { return event }
+                    guard let self, let window = self.window, event.window === window else { return event }
                     let state = self.workspace.focusedState
 
-                    // Page Thumbnails native keyboard shortcuts (only when not editing text)
-                    if state.showPageThumbnails, !(self.window?.firstResponder is NSTextView) {
+                    if state.showPageThumbnails, !(window.firstResponder is NSTextView) {
                         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
                         if flags == .command && chars == "a" {
@@ -118,7 +171,9 @@ public struct PureFullScreenBridge: NSViewRepresentable {
                             if !state.selectedPageIndices.isEmpty {
                                 state.clearThumbnailSelection()
                             } else {
-                                state.showPageThumbnails = false
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                    self.workspace.setContactSheetVisible(false, for: state)
+                                }
                             }
                             return nil
                         }
@@ -135,9 +190,8 @@ public struct PureFullScreenBridge: NSViewRepresentable {
                             state.pdfView?.highlightedSelections = nil
                             return nil
                         }
-                        let mainTab = self.workspace.activeLeftTab
-                        if mainTab.isPureFullScreen {
-                            mainTab.togglePureFullScreen()
+                        if self.workspace.isPureFullScreen {
+                            self.workspace.togglePureFullScreen()
                             return nil
                         }
                     }
@@ -147,18 +201,19 @@ public struct PureFullScreenBridge: NSViewRepresentable {
 
             if mouseMonitor == nil {
                 mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                    guard let self, let window = self.window else { return event }
-                    let mainTab = self.workspace.activeLeftTab
-                    guard mainTab.isPureFullScreen else { return event }
+                    // Strictly filter to events belonging to THIS window only
+                    guard let self, let window = self.window, event.window === window, self.workspace.isPureFullScreen else {
+                        return event
+                    }
                     let loc = event.locationInWindow
                     let distFromTop = window.frame.height - loc.y
-                    if distFromTop <= 22 && !mainTab.showFullScreenHoverBar {
+                    if distFromTop <= 22 && !self.workspace.showFullScreenHoverBar {
                         withAnimation(.easeOut(duration: 0.18)) {
-                            mainTab.showFullScreenHoverBar = true
+                            self.workspace.showFullScreenHoverBar = true
                         }
-                    } else if distFromTop > 96 && mainTab.showFullScreenHoverBar {
+                    } else if distFromTop > 96 && self.workspace.showFullScreenHoverBar {
                         withAnimation(.easeIn(duration: 0.18)) {
-                            mainTab.showFullScreenHoverBar = false
+                            self.workspace.showFullScreenHoverBar = false
                         }
                     }
                     return event
@@ -174,20 +229,17 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             if desired {
                 savedTitleVisibility = window.titleVisibility
                 savedTitlebarTransparent = window.titlebarAppearsTransparent
+                savedPresentationOptions = NSApp.presentationOptions
 
                 window.titleVisibility = .hidden
                 window.titlebarAppearsTransparent = true
                 window.toolbar?.isVisible = false
                 setStandardButtonsHidden(true, on: window)
 
-                if !isNativeFullScreen {
+                if isNativeFullScreen {
+                    NSApp.presentationOptions = [.fullScreen, .autoHideMenuBar, .autoHideDock, .autoHideToolbar]
+                } else {
                     window.toggleFullScreen(nil)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    if self.workspace.activeLeftTab.isPureFullScreen {
-                        window.toolbar?.isVisible = false
-                        NSApp.presentationOptions = [.fullScreen, .autoHideMenuBar, .autoHideDock, .autoHideToolbar]
-                    }
                 }
             } else {
                 restoreChrome(on: window)
@@ -198,7 +250,7 @@ public struct PureFullScreenBridge: NSViewRepresentable {
         }
 
         private func restoreChrome(on window: NSWindow) {
-            NSApp.presentationOptions = []
+            NSApp.presentationOptions = savedPresentationOptions
             window.titleVisibility = savedTitleVisibility
             window.titlebarAppearsTransparent = savedTitlebarTransparent
             window.toolbar?.isVisible = true

@@ -2,28 +2,30 @@ import AppKit
 import Foundation
 import PDFKit
 
-/// Shared in-app clipboard for copying & pasting PDF pages across Vellum windows/tabs.
+/// Observable cross-tab/cross-window PDF page clipboard so Paste buttons & menus update immediately.
 @MainActor
-public final class PDFPageClipboard {
+public final class PDFPageClipboard: ObservableObject {
     public static let shared = PDFPageClipboard()
+    @Published public private(set) var copiedPageCount: Int = 0
     public private(set) var copiedPagesData: Data?
-    public private(set) var copiedPageCount: Int = 0
 
     public var hasPages: Bool {
         copiedPagesData != nil && copiedPageCount > 0
     }
 
-    public func copy(pages: [PDFPage]) {
-        guard !pages.isEmpty else { return }
+    @discardableResult
+    public func copy(pages: [PDFPage]) -> Bool {
+        guard !pages.isEmpty else { return false }
         let tempDoc = PDFDocument()
         for (idx, page) in pages.enumerated() {
             if let copyPage = page.copy() as? PDFPage {
                 tempDoc.insert(copyPage, at: idx)
             }
         }
-        guard tempDoc.pageCount > 0, let data = tempDoc.dataRepresentation() else { return }
+        guard tempDoc.pageCount > 0, let data = tempDoc.dataRepresentation() else { return false }
         self.copiedPagesData = data
         self.copiedPageCount = tempDoc.pageCount
+        return true
     }
 
     public func makePagesForPaste() -> [PDFPage] {
@@ -33,9 +35,8 @@ public final class PDFPageClipboard {
 }
 
 /// Core PDF Expert-style page manipulation operations (Insert Blank, Append PDF, Rotate,
-/// Copy/Paste, Extract, Delete, and Drag Reorder).
+/// Copy/Paste, Extract, Delete, and Drag Reorder including drop-at-end).
 public enum PDFPageOperations {
-    /// Creates a crisp white blank PDFPage matching the reference page's mediaBox (default A4).
     public static func makeBlankPage(matching referencePage: PDFPage?) -> PDFPage? {
         let size = referencePage?.bounds(for: .mediaBox).size ?? CGSize(width: 595.28, height: 841.89)
         let data = NSMutableData()
@@ -53,26 +54,24 @@ public enum PDFPageOperations {
         return tempDoc.page(at: 0)
     }
 
-    /// Reorders `selectedIndices` (sorted ascending) to land at `destinationIndex` (0...pageCount).
-    /// Returns the new sorted indices of the moved pages.
+    /// Reorders `selectedIndices` (sorted ascending) to land at `destinationSlot` (`0...doc.pageCount`).
+    /// Pass `destinationSlot == doc.pageCount` to move pages to the very end of the document.
     @discardableResult
     public static func reorderPages(
         in doc: PDFDocument,
         selectedIndices: [Int],
-        to destinationIndex: Int
+        to destinationSlot: Int
     ) -> [Int] {
         let valid = Array(Set(selectedIndices.filter { $0 >= 0 && $0 < doc.pageCount })).sorted()
         guard !valid.isEmpty else { return [] }
 
-        let targetClamped = max(0, min(doc.pageCount, destinationIndex))
+        let targetClamped = max(0, min(doc.pageCount, destinationSlot))
         let removedBeforeTarget = valid.filter { $0 < targetClamped }.count
         let insertAt = max(0, min(doc.pageCount - valid.count, targetClamped - removedBeforeTarget))
 
-        // Extract page references in original order
         let movingPages: [PDFPage] = valid.compactMap { doc.page(at: $0) }
         guard movingPages.count == valid.count else { return valid }
 
-        // Remove from highest index downward so lower indices stay stable
         for idx in valid.reversed() {
             doc.removePage(at: idx)
         }
@@ -82,7 +81,6 @@ public enum PDFPageOperations {
         return (0..<movingPages.count).map { insertAt + $0 }
     }
 
-    /// Builds a standalone PDFDocument containing copies of the specified sorted page indices.
     public static func extractDocument(from doc: PDFDocument, indices: [Int]) -> PDFDocument? {
         let valid = Array(Set(indices.filter { $0 >= 0 && $0 < doc.pageCount })).sorted()
         guard !valid.isEmpty else { return nil }

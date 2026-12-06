@@ -7,7 +7,7 @@ public struct SyncTeXLocation: Sendable {
     public let column: Int
 }
 
-/// Inverse SyncTeX lookup (Cmd+Shift+Click on PDF -> jump to source line in Cursor / VS Code / Zed / system editor).
+/// Non-blocking async Inverse SyncTeX lookup with stdout/stderr draining and timeout protection.
 public enum SyncTeXService {
     private static let synctexCandidates = [
         "/Library/TeX/texbin/synctex",
@@ -16,34 +16,77 @@ public enum SyncTeXService {
         "/usr/bin/synctex"
     ]
 
-    public static func inverseSearch(pdfURL: URL, pageIndex: Int, pagePoint: NSPoint, pageHeight: CGFloat) -> SyncTeXLocation? {
+    public static func inverseSearchAsync(
+        pdfURL: URL,
+        pageIndex: Int,
+        pagePoint: NSPoint,
+        pageHeight: CGFloat,
+        timeoutSeconds: TimeInterval = 4.0
+    ) async -> SyncTeXLocation? {
         guard let synctexBin = synctexCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             return nil
         }
 
-        // SyncTeX expects 1-based page and top-left origin Y (PDFKit uses bottom-left)
         let page1 = pageIndex + 1
         let x = Int(pagePoint.x.rounded())
         let y = Int(max(0, pageHeight - pagePoint.y).rounded())
         let spec = "\(page1):\(x):\(y):\(pdfURL.path)"
 
+        return await Task.detached(priority: .userInitiated) {
+            runSyncTeXBlocking(synctexBin: synctexBin, spec: spec, timeoutSeconds: timeoutSeconds)
+        }.value
+    }
+
+    private static func runSyncTeXBlocking(
+        synctexBin: String,
+        spec: String,
+        timeoutSeconds: TimeInterval
+    ) -> SyncTeXLocation? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: synctexBin)
         proc.arguments = ["edit", "-o", spec]
 
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
 
         do {
             try proc.run()
-            proc.waitUntilExit()
         } catch {
             return nil
         }
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let out = String(data: data, encoding: .utf8) else { return nil }
+        let readGroup = DispatchGroup()
+        let lock = NSLock()
+        nonisolated(unsafe) var outData = Data()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+            lock.withLock { outData = d }
+            readGroup.leave()
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        let timeoutTimer = DispatchWorkItem {
+            if proc.isRunning {
+                proc.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutTimer)
+
+        proc.waitUntilExit()
+        timeoutTimer.cancel()
+        _ = readGroup.wait(timeout: .now() + 1.0)
+
+        let rawData = lock.withLock { outData }
+        guard let out = String(data: rawData, encoding: .utf8) else { return nil }
 
         var inputFile: String?
         var lineNum: Int?

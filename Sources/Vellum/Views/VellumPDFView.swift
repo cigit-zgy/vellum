@@ -4,7 +4,7 @@ import PDFKit
 import SwiftUI
 
 /// Native AppKit bottom-right page indicator (`3 / 22`) updated synchronously at 120Hz
-/// directly on scroll frames with ZERO SwiftUI redraw overhead.
+/// directly on scroll frames with ZERO SwiftUI redraw overhead, matching SwiftUI Liquid Glass toggle/slider.
 final class NativeScrollPageHUD: NSVisualEffectView {
     private let tintOverlay = NSView()
     private let label = NSTextField(labelWithString: "")
@@ -46,7 +46,7 @@ final class NativeScrollPageHUD: NSVisualEffectView {
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7)
         ])
 
-        applyStyle(enableGlass: true, tintOpacity: 0.82)
+        applyStyle(enableGlass: true, tintOpacity: 0.82, isDark: true)
     }
 
     required init?(coder: NSCoder) {
@@ -54,20 +54,28 @@ final class NativeScrollPageHUD: NSVisualEffectView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        nil // Always click-through so scrolling & selecting near corner is never blocked
+        nil
     }
 
-    func applyStyle(enableGlass: Bool, tintOpacity: Double) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    func applyStyle(enableGlass: Bool, tintOpacity: Double, isDark: Bool) {
+        // Mirror SwiftUI Liquid Glass toggle & opacity slider 1:1
+        if enableGlass {
+            state = .active
+            material = tintOpacity < 0.45 ? .popover : .hudWindow
+        } else {
+            state = .inactive
+            material = .windowBackground
+        }
+
         let effectiveAlpha = enableGlass ? max(0.15, min(0.95, tintOpacity)) : 0.96
         if isDark {
             tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.175, green: 0.175, blue: 0.178, alpha: effectiveAlpha).cgColor
             layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-            label.textColor = NSColor.labelColor
+            label.textColor = NSColor.white.withAlphaComponent(0.92)
         } else {
             tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.975, green: 0.975, blue: 0.980, alpha: effectiveAlpha).cgColor
             layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
-            label.textColor = NSColor.labelColor
+            label.textColor = NSColor.black.withAlphaComponent(0.86)
         }
     }
 
@@ -96,15 +104,16 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         fadeWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
     }
+
+    func cancelTimers() {
+        fadeWorkItem?.cancel()
+        fadeWorkItem = nil
+    }
 }
 
-/// Custom PDFView subclass implementing:
-/// - Preview-style PDF drag-and-drop
-/// - Cmd+Shift+Click SyncTeX inverse jump
-/// - PDF Expert text-selection floating bubble trigger
-/// - Existing annotation click-to-edit (with 5pt hit tolerance for thin underlines/strikethroughs)
-/// - Live rubber-band Area Box / Rectangle selection for formulas & figures
-/// - Native 120Hz zero-lag bottom-right scroll page HUD
+/// Custom PDFView subclass implementing Preview-style drag-and-drop, async SyncTeX jump,
+/// PDF Expert floating selection/edit bubbles with per-quad hit-testing, area-box drawing,
+/// and native 120Hz bottom-right scroll page HUD.
 public final class InteractivePDFView: PDFView {
     public var onDropPDF: ((URL) -> Void)?
     public var onSyncTeXClick: ((Int, NSPoint, CGFloat) -> Void)?
@@ -191,7 +200,6 @@ public final class InteractivePDFView: PDFView {
         let locInView = convert(event.locationInWindow, from: nil)
         mouseDownPoint = locInView
 
-        // 1. Cmd+Shift+Click -> SyncTeX inverse search
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == [.command, .shift], let doc = document {
             if let page = page(for: locInView, nearest: true) {
@@ -203,7 +211,6 @@ public final class InteractivePDFView: PDFView {
             }
         }
 
-        // 2. Area Rectangle / Box drag mode (for formulas & charts)
         if isAreaSelectionMode {
             onDismissPopovers?()
             areaDragStart = locInView
@@ -270,9 +277,9 @@ public final class InteractivePDFView: PDFView {
         }()
         if movedDist < 6, let page = page(for: locInView, nearest: false) {
             let ptOnPage = convert(locInView, to: page)
+            // Accurate per-quad hit test (clicking whitespace between multi-line quads won't falsely trigger)
             if let hit = page.annotations.reversed().first(where: { annot in
-                AnnotationKind.from(annotation: annot) != nil &&
-                annot.bounds.insetBy(dx: -5, dy: -5).contains(ptOnPage)
+                AnnotationEngine.hitTest(annotation: annot, atPagePoint: ptOnPage, tolerance: 4.5)
             }) {
                 let viewRect = convert(hit.bounds, from: page)
                 let anchor = toSwiftUIPoint(NSPoint(x: viewRect.midX, y: viewRect.maxY))
@@ -328,16 +335,18 @@ private struct AppearanceCacheKey: Equatable {
 private struct HUDStyleKey: Equatable {
     let enableGlass: Bool
     let tintOpacity: Double
-    let theme: AppThemeMode
+    let isDarkChrome: Bool
 }
 
 public struct VellumPDFView: NSViewRepresentable {
     @ObservedObject public var state: ReaderState
+    public let isPureFullScreen: Bool
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(state: ReaderState) {
+    public init(state: ReaderState, isPureFullScreen: Bool = false) {
         self.state = state
+        self.isPureFullScreen = isPureFullScreen
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -347,6 +356,8 @@ public struct VellumPDFView: NSViewRepresentable {
     public func makeNSView(context: Context) -> InteractivePDFView {
         let view = InteractivePDFView()
         view.autoScales = true
+        view.minScaleFactor = 0.25
+        view.maxScaleFactor = 8.0
         view.displaysPageBreaks = true
         view.pageShadowsEnabled = true
         view.pageBreakMargins = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
@@ -355,54 +366,7 @@ public struct VellumPDFView: NSViewRepresentable {
         view.wantsLayer = true
         view.layerUsesCoreImageFilters = true
 
-        view.onDropPDF = { [weak state] url in
-            Task { @MainActor in
-                state?.openFile(url)
-            }
-        }
-        view.onSyncTeXClick = { [weak state] pageIdx, pt, height in
-            Task { @MainActor in
-                guard let state, let url = state.fileURL else { return }
-                let s = AppSettings.shared
-                if let loc = SyncTeXService.inverseSearch(pdfURL: url, pageIndex: pageIdx, pagePoint: pt, pageHeight: height) {
-                    let msg = SyncTeXService.openInEditor(loc, preferred: s.syncTeXEditor, english: s.isEnglish)
-                    state.showToast(msg)
-                } else {
-                    state.showToast(s.t("未找到对应的源码映射文件", "No matching SyncTeX file or binary found"))
-                }
-            }
-        }
-        view.onTextSelectionPopover = { [weak state] selection, anchor in
-            Task { @MainActor in
-                guard let state else { return }
-                state.editingAnnotation = nil
-                state.selectionPopover = SelectionPopoverContext(selection: selection, anchorPoint: anchor)
-            }
-        }
-        view.onAnnotationClicked = { [weak state] annot, page, anchor in
-            Task { @MainActor in
-                guard let state, let kind = AnnotationKind.from(annotation: annot) else { return }
-                state.selectionPopover = nil
-                state.editingAnnotation = ExistingAnnotationContext(
-                    annotation: annot,
-                    page: page,
-                    kind: kind,
-                    color: AnnotationColor.nearest(to: annot.color),
-                    anchorPoint: anchor
-                )
-            }
-        }
-        view.onAreaRectDrawn = { [weak state] page, rect, anchor in
-            Task { @MainActor in
-                state?.addRectangleAnnotation(page: page, rect: rect, anchorPoint: anchor)
-            }
-        }
-        view.onDismissPopovers = { [weak state] in
-            Task { @MainActor in
-                state?.dismissAnnotationPopovers()
-            }
-        }
-
+        bindCallbacks(on: view, coordinator: context.coordinator)
         state.pdfView = view
         context.coordinator.attach(to: view)
         applyAppearanceIfNeeded(to: view, coordinator: context.coordinator)
@@ -414,6 +378,14 @@ public struct VellumPDFView: NSViewRepresentable {
     }
 
     public func updateNSView(_ view: InteractivePDFView, context: Context) {
+        // Dynamically rebind coordinator & closures if SwiftUI ever reuses the view for another ReaderState
+        if context.coordinator.state !== state {
+            context.coordinator.state.saveCurrentPosition(immediate: true)
+            context.coordinator.cancelTimers()
+            context.coordinator.state = state
+            bindCallbacks(on: view, coordinator: context.coordinator)
+            context.coordinator.lastAppearanceKey = nil
+        }
         if state.pdfView !== view {
             state.pdfView = view
         }
@@ -431,14 +403,14 @@ public struct VellumPDFView: NSViewRepresentable {
             }
         }
 
-        // Cached! Never rebuilds CIFilters during scrolling — keeps scrolling locked at 120Hz.
         applyAppearanceIfNeeded(to: view, coordinator: context.coordinator)
         applyHUDStyleIfNeeded(to: view, coordinator: context.coordinator)
 
-        // Swap PDFDocument only when the underlying PDFDocument instance changed (initial load or hot reload)
         if view.document !== state.document {
             let restore = state.pendingRestorePosition
             state.pendingRestorePosition = nil
+            let deferredSearch = state.pendingSearchAfterDocumentAttach
+            state.pendingSearchAfterDocumentAttach = nil
             context.coordinator.beginRestore()
 
             NSAnimationContext.beginGrouping()
@@ -452,26 +424,107 @@ public struct VellumPDFView: NSViewRepresentable {
             }
             NSAnimationContext.endGrouping()
 
+            if let query = deferredSearch, !query.isEmpty {
+                state.performSearch(query)
+            }
+
             let coordinator = context.coordinator
             let generation = coordinator.restoreGeneration
             if let restore {
-                DispatchQueue.main.async {
-                    guard coordinator.restoreGeneration == generation else { return }
-                    self.restoreViewport(restore, in: view)
-                    self.syncMetrics(from: view)
+                let firstPass = DispatchWorkItem { [weak view, weak coordinator] in
+                    Task { @MainActor in
+                        guard let view, let coordinator, coordinator.restoreGeneration == generation, coordinator.isRestoring else { return }
+                        self.restoreViewport(restore, in: view)
+                        self.syncMetrics(from: view, into: coordinator.state)
+                    }
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    guard coordinator.restoreGeneration == generation else { return }
-                    self.restoreViewport(restore, in: view)
-                    self.syncMetrics(from: view)
-                    coordinator.endRestore(generation: generation)
+                let settlePass = DispatchWorkItem { [weak view, weak coordinator] in
+                    Task { @MainActor in
+                        guard let view, let coordinator, coordinator.restoreGeneration == generation else { return }
+                        if coordinator.isRestoring {
+                            self.restoreViewport(restore, in: view)
+                            self.syncMetrics(from: view, into: coordinator.state)
+                        }
+                        coordinator.endRestore(generation: generation)
+                    }
                 }
+                coordinator.registerRestoreWorkItems([firstPass, settlePass])
+                DispatchQueue.main.async(execute: firstPass)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: settlePass)
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    guard coordinator.restoreGeneration == generation else { return }
-                    self.syncMetrics(from: view)
-                    coordinator.endRestore(generation: generation)
+                let settlePass = DispatchWorkItem { [weak view, weak coordinator] in
+                    Task { @MainActor in
+                        guard let view, let coordinator, coordinator.restoreGeneration == generation else { return }
+                        self.syncMetrics(from: view, into: coordinator.state)
+                        coordinator.endRestore(generation: generation)
+                    }
                 }
+                coordinator.registerRestoreWorkItems([settlePass])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: settlePass)
+            }
+        }
+    }
+
+    public static func dismantleNSView(_ nsView: InteractivePDFView, coordinator: Coordinator) {
+        coordinator.detach()
+        nsView.scrollHUD.cancelTimers()
+    }
+
+    private func bindCallbacks(on view: InteractivePDFView, coordinator: Coordinator) {
+        view.onDropPDF = { [weak coordinator] url in
+            Task { @MainActor in
+                coordinator?.state.openFile(url)
+            }
+        }
+        view.onSyncTeXClick = { [weak coordinator] pageIdx, pt, height in
+            Task { @MainActor in
+                guard let state = coordinator?.state, let url = state.fileURL else { return }
+                let capturedCanonical = state.canonicalFilePath
+                let s = AppSettings.shared
+                let loc = await SyncTeXService.inverseSearchAsync(
+                    pdfURL: url,
+                    pageIndex: pageIdx,
+                    pagePoint: pt,
+                    pageHeight: height
+                )
+                // Re-verify document didn't change while async synctex ran
+                guard state.canonicalFilePath == capturedCanonical else { return }
+                if let loc {
+                    let msg = SyncTeXService.openInEditor(loc, preferred: s.syncTeXEditor, english: s.isEnglish)
+                    state.showToast(msg)
+                } else {
+                    state.showToast(s.t("未找到对应的源码映射文件", "No matching SyncTeX file or binary found"))
+                }
+            }
+        }
+        view.onTextSelectionPopover = { [weak coordinator] selection, anchor in
+            Task { @MainActor in
+                guard let state = coordinator?.state else { return }
+                state.editingAnnotation = nil
+                state.selectionPopover = SelectionPopoverContext(selection: selection, anchorPoint: anchor)
+            }
+        }
+        view.onAnnotationClicked = { [weak coordinator] annot, page, anchor in
+            Task { @MainActor in
+                guard let state = coordinator?.state, let kind = AnnotationKind.from(annotation: annot) else { return }
+                state.selectionPopover = nil
+                state.editingAnnotation = ExistingAnnotationContext(
+                    annotation: annot,
+                    page: page,
+                    kind: kind,
+                    color: AnnotationColor.nearest(to: annot.color),
+                    anchorPoint: anchor
+                )
+            }
+        }
+        view.onAreaRectDrawn = { [weak coordinator] page, rect, anchor in
+            Task { @MainActor in
+                coordinator?.state.addRectangleAnnotation(page: page, rect: rect, anchorPoint: anchor)
+            }
+        }
+        view.onDismissPopovers = { [weak coordinator] in
+            Task { @MainActor in
+                coordinator?.state.dismissAnnotationPopovers()
             }
         }
     }
@@ -492,30 +545,35 @@ public struct VellumPDFView: NSViewRepresentable {
         view.go(to: dest)
     }
 
-    private func syncMetrics(from view: PDFView) {
+    private func syncMetrics(from view: PDFView, into targetState: ReaderState) {
         guard let doc = view.document else { return }
         let centerPt = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
         if let page = view.page(for: centerPt, nearest: true) ?? view.currentPage {
             let idx = doc.index(for: page)
-            if state.currentPageIndex != idx {
-                state.currentPageIndex = idx
+            if targetState.currentPageIndex != idx {
+                targetState.currentPageIndex = idx
             }
         }
         let pct = Int((view.scaleFactor * 100).rounded())
-        if pct > 0 && state.scalePercent != pct {
-            state.scalePercent = pct
+        if pct > 0 && targetState.scalePercent != pct {
+            targetState.scalePercent = pct
         }
     }
 
     private func applyHUDStyleIfNeeded(to view: InteractivePDFView, coordinator: Coordinator) {
+        let isDarkChrome = (colorScheme == .dark)
         let key = HUDStyleKey(
             enableGlass: settings.enableLiquidGlass,
             tintOpacity: settings.glassTintOpacity,
-            theme: settings.appTheme
+            isDarkChrome: isDarkChrome
         )
         guard coordinator.lastHUDStyleKey != key else { return }
         coordinator.lastHUDStyleKey = key
-        view.scrollHUD.applyStyle(enableGlass: settings.enableLiquidGlass, tintOpacity: settings.glassTintOpacity)
+        view.scrollHUD.applyStyle(
+            enableGlass: settings.enableLiquidGlass,
+            tintOpacity: settings.glassTintOpacity,
+            isDark: isDarkChrome
+        )
     }
 
     private func applyAppearanceIfNeeded(to view: PDFView, coordinator: Coordinator) {
@@ -524,7 +582,7 @@ public struct VellumPDFView: NSViewRepresentable {
             mode: state.appearance,
             warmth: settings.warmthIntensity,
             contrast: settings.darkContrast,
-            pureFullScreen: state.isPureFullScreen,
+            pureFullScreen: isPureFullScreen,
             fullScreenBG: settings.fullScreenBackground,
             isDarkChrome: isDarkChrome
         )
@@ -533,7 +591,6 @@ public struct VellumPDFView: NSViewRepresentable {
 
         let warmth = max(0.3, min(1.3, settings.warmthIntensity))
         let contrast = max(0.75, min(1.05, settings.darkContrast))
-        // Exact Apple Preview PDF canvas backdrop (#323232 dark / #E5E5E5 light)
         let previewCanvas = isDarkChrome
             ? NSColor(srgbRed: 0.196, green: 0.196, blue: 0.196, alpha: 1.0)
             : NSColor(srgbRed: 0.898, green: 0.898, blue: 0.898, alpha: 1.0)
@@ -567,7 +624,7 @@ public struct VellumPDFView: NSViewRepresentable {
     }
 
     private func canvasBackground(defaultColor: NSColor, inverted: Bool) -> NSColor {
-        guard state.isPureFullScreen else { return defaultColor }
+        guard isPureFullScreen else { return defaultColor }
         switch settings.fullScreenBackground {
         case .pureInk:
             return inverted ? NSColor(srgbRed: 0.97, green: 0.97, blue: 0.97, alpha: 1.0)
@@ -582,7 +639,7 @@ public struct VellumPDFView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject {
-        private let state: ReaderState
+        var state: ReaderState
         private weak var pdfView: InteractivePDFView?
         nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
         var isRestoring: Bool = false
@@ -590,16 +647,35 @@ public struct VellumPDFView: NSViewRepresentable {
         fileprivate var lastAppearanceKey: AppearanceCacheKey?
         fileprivate var lastHUDStyleKey: HUDStyleKey?
         private var settleWorkItem: DispatchWorkItem?
+        private var restoreWorkItems: [DispatchWorkItem] = []
 
         func beginRestore() {
+            cancelRestoreWorkItems()
             restoreGeneration += 1
             isRestoring = true
+        }
+
+        func registerRestoreWorkItems(_ items: [DispatchWorkItem]) {
+            restoreWorkItems = items
+        }
+
+        func cancelRestoreWorkItems() {
+            for item in restoreWorkItems { item.cancel() }
+            restoreWorkItems.removeAll()
         }
 
         func endRestore(generation: Int) {
             if restoreGeneration == generation {
                 isRestoring = false
+                restoreWorkItems.removeAll()
             }
+        }
+
+        func cancelTimers() {
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            cancelRestoreWorkItems()
+            isRestoring = false
         }
 
         init(state: ReaderState) {
@@ -613,13 +689,26 @@ public struct VellumPDFView: NSViewRepresentable {
             }
         }
 
+        func detach() {
+            cancelTimers()
+            let center = NotificationCenter.default
+            for token in tokens {
+                center.removeObserver(token)
+            }
+            tokens.removeAll()
+        }
+
         func attach(to view: InteractivePDFView) {
+            detach()
             self.pdfView = view
             let center = NotificationCenter.default
 
             tokens.append(center.addObserver(forName: .PDFViewScaleChanged, object: view, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.scheduleSettledStateSync()
+                    guard let self else { return }
+                    if !self.isRestoring {
+                        self.scheduleSettledStateSync()
+                    }
                 }
             })
             tokens.append(center.addObserver(forName: .PDFViewPageChanged, object: view, queue: .main) { [weak self] _ in
@@ -633,16 +722,20 @@ public struct VellumPDFView: NSViewRepresentable {
                 scrollView.contentView.postsBoundsChangedNotifications = true
                 tokens.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self, !self.isRestoring else { return }
-                        // 1. Zero-overhead synchronous HUD update directly on AppKit layer (120Hz responsive!)
-                        self.pdfView?.updateScrollHUDImmediate()
+                        guard let self else { return }
+                        // If user scrolls manually during restore window, yield to user immediately
+                        if let event = NSApp.currentEvent, event.type == .scrollWheel || event.type == .leftMouseDragged {
+                            if self.isRestoring {
+                                self.cancelRestoreWorkItems()
+                                self.isRestoring = false
+                            }
+                        }
+                        guard !self.isRestoring else { return }
 
-                        // 2. Dismiss floating popovers only if actually visible (avoids triggering SwiftUI redraws)
+                        self.pdfView?.updateScrollHUDImmediate()
                         if self.state.selectionPopover != nil || self.state.editingAnnotation != nil {
                             self.state.dismissAnnotationPopovers()
                         }
-
-                        // 3. Debounce SwiftUI @Published state & disk save so scrolling NEVER stalls
                         self.scheduleSettledStateSync()
                     }
                 })

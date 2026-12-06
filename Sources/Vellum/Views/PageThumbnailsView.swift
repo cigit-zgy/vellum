@@ -3,43 +3,63 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// High-speed async Retina thumbnail cache keeping Contact Sheet & Sidebar scrolling locked at 120fps.
+/// Thread-safe Retina thumbnail cache rendering cooperatively on `@MainActor`
+/// (strictly honoring CoreGraphics/PDFKit main-thread safety while keeping scrolling smooth via NSCache + Task.yield).
 @MainActor
 final class ThumbnailImageCache {
     static let shared = ThumbnailImageCache()
     private let cache = NSCache<NSString, NSImage>()
-    private let renderQueue = DispatchQueue(label: "local.vellum.thumbs", qos: .userInitiated, attributes: .concurrent)
 
     private init() {
         cache.countLimit = 500
     }
 
     func cachedThumbnail(docID: ObjectIdentifier, mutationToken: Int, index: Int, rotation: Int, pixelWidth: CGFloat) -> NSImage? {
-        let bucket = Int((pixelWidth / 40.0).rounded()) * 40
+        let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
         let key = "\(docID)-\(mutationToken)-\(index)-\(rotation)-\(bucket)" as NSString
         return cache.object(forKey: key)
     }
 
-    func loadThumbnailAsync(for page: PDFPage, docID: ObjectIdentifier, mutationToken: Int, index: Int, pixelWidth: CGFloat) async -> NSImage {
+    func loadThumbnailCooperative(for page: PDFPage, docID: ObjectIdentifier, mutationToken: Int, index: Int, pixelWidth: CGFloat) async -> NSImage? {
         let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
         let rot = page.rotation
-        let keyStr = "\(docID)-\(mutationToken)-\(index)-\(rot)-\(bucket)"
-        let key = keyStr as NSString
+        let key = "\(docID)-\(mutationToken)-\(index)-\(rot)-\(bucket)" as NSString
         if let hit = cache.object(forKey: key) {
             return hit
         }
+        await Task.yield()
+        guard !Task.isCancelled else { return nil }
         let targetSize = CGSize(width: CGFloat(bucket) * 2.0, height: CGFloat(bucket) * 2.8)
-        let box: PDFDisplayBox = .cropBox
-        nonisolated(unsafe) let pageRef = page
-        let img: NSImage = await withCheckedContinuation { cont in
-            renderQueue.async {
-                let rendered = pageRef.thumbnail(of: targetSize, for: box)
-                cont.resume(returning: rendered)
+        let rendered = page.thumbnail(of: targetSize, for: .cropBox)
+        guard !Task.isCancelled else { return nil }
+        cache.setObject(rendered, forKey: key)
+        return rendered
+    }
+}
+
+/// Ordered multi-file URL loader ensuring dropped Finder PDFs insert in exact original drag order in one undo step.
+@MainActor
+func loadOrderedPDFURLs(from providers: [NSItemProvider]) async -> [URL] {
+    let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+    guard !fileProviders.isEmpty else { return [] }
+    var results: [URL] = []
+    for provider in fileProviders {
+        let url: URL? = await withCheckedContinuation { cont in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data,
+                   let parsed = URL(dataRepresentation: data, relativeTo: nil),
+                   parsed.pathExtension.lowercased() == "pdf" {
+                    cont.resume(returning: parsed)
+                } else if let parsed = item as? URL, parsed.pathExtension.lowercased() == "pdf" {
+                    cont.resume(returning: parsed)
+                } else {
+                    cont.resume(returning: nil)
+                }
             }
         }
-        cache.setObject(img, forKey: key)
-        return img
+        if let url { results.append(url) }
     }
+    return results
 }
 
 private struct ContactSheetCardImage: View {
@@ -49,11 +69,12 @@ private struct ContactSheetCardImage: View {
     let mutationToken: Int
     let cardWidth: CGFloat
     let isSelected: Bool
-    let isDropHover: Bool
+    let dropSide: DropInsertSide?
 
     @State private var image: NSImage? = nil
 
     var body: some View {
+        let taskKey = "\(ObjectIdentifier(doc))-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))"
         ZStack(alignment: .topTrailing) {
             Group {
                 if let image {
@@ -73,8 +94,8 @@ private struct ContactSheetCardImage: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .strokeBorder(
-                        isDropHover ? Color.orange : (isSelected ? Color.accentColor : Color.primary.opacity(0.12)),
-                        lineWidth: isDropHover ? 2.8 : (isSelected ? 2.4 : 0.7)
+                        dropSide != nil ? Color.accentColor : (isSelected ? Color.accentColor : Color.primary.opacity(0.12)),
+                        lineWidth: dropSide != nil ? 2.6 : (isSelected ? 2.4 : 0.7)
                     )
             )
 
@@ -84,6 +105,22 @@ private struct ContactSheetCardImage: View {
                     .foregroundStyle(.white, Color.accentColor)
                     .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
                     .offset(x: 6, y: -6)
+            }
+        }
+        .overlay(alignment: .leading) {
+            if dropSide == .before {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor)
+                    .frame(width: 4)
+                    .offset(x: -10)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if dropSide == .after {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor)
+                    .frame(width: 4)
+                    .offset(x: 10)
             }
         }
         .onAppear {
@@ -97,30 +134,46 @@ private struct ContactSheetCardImage: View {
                 image = hit
             }
         }
-        .task(id: "\(ObjectIdentifier(doc))-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))") {
-            image = await ThumbnailImageCache.shared.loadThumbnailAsync(
+        .task(id: taskKey) {
+            let loaded = await ThumbnailImageCache.shared.loadThumbnailCooperative(
                 for: page,
                 docID: ObjectIdentifier(doc),
                 mutationToken: mutationToken,
                 index: index,
                 pixelWidth: cardWidth
             )
+            if !Task.isCancelled, let loaded {
+                image = loaded
+            }
         }
     }
 }
 
-/// PDF Expert-style full Contact Sheet / Page Thumbnails manager grid with silky 120fps async thumbnails:
+enum DropInsertSide: Equatable {
+    case before
+    case after
+}
+
+struct PageDropIndicator: Equatable {
+    let index: Int
+    let side: DropInsertSide
+}
+
+/// PDF Expert-style Contact Sheet / Page Thumbnails manager grid:
 /// - Click / Cmd+Click multi-select / Shift+Click range select / Cmd+A select all
-/// - Drag-and-drop single or multi-page reorder + external PDF drop to insert
-/// - Action bar: Insert Page, Append File, Rotate, Copy, Paste, Extract, Delete
+/// - Verified payload drag-reorder with before/after drop slots (supports moving to the very end!)
+/// - Ordered batch Finder PDF drop
+/// - Live observable PDFPageClipboard for Paste button
 public struct PageThumbnailsView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var clipboard = PDFPageClipboard.shared
     @Environment(\.colorScheme) private var colorScheme
 
+    let onCloseContactSheet: () -> Void
+
     @State private var cardWidth: Double = 164
-    @State private var draggingPageIndex: Int? = nil
-    @State private var dropTargetIndex: Int? = nil
+    @State private var dropIndicator: PageDropIndicator? = nil
 
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: cardWidth, maximum: cardWidth + 32), spacing: 20, alignment: .top)]
@@ -153,7 +206,7 @@ public struct PageThumbnailsView: View {
                 }
             }
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                handleExternalPDFDrop(providers, at: nil)
+                handleExternalPDFDrop(providers, at: state.pageCount)
             }
         }
         .background(VellumPalette.canvasBackground(colorScheme))
@@ -202,7 +255,7 @@ public struct PageThumbnailsView: View {
                     toolbarActionButton(
                         title: settings.t("粘贴", "Paste"),
                         icon: "doc.on.clipboard",
-                        disabled: !PDFPageClipboard.shared.hasPages
+                        disabled: !clipboard.hasPages
                     ) {
                         state.pasteCopiedPages()
                     }
@@ -255,9 +308,7 @@ public struct PageThumbnailsView: View {
                     .help(settings.t("调整缩略图大小", "Resize thumbnails"))
 
                 Button(settings.t("完成", "Done")) {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                        state.showPageThumbnails = false
-                    }
+                    onCloseContactSheet()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -294,7 +345,8 @@ public struct PageThumbnailsView: View {
     private func thumbnailCard(doc: PDFDocument, page: PDFPage, index: Int) -> some View {
         let isSelected = state.selectedPageIndices.contains(index)
         let isCurrent = state.currentPageIndex == index
-        let isDropHover = dropTargetIndex == index
+        let side = (dropIndicator?.index == index) ? dropIndicator?.side : nil
+        let docToken = "\(ObjectIdentifier(doc).hashValue)-\(state.pageMutationToken)"
 
         return VStack(spacing: 8) {
             ContactSheetCardImage(
@@ -304,18 +356,9 @@ public struct PageThumbnailsView: View {
                 mutationToken: state.pageMutationToken,
                 cardWidth: cardWidth,
                 isSelected: isSelected,
-                isDropHover: isDropHover
+                dropSide: side
             )
-            .overlay(alignment: .leading) {
-                if isDropHover {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.accentColor)
-                        .frame(width: 4)
-                        .offset(x: -10)
-                }
-            }
 
-            // Physical 1-based page number
             Text("\(index + 1)")
                 .font(.system(size: 12, weight: isSelected || isCurrent ? .semibold : .regular, design: .monospaced))
                 .foregroundStyle(isSelected ? Color.white : (isCurrent ? Color.accentColor : .secondary))
@@ -330,9 +373,7 @@ public struct PageThumbnailsView: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             state.jumpToPage(index + 1)
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                state.showPageThumbnails = false
-            }
+            onCloseContactSheet()
         }
         .onTapGesture {
             let flags = NSEvent.modifierFlags
@@ -343,17 +384,18 @@ public struct PageThumbnailsView: View {
             )
         }
         .onDrag {
-            draggingPageIndex = index
             if !state.selectedPageIndices.contains(index) {
                 state.selectThumbnail(index: index, commandPressed: false, shiftPressed: false)
             }
-            return NSItemProvider(object: "vellum-page:\(index)" as NSString)
+            let payload = "vellum-page|\(docToken)|\(index)"
+            return NSItemProvider(object: payload as NSString)
         }
         .onDrop(of: [.plainText, .fileURL], delegate: PageCardDropDelegate(
             targetIndex: index,
+            cardWidth: cardWidth,
+            expectedDocToken: docToken,
             state: state,
-            draggingPageIndex: $draggingPageIndex,
-            dropTargetIndex: $dropTargetIndex
+            dropIndicator: $dropIndicator
         ))
         .contextMenu {
             Button {
@@ -404,7 +446,7 @@ public struct PageThumbnailsView: View {
             } label: {
                 Label(settings.t("粘贴页面到此之后", "Paste Pages After"), systemImage: "doc.on.clipboard")
             }
-            .disabled(!PDFPageClipboard.shared.hasPages)
+            .disabled(!clipboard.hasPages)
 
             Button {
                 ensureTargetSelected(index)
@@ -432,69 +474,86 @@ public struct PageThumbnailsView: View {
     }
 
     private func handleExternalPDFDrop(_ providers: [NSItemProvider], at index: Int?) -> Bool {
-        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-        guard !fileProviders.isEmpty else { return false }
-        for provider in fileProviders {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil),
-                      url.pathExtension.lowercased() == "pdf" else { return }
-                Task { @MainActor in
-                    state.appendPDFFiles([url], at: index)
-                }
+        guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        Task { @MainActor in
+            let urls = await loadOrderedPDFURLs(from: providers)
+            if !urls.isEmpty {
+                state.appendPDFFiles(urls, at: index)
             }
         }
         return true
     }
 }
 
+/// Payload-verified drop delegate: never relies on stale `@State` after an Esc-cancelled drag,
+/// distinguishes left-half (`before`) vs right-half (`after`, allowing drop to the very end!),
+/// and loads multi-file Finder drops in exact order.
 @MainActor
 private struct PageCardDropDelegate: DropDelegate {
     let targetIndex: Int
+    let cardWidth: CGFloat
+    let expectedDocToken: String
     let state: ReaderState
-    @Binding var draggingPageIndex: Int?
-    @Binding var dropTargetIndex: Int?
+    @Binding var dropIndicator: PageDropIndicator?
+
+    private func computeSide(for info: DropInfo) -> DropInsertSide {
+        info.location.x > (cardWidth * 0.55) ? .after : .before
+    }
 
     func dropEntered(info: DropInfo) {
-        dropTargetIndex = targetIndex
+        dropIndicator = PageDropIndicator(index: targetIndex, side: computeSide(for: info))
     }
 
     func dropExited(info: DropInfo) {
-        if dropTargetIndex == targetIndex {
-            dropTargetIndex = nil
+        if dropIndicator?.index == targetIndex {
+            dropIndicator = nil
         }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        if draggingPageIndex != nil {
+        let side = computeSide(for: info)
+        if dropIndicator?.index != targetIndex || dropIndicator?.side != side {
+            dropIndicator = PageDropIndicator(index: targetIndex, side: side)
+        }
+        if info.hasItemsConforming(to: [.plainText]) && !info.hasItemsConforming(to: [.fileURL]) {
             return DropProposal(operation: .move)
         }
         return DropProposal(operation: .copy)
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        defer {
-            dropTargetIndex = nil
-            draggingPageIndex = nil
-        }
+        let side = computeSide(for: info)
+        let insertionSlot = (side == .after) ? (targetIndex + 1) : targetIndex
+        dropIndicator = nil
 
-        if let src = draggingPageIndex {
-            if src != targetIndex {
-                state.movePages(draggedSourceIndex: src, to: targetIndex)
+        // 1. External Finder PDF file drop
+        let fileProviders = info.itemProviders(for: [.fileURL])
+        if !fileProviders.isEmpty {
+            Task { @MainActor in
+                let urls = await loadOrderedPDFURLs(from: fileProviders)
+                if !urls.isEmpty {
+                    state.appendPDFFiles(urls, at: insertionSlot)
+                }
             }
             return true
         }
 
-        let fileProviders = info.itemProviders(for: [.fileURL])
-        guard !fileProviders.isEmpty else { return false }
-        for provider in fileProviders {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil),
-                      url.pathExtension.lowercased() == "pdf" else { return }
-                Task { @MainActor in
-                    state.appendPDFFiles([url], at: targetIndex + 1)
-                }
+        // 2. Internal page reorder drop — verify actual dragged payload token matches this document & revision!
+        let textProviders = info.itemProviders(for: [.plainText])
+        guard let provider = textProviders.first else { return false }
+        let expected = expectedDocToken
+        let targetState = state
+        provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let raw = object as? String else { return }
+            let parts = raw.split(separator: "|")
+            guard parts.count == 3,
+                  parts[0] == "vellum-page",
+                  String(parts[1]) == expected,
+                  let srcIdx = Int(parts[2]) else { return }
+            Task { @MainActor in
+                targetState.movePages(draggedSourceIndex: srcIdx, to: insertionSlot)
             }
         }
         return true

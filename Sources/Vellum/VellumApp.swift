@@ -54,23 +54,24 @@ final class WindowRouter: ObservableObject {
     }
 
     func unregister(_ workspace: WorkspaceController) {
-        workspace.saveAllPositionsImmediately()
+        workspace.cleanupAll()
         entries.removeAll { $0.workspace == nil || $0.workspace === workspace }
+        if lastActiveWorkspace === workspace {
+            lastActiveWorkspace = entries.last?.workspace
+        }
     }
 
     func markActive(_ workspace: WorkspaceController, window: NSWindow) {
         prune()
-        if let idx = entries.firstIndex(where: { $0.workspace === workspace }) {
-            entries[idx].window = window
-        } else {
-            entries.append(WeakEntry(workspace: workspace, window: window))
-        }
+        guard let idx = entries.firstIndex(where: { $0.workspace === workspace }) else { return }
+        entries[idx].window = window
         lastActiveWorkspace = workspace
     }
 
     func routeExternalURL(_ url: URL) {
         prune()
-        if let target = lastActiveWorkspace ?? entries.first?.workspace {
+        // Only route to a currently registered live workspace
+        if let target = registeredActiveWorkspace() {
             target.openURL(url)
             if let win = entries.first(where: { $0.workspace === target })?.window {
                 win.makeKeyAndOrderFront(nil)
@@ -91,8 +92,18 @@ final class WindowRouter: ObservableObject {
         }
     }
 
+    private func registeredActiveWorkspace() -> WorkspaceController? {
+        if let last = lastActiveWorkspace, entries.contains(where: { $0.workspace === last }) {
+            return last
+        }
+        return entries.last?.workspace
+    }
+
     private func prune() {
         entries.removeAll { $0.workspace == nil }
+        if let last = lastActiveWorkspace, !entries.contains(where: { $0.workspace === last }) {
+            lastActiveWorkspace = entries.last?.workspace
+        }
     }
 }
 
@@ -179,6 +190,7 @@ struct VellumApp: App {
 struct VellumCommands: Commands {
     @FocusedValue(\.activeWorkspace) private var focusedWorkspace
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var clipboard = PDFPageClipboard.shared
     @Environment(\.openWindow) private var openWindow
 
     private var workspace: WorkspaceController? {
@@ -237,7 +249,7 @@ struct VellumCommands: Commands {
             .disabled(active?.document == nil)
 
             Button(settings.t("无感刷新（保持位置）", "Hot Reload (Keep Position)")) {
-                active?.reloadCurrentDocumentPreservingPosition()
+                active?.reloadCurrentDocumentPreservingPosition(fromExternalWatcher: false)
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(active?.document == nil)
@@ -245,59 +257,44 @@ struct VellumCommands: Commands {
 
         CommandGroup(replacing: .undoRedo) {
             Button(settings.t("撤销", "Undo")) {
-                guard let active else { return }
-                if active.showPageThumbnails && active.canUndoPageEdit {
-                    active.undoLastPageEdit()
-                } else if active.canUndoAnnotation {
-                    active.undoLastAnnotation()
-                } else if active.canUndoPageEdit {
-                    active.undoLastPageEdit()
-                }
+                active?.undoLastEdit()
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(!((active?.canUndoAnnotation ?? false) || (active?.canUndoPageEdit ?? false)))
+            .disabled(!(active?.canUndo ?? false))
         }
 
         CommandGroup(replacing: .sidebar) {
-            // 1:1 Apple Preview View / Sidebar menu shortcuts (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6)
             Button(settings.t("隐藏边栏", "Hide Sidebar")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    workspace?.activeLeftTab.showSidebar = false
-                    active?.showPageThumbnails = false
+                    workspace?.setSidebarMode(visible: false)
                 }
             }
             .keyboardShortcut("1", modifiers: [.command, .option])
 
             Button(settings.t("缩略图", "Thumbnails")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    active?.showPageThumbnails = false
-                    workspace?.activeLeftTab.showSidebar = true
-                    active?.sidebarTab = .thumbnails
+                    workspace?.setSidebarMode(visible: true, tab: .thumbnails)
                 }
             }
             .keyboardShortcut("2", modifiers: [.command, .option])
 
             Button(settings.t("目录", "Table of Contents")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    active?.showPageThumbnails = false
-                    workspace?.activeLeftTab.showSidebar = true
-                    active?.sidebarTab = .outline
+                    workspace?.setSidebarMode(visible: true, tab: .outline)
                 }
             }
             .keyboardShortcut("3", modifiers: [.command, .option])
 
             Button(settings.t("高亮与笔记", "Highlights and Notes")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    active?.showPageThumbnails = false
-                    workspace?.activeLeftTab.showSidebar = true
-                    active?.sidebarTab = .annotations
+                    workspace?.setSidebarMode(visible: true, tab: .annotations)
                 }
             }
             .keyboardShortcut("4", modifiers: [.command, .option])
 
             Button(settings.t("缩略图网格", "Contact Sheet")) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                    active?.togglePageThumbnails()
+                    workspace?.toggleContactSheet()
                 }
             }
             .keyboardShortcut("6", modifiers: [.command, .option])
@@ -322,7 +319,7 @@ struct VellumCommands: Commands {
             Divider()
 
             Button(settings.t("完全全屏", "Pure Full Screen")) {
-                workspace?.activeLeftTab.togglePureFullScreen()
+                workspace?.togglePureFullScreen()
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
             .disabled(active?.document == nil)
@@ -393,8 +390,7 @@ struct VellumCommands: Commands {
             Divider()
 
             Button(settings.t("查看所有标注", "Show Annotations Sidebar")) {
-                workspace?.activeLeftTab.showSidebar = true
-                active?.sidebarTab = .annotations
+                workspace?.setSidebarMode(visible: true, tab: .annotations)
             }
             .disabled(active?.document == nil)
 
@@ -412,7 +408,7 @@ struct VellumCommands: Commands {
         CommandMenu(settings.t("页面", "Pages")) {
             Button(settings.t("打开或关闭页面缩略图", "Toggle Page Thumbnails")) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                    active?.togglePageThumbnails()
+                    workspace?.toggleContactSheet()
                 }
             }
             .disabled(active?.document == nil)
@@ -446,17 +442,17 @@ struct VellumCommands: Commands {
             Button(settings.t("复制选中页面", "Copy Selected Pages")) {
                 active?.copySelectedPages()
             }
-            .disabled(active?.selectedPageIndices.isEmpty ?? true)
+            .disabled(active?.document == nil)
 
             Button(settings.t("粘贴页面", "Paste Pages")) {
                 active?.pasteCopiedPages()
             }
-            .disabled(!PDFPageClipboard.shared.hasPages || active?.document == nil)
+            .disabled(!clipboard.hasPages || active?.document == nil)
 
             Button(settings.t("提取选中页面…", "Extract Selected Pages…")) {
                 active?.extractSelectedPages()
             }
-            .disabled(active?.selectedPageIndices.isEmpty ?? true)
+            .disabled(active?.document == nil)
 
             Divider()
 
@@ -468,7 +464,7 @@ struct VellumCommands: Commands {
             Button(settings.t("删除选中页面", "Delete Selected Pages")) {
                 active?.deleteSelectedPages()
             }
-            .disabled((active?.selectedPageIndices.isEmpty ?? true) || ((active?.selectedPageIndices.count ?? 0) >= (active?.pageCount ?? 0)))
+            .disabled((active?.document == nil) || ((active?.pageCount ?? 0) <= 1))
         }
     }
 }

@@ -243,6 +243,7 @@ public struct EditAnnotationBubble: View {
 /// Floating control pill revealed ONLY when the cursor approaches the top edge during Pure Full Screen mode.
 public struct PureFullScreenTopBar: View {
     @ObservedObject var state: ReaderState
+    let onExitFullScreen: () -> Void
     @ObservedObject private var settings = AppSettings.shared
 
     public var body: some View {
@@ -298,7 +299,7 @@ public struct PureFullScreenTopBar: View {
             Divider().frame(height: 16)
 
             Button {
-                state.togglePureFullScreen()
+                onExitFullScreen()
             } label: {
                 Label(settings.t("退出完全全屏", "Exit Pure Full Screen"), systemImage: "arrow.down.right.and.arrow.up.left")
                     .font(.system(size: 12, weight: .medium))

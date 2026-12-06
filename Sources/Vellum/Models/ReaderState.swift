@@ -76,45 +76,45 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
 
     public func label(english: Bool) -> String {
         switch self {
-        case .thumbnails: return english ? "Pages" : "缩略图"
-        case .outline: return english ? "Outline" : "目录"
-        case .annotations: return english ? "Notes" : "标注"
+        case .thumbnails: return english ? "Thumbnails" : "缩略图"
+        case .outline: return english ? "Table of Contents" : "目录"
+        case .annotations: return english ? "Highlights and Notes" : "高亮与笔记"
         }
     }
 }
 
 public struct OutlineNode: Identifiable {
     public let id = UUID()
-    public let label: String
-    public let pageLabel: String
+    public let rawLabel: String
     public let destination: PDFDestination?
     public let children: [OutlineNode]?
 
-    public static func buildTree(from root: PDFOutline?, english: Bool) -> [OutlineNode] {
+    public func displayLabel(english: Bool) -> String {
+        rawLabel.isEmpty ? (english ? "(Untitled)" : "（无标题）") : rawLabel
+    }
+
+    public static func buildTree(from root: PDFOutline?) -> [OutlineNode] {
         guard let root else { return [] }
         var nodes: [OutlineNode] = (0..<root.numberOfChildren).compactMap { idx in
             guard let child = root.child(at: idx) else { return nil }
-            return makeNode(child, english: english)
+            return makeNode(child)
         }
         // Auto-unwrap single top-level wrapper node (e.g., paper title wrapping all sections)
-        // so sections like Introduction / Materials / Results appear immediately at root level.
         while nodes.count == 1, let kids = nodes[0].children, !kids.isEmpty {
             nodes = kids
         }
         return nodes
     }
 
-    private static func makeNode(_ item: PDFOutline, english: Bool) -> OutlineNode {
+    private static func makeNode(_ item: PDFOutline) -> OutlineNode {
         let title = (item.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = item.destination ?? (item.action as? PDFActionGoTo)?.destination
-        let pageLabel = dest?.page?.label ?? ""
         let kids: [OutlineNode] = (0..<item.numberOfChildren).compactMap { idx in
             guard let c = item.child(at: idx) else { return nil }
-            return makeNode(c, english: english)
+            return makeNode(c)
         }
         return OutlineNode(
-            label: title.isEmpty ? (english ? "(Untitled)" : "（无标题）") : title,
-            pageLabel: pageLabel,
+            rawLabel: title,
             destination: dest,
             children: kids.isEmpty ? nil : kids
         )
@@ -129,7 +129,51 @@ public struct SearchHit: Identifiable {
     public let snippet: String
 }
 
-/// Per-window / per-tab independent reader state (enables native macOS multi-tab & multi-window).
+/// Broadcasts saved PDF revisions across sibling Split View / multi-tab panes viewing the exact same file
+/// so edits made in one pane immediately sync to the other pane without clobbering.
+@MainActor
+final class SharedDocumentSync {
+    static let shared = SharedDocumentSync()
+
+    private struct WeakListener {
+        weak var state: ReaderState?
+    }
+
+    private var listeners: [WeakListener] = []
+
+    func register(_ state: ReaderState) {
+        prune()
+        if !listeners.contains(where: { $0.state === state }) {
+            listeners.append(WeakListener(state: state))
+        }
+    }
+
+    func unregister(_ state: ReaderState) {
+        listeners.removeAll { $0.state == nil || $0.state === state }
+    }
+
+    func broadcastDocumentSaved(
+        canonicalPath: String,
+        pdfData: Data,
+        signature: PDFFileWatcher.FileSignature?,
+        from senderID: UUID
+    ) {
+        prune()
+        for entry in listeners {
+            guard let target = entry.state, target.windowID != senderID else { continue }
+            if target.canonicalFilePath == canonicalPath {
+                target.applySiblingDocumentUpdate(pdfData: pdfData, signature: signature)
+            }
+        }
+    }
+
+    private func prune() {
+        listeners.removeAll { $0.state == nil }
+    }
+}
+
+/// Per-pane / per-tab reader state with unified chronological undo, dirty-state protection,
+/// conflict-checked atomic saves, and cross-pane same-PDF synchronization.
 @MainActor
 public final class ReaderState: ObservableObject {
     public let windowID = UUID()
@@ -142,7 +186,6 @@ public final class ReaderState: ObservableObject {
     @Published public var displayLayout: DisplayLayoutMode
     @Published public var appearance: ReadingAppearance
     @Published public var sidebarTab: SidebarTab = .thumbnails
-    @Published public var showSidebar: Bool = true
     @Published public var outlineNodes: [OutlineNode] = []
 
     // Search
@@ -151,7 +194,7 @@ public final class ReaderState: ObservableObject {
     @Published public var activeSearchIndex: Int = 0
     @Published public var showSearchBar: Bool = false
 
-    // Annotations (PDF Expert workflow)
+    // Annotations
     @Published public var annotations: [AnnotationItem] = []
     @Published public var annotationColorFilter: AnnotationColor? = nil
     @Published public var activeMarkupKind: AnnotationKind = .highlight
@@ -159,44 +202,52 @@ public final class ReaderState: ObservableObject {
     @Published public var selectionPopover: SelectionPopoverContext? = nil
     @Published public var editingAnnotation: ExistingAnnotationContext? = nil
     @Published public var hasUnsavedAnnotations: Bool = false
-    @Published public var canUndoAnnotation: Bool = false
 
-    // Pure Full Screen (Preview-style zero-chrome canvas)
-    @Published public var isPureFullScreen: Bool = false
-    @Published public var showFullScreenHoverBar: Bool = false
-    public var sidebarVisibleBeforeFullScreen: Bool = true
-
-    // PDF Expert Page Thumbnails Manager
+    // Contact Sheet / Page Thumbnails Manager
     @Published public var showPageThumbnails: Bool = false
     @Published public var selectedPageIndices: Set<Int> = []
     @Published public var lastSelectedPageIndex: Int? = nil
     @Published public var pageMutationToken: Int = 0
-    @Published public var canUndoPageEdit: Bool = false
-    private var pageUndoSnapshots: [Data] = []
 
-    // Hot-reload & status toast + bottom-right scroll page HUD
+    // Unified chronological Undo (covers both annotations and page edits)
+    @Published public var canUndo: Bool = false
+    private var editHistory: [DocumentUndoEntry] = []
+    private var documentGeneration: Int = 0
+
+    // Status toast & reload counters
     @Published public var statusMessage: String?
-    @Published public var showScrollPageHUD: Bool = false
     @Published public var reloadTriggerCount: Int = 0
     @Published public var pdfViewAttachToken: Int = 0
 
-    // Weak reference to active PDFView for toolbar actions & exact position capture
+    // Weak reference to active PDFView for viewport capture & restoration
     public weak var pdfView: PDFView?
     public var pendingRestorePosition: SavedPosition?
+    public var pendingSearchAfterDocumentAttach: String?
 
     private var watcher: PDFFileWatcher?
+    private var watcherGeneration: Int = 0
+    private var lastKnownDiskSignature: PDFFileWatcher.FileSignature?
     private var statusDismissTask: DispatchWorkItem?
-    private var scrollHUDDismissTask: DispatchWorkItem?
-    private var searchTask: Task<Void, Never>?
-    private var undoStack: [AnnotationUndoAction] = []
+
+    public var canonicalFilePath: String? {
+        fileURL?.standardizedFileURL.resolvingSymlinksInPath().path
+    }
 
     public init(initialURL: URL? = nil) {
         let s = AppSettings.shared
         self.appearance = s.defaultAppearance
         self.displayLayout = s.defaultLayout
+        SharedDocumentSync.shared.register(self)
         if let initialURL {
             openFile(initialURL)
         }
+    }
+
+    public func cleanup() {
+        saveCurrentPosition(immediate: true)
+        watcher?.stop()
+        watcher = nil
+        SharedDocumentSync.shared.unregister(self)
     }
 
     public func setAppearance(_ mode: ReadingAppearance) {
@@ -204,23 +255,53 @@ public final class ReaderState: ObservableObject {
         AppSettings.shared.defaultAppearance = mode
     }
 
+    /// Prompts user before discarding dirty unsaved edits when auto-save is off or a previous save failed.
+    /// Returns `true` if safe to proceed (either clean, saved, or user chose Discard), `false` if cancelled.
+    public func confirmDiscardOrSaveIfDirty() -> Bool {
+        guard hasUnsavedAnnotations, document != nil else { return true }
+        if AppSettings.shared.autoSaveAnnotations {
+            if saveAnnotationsToPDF(silent: true) {
+                return true
+            }
+        }
+        let s = AppSettings.shared
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = s.t("文档有未保存的修改", "Unsaved Changes")
+        let name = fileURL?.lastPathComponent ?? "PDF"
+        alert.informativeText = s.t(
+            "「\(name)」包含尚未保存的标注或页面修改。是否在继续前保存？",
+            "\"\(name)\" has unsaved annotations or page edits. Do you want to save before continuing?"
+        )
+        alert.addButton(withTitle: s.t("保存", "Save"))
+        alert.addButton(withTitle: s.t("不保存", "Don't Save"))
+        alert.addButton(withTitle: s.t("取消", "Cancel"))
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return saveAnnotationsToPDF(silent: false)
+        case .alertSecondButtonReturn:
+            hasUnsavedAnnotations = false
+            return true
+        default:
+            return false
+        }
+    }
+
     public func openFile(_ url: URL) {
         let canonicalNew = url.standardizedFileURL.resolvingSymlinksInPath().path
-        if let current = fileURL,
-           current.standardizedFileURL.resolvingSymlinksInPath().path == canonicalNew,
-           document != nil {
+        if let current = canonicalFilePath, current == canonicalNew, document != nil {
             return
         }
+        guard confirmDiscardOrSaveIfDirty() else { return }
 
         saveCurrentPosition(immediate: true)
         dismissAnnotationPopovers()
 
         guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
             let s = AppSettings.shared
-            showToast(s.t("无法打开文件", "Unable to open PDF file"))
+            showToast(s.t("无法打开文档", "Unable to open PDF file"))
             return
         }
-        AnnotationEngine.upgradeHighlightAppearances(in: doc)
 
         let s = AppSettings.shared
         let saved: SavedPosition? = s.rememberPosition ? PositionStore.shared.position(for: url) : nil
@@ -243,17 +324,18 @@ public final class ReaderState: ObservableObject {
             }
         }
 
+        self.documentGeneration += 1
         self.fileURL = url
         self.document = doc
+        self.lastKnownDiskSignature = PDFFileWatcher.readSignature(for: url)
         self.pageCount = doc.pageCount
         self.currentPageIndex = min(saved?.pageIndex ?? 0, max(0, doc.pageCount - 1))
-        self.outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot, english: s.isEnglish)
+        self.outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
         self.searchHits = []
         self.searchQuery = ""
-        self.undoStack = []
-        self.canUndoAnnotation = false
-        self.pageUndoSnapshots = []
-        self.canUndoPageEdit = false
+        self.pendingSearchAfterDocumentAttach = nil
+        self.editHistory = []
+        self.canUndo = false
         self.selectedPageIndices = []
         self.lastSelectedPageIndex = nil
         self.showPageThumbnails = false
@@ -268,8 +350,11 @@ public final class ReaderState: ObservableObject {
 
     private func startWatching(_ url: URL) {
         watcher?.stop()
+        watcherGeneration += 1
+        let gen = watcherGeneration
         let w = PDFFileWatcher(
             url: url,
+            generation: gen,
             debounceProvider: {
                 let d = UserDefaults.standard.double(forKey: "vellum.hotReloadDebounce")
                 return d > 0.05 ? d : 0.25
@@ -278,9 +363,14 @@ public final class ReaderState: ObservableObject {
                 if UserDefaults.standard.object(forKey: "vellum.autoHotReload") == nil { return true }
                 return UserDefaults.standard.bool(forKey: "vellum.autoHotReload")
             },
-            onReload: { [weak self] in
+            onReload: { [weak self] callbackURL, callbackGen in
                 Task { @MainActor in
-                    self?.reloadCurrentDocumentPreservingPosition()
+                    guard let self,
+                          self.watcherGeneration == callbackGen,
+                          self.canonicalFilePath == callbackURL.standardizedFileURL.resolvingSymlinksInPath().path else {
+                        return
+                    }
+                    self.reloadCurrentDocumentPreservingPosition(fromExternalWatcher: true)
                 }
             }
         )
@@ -288,27 +378,74 @@ public final class ReaderState: ObservableObject {
         self.watcher = w
     }
 
-    /// Reloads the on-disk PDF after re-compilation while preserving exact page,
-    /// viewport top-left coordinate, and zoom factor without flickering back to page 1.
-    public func reloadCurrentDocumentPreservingPosition() {
+    /// Synchronizes an in-app edit saved by a sibling Split View pane showing the same PDF,
+    /// preserving this pane's own independent scroll position and zoom.
+    func applySiblingDocumentUpdate(pdfData: Data, signature: PDFFileWatcher.FileSignature?) {
+        guard !hasUnsavedAnnotations else { return }
+        guard let syncedDoc = PDFDocument(data: pdfData), syncedDoc.pageCount > 0 else { return }
+        dismissAnnotationPopovers()
+        let snapshot = captureViewportSnapshot()
+        self.documentGeneration += 1
+        self.editHistory = []
+        self.canUndo = false
+        self.pendingRestorePosition = snapshot
+        self.document = syncedDoc
+        self.pageCount = syncedDoc.pageCount
+        self.currentPageIndex = max(0, min(syncedDoc.pageCount - 1, currentPageIndex))
+        self.outlineNodes = OutlineNode.buildTree(from: syncedDoc.outlineRoot)
+        self.selectedPageIndices = []
+        self.lastSelectedPageIndex = nil
+        self.pageMutationToken += 1
+        self.reloadTriggerCount += 1
+        if let sig = signature {
+            self.lastKnownDiskSignature = sig
+            self.watcher?.syncKnownSignature(sig)
+        }
+        refreshAnnotationsIndex()
+        if !searchQuery.isEmpty {
+            self.pendingSearchAfterDocumentAttach = searchQuery
+        }
+    }
+
+    /// Reloads the on-disk PDF after re-compilation while preserving exact viewport anchor & zoom.
+    /// Protects dirty unsaved edits and invalidates stale undo snapshots on external version change.
+    public func reloadCurrentDocumentPreservingPosition(fromExternalWatcher: Bool = false) {
         guard let url = fileURL else { return }
+        if hasUnsavedAnnotations {
+            let s = AppSettings.shared
+            if fromExternalWatcher {
+                showToast(s.t("磁盘文档已更新，当前有未保存修改未自动覆盖", "File updated on disk · Skipped reload to protect unsaved edits"))
+                return
+            } else if !confirmDiscardOrSaveIfDirty() {
+                return
+            }
+        }
+
         guard let newDoc = PDFDocument(url: url), newDoc.pageCount > 0 else {
             return
         }
-        AnnotationEngine.upgradeHighlightAppearances(in: newDoc)
 
         dismissAnnotationPopovers()
         let snapshot = captureViewportSnapshot()
+        self.documentGeneration += 1
+        self.editHistory = []
+        self.canUndo = false
+        self.selectedPageIndices = []
+        self.lastSelectedPageIndex = nil
         self.pendingRestorePosition = snapshot
         self.document = newDoc
+        self.lastKnownDiskSignature = PDFFileWatcher.readSignature(for: url)
         self.pageCount = newDoc.pageCount
-        self.outlineNodes = OutlineNode.buildTree(from: newDoc.outlineRoot, english: AppSettings.shared.isEnglish)
+        self.currentPageIndex = max(0, min(newDoc.pageCount - 1, currentPageIndex))
+        self.outlineNodes = OutlineNode.buildTree(from: newDoc.outlineRoot)
+        self.pageMutationToken += 1
         self.reloadTriggerCount += 1
         self.hasUnsavedAnnotations = false
         refreshAnnotationsIndex()
 
         if !searchQuery.isEmpty {
-            performSearch(searchQuery)
+            // Defer search re-highlighting until VellumPDFView attaches `newDoc`
+            self.pendingSearchAfterDocumentAttach = searchQuery
         }
         let s = AppSettings.shared
         showToast(s.t("文档已更新 · 已保持原位置", "Document reloaded · Position preserved"))
@@ -316,19 +453,22 @@ public final class ReaderState: ObservableObject {
 
     // MARK: - Viewport & Navigation
 
+    /// Captures exact viewport anchor by directly transforming the visible top-left point into page space,
+    /// which stays accurate across 0° / 90° / 180° / 270° rotated pages.
     public func captureViewportSnapshot() -> SavedPosition? {
-        guard let pdfView, let doc = pdfView.document else {
+        guard let pdfView, let doc = pdfView.document, pdfView.bounds.width > 1, pdfView.bounds.height > 1 else {
             return nil
         }
+        let topLeftInView = NSPoint(x: 16, y: max(0, pdfView.bounds.height - 16))
         let topCenter = NSPoint(x: pdfView.bounds.midX, y: max(0, pdfView.bounds.height - 24))
         guard let page = pdfView.page(for: topCenter, nearest: true) ?? pdfView.currentPage else {
             return nil
         }
         let pageIdx = doc.index(for: page)
-        let visibleInPage = pdfView.convert(pdfView.bounds, to: page)
+        let pagePt = pdfView.convert(topLeftInView, to: page)
         let pageBounds = page.bounds(for: pdfView.displayBox)
-        let clampedX = min(max(visibleInPage.minX, pageBounds.minX), pageBounds.maxX)
-        let clampedY = min(max(visibleInPage.maxY, pageBounds.minY), pageBounds.maxY)
+        let clampedX = min(max(pagePt.x, pageBounds.minX), pageBounds.maxX)
+        let clampedY = min(max(pagePt.y, pageBounds.minY), pageBounds.maxY)
         return SavedPosition(
             pageIndex: pageIdx,
             pointX: Double(clampedX),
@@ -394,6 +534,75 @@ public final class ReaderState: ObservableObject {
         saveCurrentPosition()
     }
 
+    // MARK: - Unified Undo Helpers
+
+    private func pushUndo(_ payload: DocumentUndoEntry.Payload) {
+        editHistory.append(DocumentUndoEntry(generation: documentGeneration, payload: payload))
+        if editHistory.count > 40 {
+            editHistory.removeFirst()
+        }
+        canUndo = !editHistory.isEmpty
+    }
+
+    public func undoLastEdit() {
+        // Discard any entries from superseded document generations
+        while let top = editHistory.last, top.generation != documentGeneration {
+            editHistory.removeLast()
+        }
+        guard let entry = editHistory.popLast() else {
+            canUndo = false
+            return
+        }
+        canUndo = !editHistory.isEmpty
+        let s = AppSettings.shared
+
+        switch entry.payload {
+        case let .addedAnnotation(page, annotation):
+            page.removeAnnotation(annotation)
+            dismissAnnotationPopovers()
+            pdfView?.needsDisplay = true
+            refreshAnnotationsIndex()
+            let saved = persistMutationAndCheck()
+            if saved || !s.autoSaveAnnotations {
+                showToast(s.t("已撤销标注操作", "Annotation undone"))
+            }
+
+        case let .removedAnnotation(page, annotation):
+            page.addAnnotation(annotation)
+            dismissAnnotationPopovers()
+            pdfView?.needsDisplay = true
+            refreshAnnotationsIndex()
+            let saved = persistMutationAndCheck()
+            if saved || !s.autoSaveAnnotations {
+                showToast(s.t("已撤销标注操作", "Annotation undone"))
+            }
+
+        case let .modifiedAnnotation(annotation, oldColor, oldInterior, oldType, oldContents):
+            annotation.color = oldColor
+            annotation.interiorColor = oldInterior
+            annotation.type = oldType
+            annotation.contents = oldContents
+            dismissAnnotationPopovers()
+            pdfView?.needsDisplay = true
+            refreshAnnotationsIndex()
+            let saved = persistMutationAndCheck()
+            if saved || !s.autoSaveAnnotations {
+                showToast(s.t("已撤销标注操作", "Annotation undone"))
+            }
+
+        case let .documentSnapshot(snapshotData):
+            guard let restoredDoc = PDFDocument(data: snapshotData), restoredDoc.pageCount > 0 else { return }
+            let snap = captureViewportSnapshot()
+            self.pendingRestorePosition = snap
+            self.document = restoredDoc
+            finishPageMutation(
+                newSelection: showPageThumbnails ? [max(0, min(restoredDoc.pageCount - 1, currentPageIndex))] : [],
+                toastZh: "已撤销页面操作",
+                toastEn: "Page edit undone"
+            )
+        }
+    }
+
     // MARK: - PDF Expert Annotations
 
     public func dismissAnnotationPopovers() {
@@ -414,7 +623,6 @@ public final class ReaderState: ObservableObject {
         return annotations.filter { $0.color == filter }
     }
 
-    /// Applies highlight / underline / strikethrough to the current selection from the floating bubble.
     public func applyTextAnnotation(
         kind: AnnotationKind,
         color: AnnotationColor,
@@ -434,14 +642,13 @@ public final class ReaderState: ObservableObject {
         }
 
         for pair in created {
-            undoStack.append(.added(page: pair.page, annotation: pair.annotation))
+            pushUndo(.addedAnnotation(page: pair.page, annotation: pair.annotation))
         }
-        canUndoAnnotation = !undoStack.isEmpty
         pdfView?.clearSelection()
         activeMarkupKind = kind
         s.defaultAnnotationColor = color
         refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
+        let ok = persistMutationAndCheck()
 
         if openNoteEditorAfter {
             selectionPopover = nil
@@ -454,11 +661,12 @@ public final class ReaderState: ObservableObject {
             )
         } else {
             dismissAnnotationPopovers()
-            showToast(s.t("已添加\(kind.label(english: false))", "\(kind.label(english: true)) added"))
+            if ok || !s.autoSaveAnnotations {
+                showToast(s.t("已添加\(kind.label(english: false))", "\(kind.label(english: true)) added"))
+            }
         }
     }
 
-    /// Creates an area/rectangle box annotation on a page (for formulas / figures).
     public func addRectangleAnnotation(page: PDFPage, rect: CGRect, anchorPoint: CGPoint) {
         let s = AppSettings.shared
         let color = s.defaultAnnotationColor
@@ -468,11 +676,9 @@ public final class ReaderState: ObservableObject {
             color: color,
             highlightOpacity: s.highlightOpacity
         )
-        undoStack.append(.added(page: page, annotation: annot))
-        canUndoAnnotation = !undoStack.isEmpty
+        pushUndo(.addedAnnotation(page: page, annotation: annot))
         refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
-        // Show edit popover right away so user can change color or attach a note
+        let ok = persistMutationAndCheck()
         editingAnnotation = ExistingAnnotationContext(
             annotation: annot,
             page: page,
@@ -480,20 +686,21 @@ public final class ReaderState: ObservableObject {
             color: color,
             anchorPoint: anchorPoint
         )
-        showToast(s.t("已添加区域框选", "Area box added"))
+        if ok || !s.autoSaveAnnotations {
+            showToast(s.t("已添加区域框选", "Area box added"))
+        }
     }
 
     public func updateEditingAnnotationColor(_ newColor: AnnotationColor) {
         guard let ctx = editingAnnotation else { return }
         let s = AppSettings.shared
-        undoStack.append(.modified(
+        pushUndo(.modifiedAnnotation(
             annotation: ctx.annotation,
             oldColor: ctx.annotation.color,
             oldInterior: ctx.annotation.interiorColor,
             oldType: ctx.annotation.type,
             oldContents: ctx.annotation.contents
         ))
-        canUndoAnnotation = !undoStack.isEmpty
         AnnotationEngine.applyStyle(
             to: ctx.annotation,
             kind: ctx.kind,
@@ -510,20 +717,19 @@ public final class ReaderState: ObservableObject {
         s.defaultAnnotationColor = newColor
         pdfView?.needsDisplay = true
         refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
+        _ = persistMutationAndCheck()
     }
 
     public func updateEditingAnnotationKind(_ newKind: AnnotationKind) {
         guard let ctx = editingAnnotation, ctx.kind.isTextMarkup, newKind.isTextMarkup else { return }
         let s = AppSettings.shared
-        undoStack.append(.modified(
+        pushUndo(.modifiedAnnotation(
             annotation: ctx.annotation,
             oldColor: ctx.annotation.color,
             oldInterior: ctx.annotation.interiorColor,
             oldType: ctx.annotation.type,
             oldContents: ctx.annotation.contents
         ))
-        canUndoAnnotation = !undoStack.isEmpty
         AnnotationEngine.applyStyle(
             to: ctx.annotation,
             kind: newKind,
@@ -539,26 +745,27 @@ public final class ReaderState: ObservableObject {
         )
         pdfView?.needsDisplay = true
         refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
+        _ = persistMutationAndCheck()
     }
 
     public func updateEditingAnnotationNote(_ text: String) {
         guard let ctx = editingAnnotation else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        undoStack.append(.modified(
+        pushUndo(.modifiedAnnotation(
             annotation: ctx.annotation,
             oldColor: ctx.annotation.color,
             oldInterior: ctx.annotation.interiorColor,
             oldType: ctx.annotation.type,
             oldContents: ctx.annotation.contents
         ))
-        canUndoAnnotation = !undoStack.isEmpty
         ctx.annotation.contents = trimmed.isEmpty ? nil : trimmed
         pdfView?.needsDisplay = true
         refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
+        let ok = persistMutationAndCheck()
         let s = AppSettings.shared
-        showToast(s.t("笔记已保存", "Note saved"))
+        if ok || !s.autoSaveAnnotations {
+            showToast(s.t("笔记已保存", "Note saved"))
+        }
     }
 
     public func deleteEditingAnnotation() {
@@ -569,69 +776,84 @@ public final class ReaderState: ObservableObject {
 
     public func deleteAnnotation(_ annotation: PDFAnnotation, on page: PDFPage) {
         page.removeAnnotation(annotation)
-        undoStack.append(.removed(page: page, annotation: annotation))
-        canUndoAnnotation = !undoStack.isEmpty
+        pushUndo(.removedAnnotation(page: page, annotation: annotation))
         pdfView?.needsDisplay = true
         refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
+        let ok = persistMutationAndCheck()
         let s = AppSettings.shared
-        showToast(s.t("已删除标注", "Annotation deleted"))
-    }
-
-    public func undoLastAnnotation() {
-        guard let last = undoStack.popLast() else { return }
-        canUndoAnnotation = !undoStack.isEmpty
-        switch last {
-        case let .added(page, annotation):
-            page.removeAnnotation(annotation)
-        case let .removed(page, annotation):
-            page.addAnnotation(annotation)
-        case let .modified(annotation, oldColor, oldInterior, oldType, oldContents):
-            annotation.color = oldColor
-            annotation.interiorColor = oldInterior
-            annotation.type = oldType
-            annotation.contents = oldContents
+        if ok || !s.autoSaveAnnotations {
+            showToast(s.t("已删除标注", "Annotation deleted"))
         }
-        dismissAnnotationPopovers()
-        pdfView?.needsDisplay = true
-        refreshAnnotationsIndex()
-        persistAnnotationsIfNeeded()
-        let s = AppSettings.shared
-        showToast(s.t("已撤销标注操作", "Annotation undone"))
     }
 
-    private func persistAnnotationsIfNeeded() {
+    /// Marks document dirty FIRST, then auto-saves if enabled; clears dirty flag ONLY on verified disk write.
+    @discardableResult
+    private func persistMutationAndCheck() -> Bool {
+        hasUnsavedAnnotations = true
         if AppSettings.shared.autoSaveAnnotations {
-            saveAnnotationsToPDF(silent: true)
-        } else {
-            hasUnsavedAnnotations = true
+            return saveAnnotationsToPDF(silent: true)
         }
+        return false
     }
 
-    /// Atomically writes annotations back to the PDF file while suppressing PDFFileWatcher self-trigger.
+    /// Atomically writes annotations & page changes back to disk with:
+    /// 1. Pre-write external modification conflict detection
+    /// 2. Exact self-written FileSignature suppression (never swallows subsequent external edits)
+    /// 3. Cross-pane sibling broadcast so Split View panes viewing the same PDF stay 100% in sync!
     @discardableResult
     public func saveAnnotationsToPDF(silent: Bool = false) -> Bool {
         guard let doc = document, let url = fileURL else { return false }
         let s = AppSettings.shared
-        watcher?.suppressSelfWrite(duration: 1.6)
-        guard let pdfData = doc.dataRepresentation() else {
-            if !silent {
-                showToast(s.t("保存失败：无法序列化 PDF", "Save failed: unable to serialize PDF"))
+
+        // Check whether an external process modified the file on disk since our last known signature
+        if let expected = lastKnownDiskSignature,
+           let currentDiskSig = PDFFileWatcher.readSignature(for: url),
+           currentDiskSig != expected {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = s.t("检测到外部修改冲突", "External File Change Detected")
+            alert.informativeText = s.t(
+                "磁盘上的「\(url.lastPathComponent)」已被其他程序修改。是否覆盖磁盘文件？",
+                "\"\(url.lastPathComponent)\" was modified on disk by another process. Overwrite it with your changes?"
+            )
+            alert.addButton(withTitle: s.t("覆盖保存", "Overwrite"))
+            alert.addButton(withTitle: s.t("取消", "Cancel"))
+            if alert.runModal() != .alertFirstButtonReturn {
+                hasUnsavedAnnotations = true
+                return false
             }
+        }
+
+        guard let pdfData = doc.dataRepresentation() else {
+            hasUnsavedAnnotations = true
+            showToast(s.t("保存失败：无法序列化文档", "Save failed: unable to serialize PDF"))
             return false
         }
+
+        watcher?.beginSelfWrite()
         do {
             try pdfData.write(to: url, options: .atomic)
-            watcher?.syncSignatureAfterSelfWrite()
+            let newSig = PDFFileWatcher.readSignature(for: url)
+            lastKnownDiskSignature = newSig
+            watcher?.endSelfWrite(writtenSignature: newSig)
             hasUnsavedAnnotations = false
+
+            if let canonical = canonicalFilePath {
+                SharedDocumentSync.shared.broadcastDocumentSaved(
+                    canonicalPath: canonical,
+                    pdfData: pdfData,
+                    signature: newSig,
+                    from: windowID
+                )
+            }
             if !silent {
                 showToast(s.t("标注已保存", "Annotations saved"))
             }
             return true
         } catch {
-            if !silent {
-                showToast(s.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"))
-            }
+            watcher?.endSelfWrite(writtenSignature: nil)
+            hasUnsavedAnnotations = true
+            showToast(s.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"))
             return false
         }
     }
@@ -664,23 +886,38 @@ public final class ReaderState: ObservableObject {
         panel.nameFieldStringValue = "\(title)-notes.md"
         panel.allowedContentTypes = [.plainText]
         if panel.runModal() == .OK, let dest = panel.url {
-            try? md.write(to: dest, atomically: true, encoding: .utf8)
-            showToast(s.t("已导出至 \(dest.lastPathComponent)", "Exported to \(dest.lastPathComponent)"))
+            do {
+                try md.write(to: dest, atomically: true, encoding: .utf8)
+                showToast(s.t("已导出至 \(dest.lastPathComponent)", "Exported to \(dest.lastPathComponent)"))
+            } catch {
+                showToast(s.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)"))
+            }
         }
     }
 
-    // MARK: - PDF Expert Page Thumbnails Management
+    // MARK: - PDF Expert Page Thumbnails / Preview Contact Sheet
 
-    public func togglePageThumbnails() {
+    public func setPageThumbnailsVisible(_ visible: Bool) {
         guard document != nil else { return }
+        guard visible != showPageThumbnails else { return }
         dismissAnnotationPopovers()
         isAreaSelectionMode = false
-        showPageThumbnails.toggle()
-        if showPageThumbnails && selectedPageIndices.isEmpty && pageCount > 0 {
-            let cur = max(0, min(pageCount - 1, currentPageIndex))
-            selectedPageIndices = [cur]
-            lastSelectedPageIndex = cur
+        showPageThumbnails = visible
+        if visible {
+            if selectedPageIndices.isEmpty && pageCount > 0 {
+                let cur = max(0, min(pageCount - 1, currentPageIndex))
+                selectedPageIndices = [cur]
+                lastSelectedPageIndex = cur
+            }
+        } else {
+            // Clear hidden Contact Sheet selection so subsequent menu actions target current page, not stale hidden selection
+            selectedPageIndices = []
+            lastSelectedPageIndex = nil
         }
+    }
+
+    public func togglePageThumbnails() {
+        setPageThumbnailsVisible(!showPageThumbnails)
     }
 
     public func selectThumbnail(index: Int, commandPressed: Bool, shiftPressed: Bool) {
@@ -716,37 +953,48 @@ public final class ReaderState: ObservableObject {
         lastSelectedPageIndex = nil
     }
 
+    /// Resolves effective page targets: visible Contact Sheet selection when in grid,
+    /// or current page when in normal reader mode (unless explicit indices were supplied).
+    private func effectivePageTargets(explicit: [Int]? = nil) -> [Int] {
+        guard let doc = document, doc.pageCount > 0 else { return [] }
+        if let explicit {
+            return Array(Set(explicit.filter { $0 >= 0 && $0 < doc.pageCount })).sorted()
+        }
+        if showPageThumbnails && !selectedPageIndices.isEmpty {
+            return selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
+        }
+        return [max(0, min(doc.pageCount - 1, currentPageIndex))]
+    }
+
     private func pushPageUndoSnapshot() {
         guard let data = document?.dataRepresentation() else { return }
-        pageUndoSnapshots.append(data)
-        if pageUndoSnapshots.count > 12 {
-            pageUndoSnapshots.removeFirst()
-        }
-        canUndoPageEdit = !pageUndoSnapshots.isEmpty
+        pushUndo(.documentSnapshot(data))
     }
 
     private func finishPageMutation(newSelection: Set<Int>, toastZh: String, toastEn: String) {
         guard let doc = document else { return }
         pageCount = doc.pageCount
         currentPageIndex = max(0, min(doc.pageCount - 1, currentPageIndex))
-        selectedPageIndices = newSelection.filter { $0 >= 0 && $0 < doc.pageCount }
+        selectedPageIndices = showPageThumbnails ? newSelection.filter { $0 >= 0 && $0 < doc.pageCount } : []
         lastSelectedPageIndex = selectedPageIndices.sorted().last
-        outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot, english: AppSettings.shared.isEnglish)
+        outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
         refreshAnnotationsIndex()
         pageMutationToken += 1
         reloadTriggerCount += 1
         pdfView?.layoutDocumentView()
         pdfView?.needsDisplay = true
-        persistAnnotationsIfNeeded()
-        showToast(AppSettings.shared.t(toastZh, toastEn))
+        let ok = persistMutationAndCheck()
+        let s = AppSettings.shared
+        if ok || !s.autoSaveAnnotations {
+            showToast(s.t(toastZh, toastEn))
+        }
     }
 
-    /// Insert a matching-size blank page after the last selected page (or at index).
     public func insertBlankPage(at explicitIndex: Int? = nil) {
         guard let doc = document else { return }
         let insertIdx: Int = {
             if let explicitIndex { return max(0, min(doc.pageCount, explicitIndex)) }
-            if let last = selectedPageIndices.sorted().last { return min(doc.pageCount, last + 1) }
+            if let last = effectivePageTargets().last { return min(doc.pageCount, last + 1) }
             return doc.pageCount
         }()
         let refPage = doc.page(at: max(0, min(doc.pageCount - 1, insertIdx - 1))) ?? doc.page(at: 0)
@@ -761,7 +1009,6 @@ public final class ReaderState: ObservableObject {
         )
     }
 
-    /// Append or insert all pages from one or more external PDF files.
     public func appendPDFFiles(_ urls: [URL], at explicitIndex: Int? = nil) {
         guard let doc = document else { return }
         let pdfURLs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
@@ -780,7 +1027,7 @@ public final class ReaderState: ObservableObject {
 
         let insertIdx: Int = {
             if let explicitIndex { return max(0, min(doc.pageCount, explicitIndex)) }
-            if let last = selectedPageIndices.sorted().last { return min(doc.pageCount, last + 1) }
+            if let last = effectivePageTargets().last { return min(doc.pageCount, last + 1) }
             return doc.pageCount
         }()
 
@@ -791,8 +1038,8 @@ public final class ReaderState: ObservableObject {
         let addedRange = Set(insertIdx..<(insertIdx + incomingPages.count))
         finishPageMutation(
             newSelection: addedRange,
-            toastZh: "已插入 \(incomingPages.count) 页 PDF",
-            toastEn: "Inserted \(incomingPages.count) page(s) from PDF"
+            toastZh: "已插入 \(incomingPages.count) 页文档",
+            toastEn: "Inserted \(incomingPages.count) page(s)"
         )
     }
 
@@ -806,12 +1053,9 @@ public final class ReaderState: ObservableObject {
         }
     }
 
-    /// Rotates all selected pages by deltaDegrees (+90 clockwise or -90 counter-clockwise).
-    public func rotateSelectedPages(by deltaDegrees: Int = 90) {
+    public func rotateSelectedPages(by deltaDegrees: Int = 90, explicitIndices: [Int]? = nil) {
         guard let doc = document else { return }
-        let targets = selectedPageIndices.isEmpty
-            ? [max(0, min(doc.pageCount - 1, currentPageIndex))]
-            : selectedPageIndices.sorted()
+        let targets = effectivePageTargets(explicit: explicitIndices)
         guard !targets.isEmpty else { return }
 
         pushPageUndoSnapshot()
@@ -827,18 +1071,20 @@ public final class ReaderState: ObservableObject {
         )
     }
 
-    /// Copies selected pages into Vellum's cross-tab PDF page clipboard.
-    public func copySelectedPages() {
+    public func copySelectedPages(explicitIndices: [Int]? = nil) {
         guard let doc = document else { return }
-        let targets = selectedPageIndices.sorted()
+        let targets = effectivePageTargets(explicit: explicitIndices)
         guard !targets.isEmpty else { return }
         let pages = targets.compactMap { doc.page(at: $0) }
         guard !pages.isEmpty else { return }
-        PDFPageClipboard.shared.copy(pages: pages)
-        showToast(AppSettings.shared.t("已复制 \(pages.count) 页", "Copied \(pages.count) page(s)"))
+        let s = AppSettings.shared
+        if PDFPageClipboard.shared.copy(pages: pages) {
+            showToast(s.t("已复制 \(pages.count) 页", "Copied \(pages.count) page(s)"))
+        } else {
+            showToast(s.t("复制页面失败", "Failed to copy page(s)"))
+        }
     }
 
-    /// Pastes pages from Vellum's PDF page clipboard right after the current selection.
     public func pasteCopiedPages(at explicitIndex: Int? = nil) {
         guard let doc = document else { return }
         let pages = PDFPageClipboard.shared.makePagesForPaste()
@@ -849,7 +1095,7 @@ public final class ReaderState: ObservableObject {
 
         let insertIdx: Int = {
             if let explicitIndex { return max(0, min(doc.pageCount, explicitIndex)) }
-            if let last = selectedPageIndices.sorted().last { return min(doc.pageCount, last + 1) }
+            if let last = effectivePageTargets().last { return min(doc.pageCount, last + 1) }
             return doc.pageCount
         }()
 
@@ -865,10 +1111,9 @@ public final class ReaderState: ObservableObject {
         )
     }
 
-    /// Extracts selected pages into a brand-new standalone PDF via NSSavePanel.
-    public func extractSelectedPages() {
+    public func extractSelectedPages(explicitIndices: [Int]? = nil) {
         guard let doc = document else { return }
-        let targets = selectedPageIndices.sorted()
+        let targets = effectivePageTargets(explicit: explicitIndices)
         guard !targets.isEmpty, let extracted = PDFPageOperations.extractDocument(from: doc, indices: targets) else {
             return
         }
@@ -886,10 +1131,9 @@ public final class ReaderState: ObservableObject {
         }
     }
 
-    /// Deletes all selected pages while preventing a 0-page invalid PDF.
-    public func deleteSelectedPages() {
+    public func deleteSelectedPages(explicitIndices: [Int]? = nil) {
         guard let doc = document else { return }
-        let targets = selectedPageIndices.sorted()
+        let targets = effectivePageTargets(explicit: explicitIndices)
         guard !targets.isEmpty else { return }
         let s = AppSettings.shared
         if targets.count >= doc.pageCount {
@@ -909,19 +1153,19 @@ public final class ReaderState: ObservableObject {
         )
     }
 
-    /// Reorders dragged page(s) onto destination index.
-    public func movePages(draggedSourceIndex: Int, to destinationIndex: Int) {
-        guard let doc = document else { return }
+    /// Reorders dragged page(s) to insertion slot `destinationSlot` (`0...pageCount`, supporting moving to very end).
+    public func movePages(draggedSourceIndex: Int, to destinationSlot: Int) {
+        guard let doc = document, draggedSourceIndex >= 0, draggedSourceIndex < doc.pageCount else { return }
         let moving: [Int]
-        if selectedPageIndices.contains(draggedSourceIndex) {
-            moving = selectedPageIndices.sorted()
+        if showPageThumbnails && selectedPageIndices.contains(draggedSourceIndex) {
+            moving = selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
         } else {
             moving = [draggedSourceIndex]
         }
         guard !moving.isEmpty else { return }
 
         pushPageUndoSnapshot()
-        let landed = PDFPageOperations.reorderPages(in: doc, selectedIndices: moving, to: destinationIndex)
+        let landed = PDFPageOperations.reorderPages(in: doc, selectedIndices: moving, to: destinationSlot)
         finishPageMutation(
             newSelection: Set(landed),
             toastZh: "已调整 \(moving.count) 页顺序",
@@ -929,42 +1173,9 @@ public final class ReaderState: ObservableObject {
         )
     }
 
-    /// Undoes the last page structure mutation (insert/append/rotate/paste/reorder/delete).
-    public func undoLastPageEdit() {
-        guard let snapshotData = pageUndoSnapshots.popLast(),
-              let restoredDoc = PDFDocument(data: snapshotData),
-              restoredDoc.pageCount > 0 else { return }
-        canUndoPageEdit = !pageUndoSnapshots.isEmpty
-        let snap = captureViewportSnapshot()
-        self.pendingRestorePosition = snap
-        self.document = restoredDoc
-        finishPageMutation(
-            newSelection: [max(0, min(restoredDoc.pageCount - 1, currentPageIndex))],
-            toastZh: "已撤销页面操作",
-            toastEn: "Page edit undone"
-        )
-    }
-
-    // MARK: - Pure Full Screen
-
-    public func togglePureFullScreen() {
-        if !isPureFullScreen {
-            sidebarVisibleBeforeFullScreen = showSidebar
-            showSidebar = false
-            dismissAnnotationPopovers()
-            isPureFullScreen = true
-            showFullScreenHoverBar = false
-        } else {
-            isPureFullScreen = false
-            showFullScreenHoverBar = false
-            showSidebar = sidebarVisibleBeforeFullScreen
-        }
-    }
-
     // MARK: - Search
 
     public func performSearch(_ query: String) {
-        searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let doc = document else {
             searchHits = []
@@ -986,7 +1197,7 @@ public final class ReaderState: ObservableObject {
             hits.append(SearchHit(
                 selection: sel,
                 pageIndex: idx,
-                pageLabel: page.label ?? "\(idx + 1)",
+                pageLabel: "\(idx + 1)",
                 snippet: String(snippet.prefix(110))
             ))
         }
@@ -1009,25 +1220,6 @@ public final class ReaderState: ObservableObject {
 
     public func nextSearchHit() { selectSearchHit(at: activeSearchIndex + 1) }
     public func previousSearchHit() { selectSearchHit(at: activeSearchIndex - 1) }
-
-    public func flashScrollPageHUD() {
-        guard pageCount > 0 else { return }
-        if !showScrollPageHUD {
-            withAnimation(.easeOut(duration: 0.14)) {
-                showScrollPageHUD = true
-            }
-        }
-        scrollHUDDismissTask?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                withAnimation(.easeOut(duration: 0.28)) {
-                    self?.showScrollPageHUD = false
-                }
-            }
-        }
-        scrollHUDDismissTask = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
-    }
 
     public func showToast(_ text: String) {
         guard AppSettings.shared.showStatusToast else { return }

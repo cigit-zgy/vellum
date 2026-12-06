@@ -79,40 +79,66 @@ public struct ExistingAnnotationContext {
     public let anchorPoint: CGPoint
 }
 
-public enum AnnotationUndoAction {
-    case added(page: PDFPage, annotation: PDFAnnotation)
-    case removed(page: PDFPage, annotation: PDFAnnotation)
-    case modified(annotation: PDFAnnotation, oldColor: NSColor, oldInterior: NSColor?, oldType: String?, oldContents: String?)
+/// Unified chronological undo entry covering both annotations and page structure edits,
+/// tagged with `documentGeneration` so external hot-reloads cleanly invalidate stale history.
+public struct DocumentUndoEntry {
+    public let generation: Int
+    public let payload: Payload
+
+    public enum Payload {
+        case addedAnnotation(page: PDFPage, annotation: PDFAnnotation)
+        case removedAnnotation(page: PDFPage, annotation: PDFAnnotation)
+        case modifiedAnnotation(
+            annotation: PDFAnnotation,
+            oldColor: NSColor,
+            oldInterior: NSColor?,
+            oldType: String?,
+            oldContents: String?
+        )
+        case documentSnapshot(Data)
+    }
 }
 
-/// Unified custom PDF markup renderer for Highlight, Underline, and StrikeOut:
-/// - Highlight: snug PDF Expert fluorescent marker band with refined 5pt corners and multiply blend
-/// - Underline: crisp 1.5pt solid line neatly beneath each text line
-/// - StrikeOut: crisp 1.5pt solid horizontal line right through the vertical midpoint of each line
-/// Serializes as 100% standard ISO 32000 PDF annotations interoperable with Apple Preview & PDF Expert.
+/// Custom PDF markup renderer for newly created Vellum Highlight/Underline/StrikeOut annotations:
+/// - Preserves exact text-line quads (no vertical bloat baked into quads, so switching
+///   Highlight <-> Underline <-> StrikeOut always uses exact consistent geometry!)
+/// - Properly transforms into displayBox coordinates (handles non-zero CropBox origins accurately!)
+/// - Draws crisp 5pt rounded-rect multiply highlights with snug PDF Expert padding, and 1.5pt underline/strikeout lines.
+/// Loaded pre-existing PDF annotations are left untouched so their original flags/metadata are never rewritten.
 public final class VellumMarkupAnnotation: PDFAnnotation {
     public override func draw(with box: PDFDisplayBox, in context: CGContext) {
-        let rects = lineRectsInPageSpace()
+        let rects = AnnotationEngine.quadRectsInPageSpace(for: self)
         guard !rects.isEmpty else {
             super.draw(with: box, in: context)
             return
         }
 
+        context.saveGState()
+        // Account for non-zero displayBox origin (e.g., PDFs with shifted CropBox)
+        if let page {
+            let boxOrigin = page.bounds(for: box).origin
+            if boxOrigin != .zero {
+                context.translateBy(x: -boxOrigin.x, y: -boxOrigin.y)
+            }
+        }
+
         switch type {
         case "Highlight":
-            context.saveGState()
             context.setBlendMode(.multiply)
             context.setFillColor(color.cgColor)
-            for rect in rects {
+            let crop = page?.bounds(for: box)
+            for raw in rects {
+                let padY = max(1.0, raw.height * 0.08)
+                let padX: CGFloat = 1.4
+                var rect = raw.insetBy(dx: -padX, dy: -padY)
+                if let crop { rect = rect.intersection(crop) }
                 let radius = min(5.0, min(rect.width, rect.height) * 0.35)
                 let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
                 context.addPath(path)
                 context.fillPath()
             }
-            context.restoreGState()
 
         case "Underline":
-            context.saveGState()
             context.setStrokeColor(color.cgColor)
             context.setLineWidth(1.5)
             context.setLineCap(.round)
@@ -122,10 +148,8 @@ public final class VellumMarkupAnnotation: PDFAnnotation {
                 context.addLine(to: CGPoint(x: rect.maxX, y: y))
             }
             context.strokePath()
-            context.restoreGState()
 
         case "StrikeOut":
-            context.saveGState()
             context.setStrokeColor(color.cgColor)
             context.setLineWidth(1.5)
             context.setLineCap(.round)
@@ -135,15 +159,22 @@ public final class VellumMarkupAnnotation: PDFAnnotation {
                 context.addLine(to: CGPoint(x: rect.maxX, y: y))
             }
             context.strokePath()
-            context.restoreGState()
 
         default:
+            context.restoreGState()
             super.draw(with: box, in: context)
+            return
         }
-    }
 
-    private func lineRectsInPageSpace() -> [CGRect] {
-        if let quads = quadrilateralPoints, quads.count >= 4 {
+        context.restoreGState()
+    }
+}
+
+/// Factory & utilities for ISO 32000-compliant PDFKit annotations.
+public enum AnnotationEngine {
+    /// Extracts individual line bounding boxes in page space from an annotation's quadrilateralPoints.
+    public static func quadRectsInPageSpace(for annot: PDFAnnotation) -> [CGRect] {
+        if let quads = annot.quadrilateralPoints, quads.count >= 4 {
             var result: [CGRect] = []
             var idx = 0
             while idx + 3 < quads.count {
@@ -153,8 +184,8 @@ public final class VellumMarkupAnnotation: PDFAnnotation {
                 let minY = pts.map(\.y).min() ?? 0
                 let maxY = pts.map(\.y).max() ?? 0
                 result.append(CGRect(
-                    x: bounds.minX + minX,
-                    y: bounds.minY + minY,
+                    x: annot.bounds.minX + minX,
+                    y: annot.bounds.minY + minY,
                     width: max(1, maxX - minX),
                     height: max(1, maxY - minY)
                 ))
@@ -162,12 +193,20 @@ public final class VellumMarkupAnnotation: PDFAnnotation {
             }
             return result
         }
-        return [bounds]
+        return [annot.bounds]
     }
-}
 
-/// Factory & utilities for ISO 32000-compliant PDFKit annotations.
-public enum AnnotationEngine {
+    /// Accurate per-quad hit test so clicking whitespace between lines of a multi-line annotation
+    /// does not falsely select the annotation.
+    public static func hitTest(annotation: PDFAnnotation, atPagePoint pt: NSPoint, tolerance: CGFloat = 4.0) -> Bool {
+        guard let kind = AnnotationKind.from(annotation: annotation) else { return false }
+        if kind.isTextMarkup {
+            let lineRects = quadRectsInPageSpace(for: annotation)
+            return lineRects.contains { $0.insetBy(dx: -tolerance, dy: -tolerance).contains(pt) }
+        }
+        return annotation.bounds.insetBy(dx: -tolerance, dy: -tolerance).contains(pt)
+    }
+
     public static func createTextMarkup(
         from selection: PDFSelection,
         kind: AnnotationKind,
@@ -183,21 +222,10 @@ public enum AnnotationEngine {
             for page in line.pages {
                 let raw = line.bounds(for: page)
                 guard !raw.isNull, !raw.isEmpty, raw.width > 0.5, raw.height > 0.5 else { continue }
-
-                let adjusted: CGRect
-                if kind == .highlight {
-                    let padY = max(1.0, raw.height * 0.08)
-                    let padX: CGFloat = 1.4
-                    let pageBounds = page.bounds(for: .cropBox)
-                    adjusted = raw.insetBy(dx: -padX, dy: -padY).intersection(pageBounds)
-                } else {
-                    adjusted = raw
-                }
-
                 if let idx = rectsByPage.firstIndex(where: { $0.page === page }) {
-                    rectsByPage[idx].rects.append(adjusted)
+                    rectsByPage[idx].rects.append(raw)
                 } else {
-                    rectsByPage.append((page: page, rects: [adjusted]))
+                    rectsByPage.append((page: page, rects: [raw]))
                 }
             }
         }
@@ -205,15 +233,18 @@ public enum AnnotationEngine {
         var created: [(page: PDFPage, annotation: PDFAnnotation)] = []
         for group in rectsByPage {
             guard let first = group.rects.first else { continue }
-            let unionBounds = group.rects.dropFirst().reduce(first) { $0.union($1) }
-            let annot = VellumMarkupAnnotation(bounds: unionBounds, forType: kind.pdfSubtype, withProperties: nil)
+            // Expand outer bounds slightly so Highlight padding isn't clipped by PDFView redraw rect,
+            // while keeping exact text quads in quadrilateralPoints for consistent style switching.
+            let textUnion = group.rects.dropFirst().reduce(first) { $0.union($1) }
+            let drawBounds = textUnion.insetBy(dx: -2.0, dy: -3.0)
+            let annot = VellumMarkupAnnotation(bounds: drawBounds, forType: kind.pdfSubtype, withProperties: nil)
 
             var quadValues: [NSValue] = []
             for r in group.rects {
-                let x0 = r.minX - unionBounds.minX
-                let x1 = r.maxX - unionBounds.minX
-                let y0 = r.minY - unionBounds.minY
-                let y1 = r.maxY - unionBounds.minY
+                let x0 = r.minX - drawBounds.minX
+                let x1 = r.maxX - drawBounds.minX
+                let y0 = r.minY - drawBounds.minY
+                let y1 = r.maxY - drawBounds.minY
                 quadValues.append(NSValue(point: NSPoint(x: x0, y: y1)))
                 quadValues.append(NSValue(point: NSPoint(x: x1, y: y1)))
                 quadValues.append(NSValue(point: NSPoint(x: x0, y: y0)))
@@ -267,32 +298,10 @@ public enum AnnotationEngine {
         }
     }
 
-    /// Upgrades loaded Highlight/Underline/StrikeOut annotations in memory to VellumMarkupAnnotation
-    /// so every annotation renders crisply with 5pt corners and razor-sharp underline/strikeout strokes.
-    public static func upgradeHighlightAppearances(in doc: PDFDocument) {
-        for pageIdx in 0..<doc.pageCount {
-            guard let page = doc.page(at: pageIdx) else { continue }
-            let existing = page.annotations
-            for annot in existing {
-                guard let kind = AnnotationKind.from(annotation: annot),
-                      kind.isTextMarkup,
-                      !(annot is VellumMarkupAnnotation) else { continue }
-                let upgraded = VellumMarkupAnnotation(bounds: annot.bounds, forType: kind.pdfSubtype, withProperties: nil)
-                upgraded.color = annot.color
-                upgraded.quadrilateralPoints = annot.quadrilateralPoints
-                upgraded.contents = annot.contents
-                upgraded.userName = annot.userName
-                page.removeAnnotation(annot)
-                page.addAnnotation(upgraded)
-            }
-        }
-    }
-
     public static func extractAnnotations(from doc: PDFDocument) -> [AnnotationItem] {
         var result: [AnnotationItem] = []
         for pageIdx in 0..<doc.pageCount {
             guard let page = doc.page(at: pageIdx) else { continue }
-            // Always use physical 1-based page numbers
             let physicalLabel = "\(pageIdx + 1)"
             for (aIdx, annot) in page.annotations.enumerated() {
                 guard let kind = AnnotationKind.from(annotation: annot) else { continue }

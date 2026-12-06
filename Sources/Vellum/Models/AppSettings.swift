@@ -337,8 +337,9 @@ public final class AppSettings: ObservableObject {
         let bundleURL = Bundle.main.bundleURL
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { app, error in
             DispatchQueue.main.async {
+                guard app != nil, error == nil else { return }
                 NSApp.terminate(nil)
             }
         }

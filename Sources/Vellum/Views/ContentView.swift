@@ -15,65 +15,95 @@ public struct ContentView: View {
         workspace.focusedState
     }
 
-    private var isPureFullScreen: Bool {
-        workspace.activeLeftTab.isPureFullScreen
-    }
-
     public var body: some View {
         NavigationSplitView(columnVisibility: Binding(
-            get: { (workspace.activeLeftTab.showSidebar && !isPureFullScreen) ? .all : .detailOnly },
-            set: { if !isPureFullScreen { workspace.activeLeftTab.showSidebar = ($0 != .detailOnly) } }
+            get: { (workspace.showSidebar && !workspace.isPureFullScreen) ? .all : .detailOnly },
+            set: { if !workspace.isPureFullScreen { workspace.showSidebar = ($0 != .detailOnly) } }
         )) {
             SidebarView(state: focusedState)
         } detail: {
-            VStack(spacing: 0) {
-                // Authentic macOS Preview-style equal-width tab bar (larger 13pt text, drag-reorder & tear-off)
-                if !isPureFullScreen && workspace.tabs.count > 1 {
-                    PreviewTabBar(workspace: workspace)
-                }
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    // Authentic macOS Preview-style equal-width tab bar (13pt text, drag-reorder & tear-off)
+                    if !workspace.isPureFullScreen && workspace.tabs.count > 1 {
+                        PreviewTabBar(workspace: workspace)
+                    }
 
-                // Single pane OR Left + Right side-by-side Split View (same PDF or two different PDFs)
-                if let rightState = workspace.splitState {
-                    HSplitView {
+                    // Single pane OR Left + Right side-by-side Split View (same PDF or two different PDFs)
+                    if let rightState = workspace.splitState {
+                        HSplitView {
+                            ReaderPaneView(
+                                state: workspace.activeLeftTab,
+                                isPureFullScreen: workspace.isPureFullScreen,
+                                isFocusedPane: workspace.activePane == .left,
+                                onActivatePane: { workspace.activePane = .left },
+                                onOpenFilePanel: { openFilePanel(forSplit: false) },
+                                onCloseContactSheet: {
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                                        workspace.setContactSheetVisible(false, for: workspace.activeLeftTab)
+                                    }
+                                }
+                            )
+                            .id(workspace.activeLeftTab.windowID)
+                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+
+                            VStack(spacing: 0) {
+                                if !workspace.isPureFullScreen {
+                                    SplitPaneHeaderBar(
+                                        workspace: workspace,
+                                        rightState: rightState,
+                                        isFocused: workspace.activePane == .right
+                                    )
+                                    Divider()
+                                }
+                                ReaderPaneView(
+                                    state: rightState,
+                                    isPureFullScreen: workspace.isPureFullScreen,
+                                    isFocusedPane: workspace.activePane == .right,
+                                    onActivatePane: { workspace.activePane = .right },
+                                    onOpenFilePanel: { workspace.promptOpenFileInSplitView() },
+                                    onCloseContactSheet: {
+                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                                            workspace.setContactSheetVisible(false, for: rightState)
+                                        }
+                                    }
+                                )
+                                .id(rightState.windowID)
+                            }
+                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    } else {
                         ReaderPaneView(
                             state: workspace.activeLeftTab,
-                            isFocusedPane: workspace.activePane == .left,
+                            isPureFullScreen: workspace.isPureFullScreen,
+                            isFocusedPane: true,
                             onActivatePane: { workspace.activePane = .left },
-                            onOpenFilePanel: { openFilePanel(forSplit: false) }
-                        )
-                        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-
-                        VStack(spacing: 0) {
-                            if !isPureFullScreen {
-                                SplitPaneHeaderBar(
-                                    workspace: workspace,
-                                    rightState: rightState,
-                                    isFocused: workspace.activePane == .right
-                                )
-                                Divider()
+                            onOpenFilePanel: { openFilePanel(forSplit: false) },
+                            onCloseContactSheet: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                                    workspace.setContactSheetVisible(false, for: workspace.activeLeftTab)
+                                }
                             }
-                            ReaderPaneView(
-                                state: rightState,
-                                isFocusedPane: workspace.activePane == .right,
-                                onActivatePane: { workspace.activePane = .right },
-                                onOpenFilePanel: { workspace.promptOpenFileInSplitView() }
-                            )
-                        }
-                        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                        )
+                        .id(workspace.activeLeftTab.windowID)
                     }
-                } else {
-                    ReaderPaneView(
-                        state: workspace.activeLeftTab,
-                        isFocusedPane: true,
-                        onActivatePane: { workspace.activePane = .left },
-                        onOpenFilePanel: { openFilePanel(forSplit: false) }
+                }
+
+                // Window-level Pure Full Screen hover-reveal bar (works cleanly in single & Split View)
+                if workspace.isPureFullScreen && workspace.showFullScreenHoverBar && focusedState.document != nil {
+                    PureFullScreenTopBar(
+                        state: focusedState,
+                        onExitFullScreen: { workspace.togglePureFullScreen() }
                     )
+                    .padding(.top, 14)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(50)
                 }
             }
         }
         .background(PureFullScreenBridge(workspace: workspace))
         .toolbar(removing: .sidebarToggle)
-        .toolbar(isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
+        .toolbar(workspace.isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
         .navigationTitle(windowTitle)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -81,14 +111,13 @@ public struct ContentView: View {
                 Menu {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            workspace.activeLeftTab.showSidebar = false
-                            focusedState.showPageThumbnails = false
+                            workspace.setSidebarMode(visible: false)
                         }
                     } label: {
                         previewMenuItem(
                             title: settings.t("隐藏边栏", "Hide Sidebar"),
                             icon: "sidebar.leading",
-                            selected: !workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails
+                            selected: !workspace.showSidebar && !focusedState.showPageThumbnails
                         )
                     }
 
@@ -96,43 +125,37 @@ public struct ContentView: View {
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            focusedState.showPageThumbnails = false
-                            workspace.activeLeftTab.showSidebar = true
-                            focusedState.sidebarTab = .thumbnails
+                            workspace.setSidebarMode(visible: true, tab: .thumbnails)
                         }
                     } label: {
                         previewMenuItem(
                             title: settings.t("缩略图", "Thumbnails"),
                             icon: "rectangle.grid.1x2",
-                            selected: workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .thumbnails
+                            selected: workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .thumbnails
                         )
                     }
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            focusedState.showPageThumbnails = false
-                            workspace.activeLeftTab.showSidebar = true
-                            focusedState.sidebarTab = .outline
+                            workspace.setSidebarMode(visible: true, tab: .outline)
                         }
                     } label: {
                         previewMenuItem(
                             title: settings.t("目录", "Table of Contents"),
                             icon: "list.bullet.indent",
-                            selected: workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .outline
+                            selected: workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .outline
                         )
                     }
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            focusedState.showPageThumbnails = false
-                            workspace.activeLeftTab.showSidebar = true
-                            focusedState.sidebarTab = .annotations
+                            workspace.setSidebarMode(visible: true, tab: .annotations)
                         }
                     } label: {
                         previewMenuItem(
                             title: settings.t("高亮与笔记", "Highlights and Notes"),
                             icon: "highlighter",
-                            selected: workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .annotations
+                            selected: workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .annotations
                         )
                     }
 
@@ -140,7 +163,7 @@ public struct ContentView: View {
 
                     Button {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                            focusedState.showPageThumbnails = true
+                            workspace.setContactSheetVisible(true)
                         }
                     } label: {
                         previewMenuItem(
@@ -155,7 +178,7 @@ public struct ContentView: View {
                 }
                 .help(settings.t("边栏与视图切换", "Sidebar & View Options"))
 
-                // Preserved 6 core actions menu (Open / Show in Finder / Close Tab / Split View / Open Another / Page Thumbnails)
+                // Preserved 6 core actions menu
                 Menu {
                     Button {
                         openFilePanel(forSplit: false)
@@ -201,7 +224,7 @@ public struct ContentView: View {
 
                     Button {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                            focusedState.togglePageThumbnails()
+                            workspace.toggleContactSheet()
                         }
                     } label: {
                         Label(settings.t("页面缩略图管理", "Page Thumbnails"), systemImage: "square.grid.2x2")
@@ -382,7 +405,6 @@ private struct PreviewTabBar: View {
                     }
                     dragTranslation = value.translation
 
-                    // Live horizontal tab swap when dragging sideways inside the tab strip
                     if abs(value.translation.height) <= 44,
                        let currentIdx = workspace.tabs.firstIndex(where: { $0.windowID == tab.windowID }) {
                         let threshold = tabWidth * 0.55
@@ -476,7 +498,7 @@ private struct SplitPaneHeaderBar: View {
 
             Button {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                    rightState.togglePageThumbnails()
+                    workspace.toggleContactSheet(for: rightState)
                 }
             } label: {
                 Image(systemName: rightState.showPageThumbnails ? "square.grid.2x2.fill" : "square.grid.2x2")
@@ -544,10 +566,11 @@ private struct SplitPaneHeaderBar: View {
     }
 }
 
-// MARK: - Reusable Single Reader Pane (With Silky 1:1 Preview Contact Sheet Zoom Spring Transition)
+// MARK: - Reusable Single Reader Pane
 
 private struct ReaderPaneView: View {
     @ObservedObject var state: ReaderState
+    let isPureFullScreen: Bool
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.openSettings) private var openSettings
     @FocusState private var searchFieldFocused: Bool
@@ -555,6 +578,7 @@ private struct ReaderPaneView: View {
     let isFocusedPane: Bool
     let onActivatePane: () -> Void
     let onOpenFilePanel: () -> Void
+    let onCloseContactSheet: () -> Void
 
     private var contactSheetSpring: Animation {
         .spring(response: 0.34, dampingFraction: 0.87)
@@ -564,16 +588,15 @@ private struct ReaderPaneView: View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 if state.document != nil {
-                    // Main PDF canvas smoothly zooms out & fades when entering Contact Sheet (exact Apple Preview feel)
-                    VellumPDFView(state: state)
-                        .ignoresSafeArea(state.isPureFullScreen ? .all : .container, edges: state.isPureFullScreen ? .all : .bottom)
+                    VellumPDFView(state: state, isPureFullScreen: isPureFullScreen)
+                        .ignoresSafeArea(isPureFullScreen ? .all : .container, edges: isPureFullScreen ? .all : .bottom)
                         .scaleEffect(state.showPageThumbnails ? 1.045 : 1.0)
                         .opacity(state.showPageThumbnails ? 0 : 1)
                         .allowsHitTesting(!state.showPageThumbnails)
                         .animation(contactSheetSpring, value: state.showPageThumbnails)
 
                     if state.showPageThumbnails {
-                        PageThumbnailsView(state: state)
+                        PageThumbnailsView(state: state, onCloseContactSheet: onCloseContactSheet)
                             .transition(.scale(scale: 0.93).combined(with: .opacity))
                             .zIndex(18)
                     }
@@ -581,7 +604,6 @@ private struct ReaderPaneView: View {
                     welcomeDropZone
                 }
 
-                // PDF Expert floating color/underline/strikeout bubble (5pt corners)
                 if let selCtx = state.selectionPopover, state.document != nil, !state.showPageThumbnails {
                     SelectionAnnotationBubble(
                         state: state,
@@ -592,7 +614,6 @@ private struct ReaderPaneView: View {
                     .zIndex(30)
                 }
 
-                // PDF Expert floating edit/recolor/note/delete bubble (5pt corners)
                 if let editCtx = state.editingAnnotation, state.document != nil, !state.showPageThumbnails {
                     EditAnnotationBubble(
                         state: state,
@@ -603,20 +624,11 @@ private struct ReaderPaneView: View {
                     .zIndex(31)
                 }
 
-                // Pure Full Screen hover-reveal top bar
-                if state.isPureFullScreen && state.showFullScreenHoverBar && state.document != nil {
-                    PureFullScreenTopBar(state: state)
-                        .padding(.top, 14)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .zIndex(40)
-                }
-
-                // Area-box mode hint pill
-                if state.isAreaSelectionMode && !state.showSearchBar && !(state.isPureFullScreen && state.showFullScreenHoverBar) {
+                if state.isAreaSelectionMode && !state.showSearchBar && !isPureFullScreen {
                     HStack(spacing: 8) {
                         Image(systemName: "rectangle.dashed")
                             .foregroundStyle(settings.defaultAnnotationColor.swiftUIColor)
-                        Text(settings.t("拖动框选公式或图表区域 · 按返回键退出", "Drag to box an equation or figure · Press Esc to exit"))
+                        Text(settings.t("拖动框选公式或图表区域 · 按 Esc 退出", "Drag to box an equation or figure · Press Esc to exit"))
                             .font(.system(size: 12, weight: .medium))
                         Button {
                             state.isAreaSelectionMode = false
@@ -634,7 +646,6 @@ private struct ReaderPaneView: View {
                     .zIndex(25)
                 }
 
-                // Inline Find bar (Cmd+F)
                 if state.showSearchBar && state.document != nil {
                     findBar
                         .padding(.top, 12)
@@ -642,7 +653,6 @@ private struct ReaderPaneView: View {
                         .zIndex(35)
                 }
 
-                // Bottom-center status feedback pill
                 if let msg = state.statusMessage {
                     VStack {
                         Spacer()
@@ -745,16 +755,14 @@ private struct ReaderPaneView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+        guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            guard let data = item as? Data,
-                  let url = URL(dataRepresentation: data, relativeTo: nil),
-                  url.pathExtension.lowercased() == "pdf" else { return }
-            Task { @MainActor in
+        Task { @MainActor in
+            let urls = await loadOrderedPDFURLs(from: providers)
+            if let first = urls.first {
                 onActivatePane()
-                state.openFile(url)
+                state.openFile(first)
             }
         }
         return true

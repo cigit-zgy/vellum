@@ -1,19 +1,22 @@
 import AppKit
 import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Async thumbnail card matching Apple Preview's sidebar thumbnail style,
-/// always displaying physical 1-based page numbers (1, 2, 3...).
+/// displaying physical 1-based page numbers (1, 2, 3...) and supporting drag-to-reorder.
 private struct SidebarThumbnailCell: View {
     let doc: PDFDocument
     let page: PDFPage
     let pageIndex: Int
     let mutationToken: Int
     let isCurrent: Bool
+    let dropSide: DropInsertSide?
 
     @State private var image: NSImage? = nil
 
     var body: some View {
+        let taskKey = "\(ObjectIdentifier(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)"
         VStack(spacing: 6) {
             ZStack {
                 if let image {
@@ -38,7 +41,6 @@ private struct SidebarThumbnailCell: View {
             )
             .shadow(color: .black.opacity(isCurrent ? 0.22 : 0.12), radius: isCurrent ? 5 : 2.5, y: 1.5)
 
-            // Physical 1-based page number (always starts from 1)
             Text("\(pageIndex + 1)")
                 .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
                 .foregroundStyle(isCurrent ? Color.white : .secondary)
@@ -51,30 +53,62 @@ private struct SidebarThumbnailCell: View {
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
+        .overlay(alignment: .top) {
+            if dropSide == .before {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.accentColor)
+                    .frame(height: 3)
+                    .padding(.horizontal, 12)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if dropSide == .after {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.accentColor)
+                    .frame(height: 3)
+                    .padding(.horizontal, 12)
+            }
+        }
         .contentShape(Rectangle())
-        .task(id: "\(ObjectIdentifier(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)") {
-            image = await ThumbnailImageCache.shared.loadThumbnailAsync(
+        .onAppear {
+            if let hit = ThumbnailImageCache.shared.cachedThumbnail(
+                docID: ObjectIdentifier(doc),
+                mutationToken: mutationToken,
+                index: pageIndex,
+                rotation: page.rotation,
+                pixelWidth: 136
+            ) {
+                image = hit
+            }
+        }
+        .task(id: taskKey) {
+            let loaded = await ThumbnailImageCache.shared.loadThumbnailCooperative(
                 for: page,
                 docID: ObjectIdentifier(doc),
                 mutationToken: mutationToken,
                 index: pageIndex,
                 pixelWidth: 136
             )
+            if !Task.isCancelled, let loaded {
+                image = loaded
+            }
         }
     }
 }
 
 /// 1:1 Apple Preview native translucent sidebar — no redundant in-sidebar tab bar;
-/// mode switching lives in the Preview top-left Sidebar dropdown (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6).
+/// supports physical page thumbnails with Preview drag-reorder, dynamically localized Outline, and Notes.
 struct SidebarView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
+    @State private var sidebarDropIndicator: PageDropIndicator? = nil
 
     var body: some View {
         Group {
             switch state.sidebarTab {
             case .thumbnails:
                 if let doc = state.document, doc.pageCount > 0 {
+                    let docToken = "\(ObjectIdentifier(doc).hashValue)-\(state.pageMutationToken)"
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 12) {
@@ -85,11 +119,52 @@ struct SidebarView: View {
                                             page: page,
                                             pageIndex: idx,
                                             mutationToken: state.pageMutationToken,
-                                            isCurrent: state.currentPageIndex == idx
+                                            isCurrent: state.currentPageIndex == idx,
+                                            dropSide: (sidebarDropIndicator?.index == idx) ? sidebarDropIndicator?.side : nil
                                         )
                                         .id(idx)
                                         .onTapGesture {
                                             state.jumpToPage(idx + 1)
+                                        }
+                                        .onDrag {
+                                            let payload = "vellum-page|\(docToken)|\(idx)"
+                                            return NSItemProvider(object: payload as NSString)
+                                        }
+                                        .onDrop(of: [.plainText, .fileURL], delegate: SidebarThumbnailDropDelegate(
+                                            targetIndex: idx,
+                                            expectedDocToken: docToken,
+                                            state: state,
+                                            dropIndicator: $sidebarDropIndicator
+                                        ))
+                                        .contextMenu {
+                                            Button {
+                                                state.rotateSelectedPages(by: 90, explicitIndices: [idx])
+                                            } label: {
+                                                Label(settings.t("顺时针旋转 90°", "Rotate Right"), systemImage: "rotate.right")
+                                            }
+                                            Button {
+                                                state.rotateSelectedPages(by: -90, explicitIndices: [idx])
+                                            } label: {
+                                                Label(settings.t("逆时针旋转 90°", "Rotate Left"), systemImage: "rotate.left")
+                                            }
+                                            Divider()
+                                            Button {
+                                                state.insertBlankPage(at: idx + 1)
+                                            } label: {
+                                                Label(settings.t("插入空白页", "Insert Blank Page"), systemImage: "doc.badge.plus")
+                                            }
+                                            Button {
+                                                state.copySelectedPages(explicitIndices: [idx])
+                                            } label: {
+                                                Label(settings.t("复制页面", "Copy Page"), systemImage: "doc.on.doc")
+                                            }
+                                            Divider()
+                                            Button(role: .destructive) {
+                                                state.deleteSelectedPages(explicitIndices: [idx])
+                                            } label: {
+                                                Label(settings.t("删除页面", "Delete Page"), systemImage: "trash")
+                                            }
+                                            .disabled(state.pageCount <= 1)
                                         }
                                     }
                                 }
@@ -118,7 +193,7 @@ struct SidebarView: View {
                             }
                         } label: {
                             HStack(spacing: 6) {
-                                Text(node.label)
+                                Text(node.displayLabel(english: settings.isEnglish))
                                     .lineLimit(2)
                                     .font(.system(size: 12.5))
                                 Spacer(minLength: 4)
@@ -252,5 +327,68 @@ struct SidebarView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+@MainActor
+private struct SidebarThumbnailDropDelegate: DropDelegate {
+    let targetIndex: Int
+    let expectedDocToken: String
+    let state: ReaderState
+    @Binding var dropIndicator: PageDropIndicator?
+
+    private func computeSide(for info: DropInfo) -> DropInsertSide {
+        info.location.y > 95 ? .after : .before
+    }
+
+    func dropEntered(info: DropInfo) {
+        dropIndicator = PageDropIndicator(index: targetIndex, side: computeSide(for: info))
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropIndicator?.index == targetIndex {
+            dropIndicator = nil
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let side = computeSide(for: info)
+        if dropIndicator?.index != targetIndex || dropIndicator?.side != side {
+            dropIndicator = PageDropIndicator(index: targetIndex, side: side)
+        }
+        return DropProposal(operation: info.hasItemsConforming(to: [.fileURL]) ? .copy : .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let side = computeSide(for: info)
+        let insertionSlot = (side == .after) ? (targetIndex + 1) : targetIndex
+        dropIndicator = nil
+
+        let fileProviders = info.itemProviders(for: [.fileURL])
+        if !fileProviders.isEmpty {
+            Task { @MainActor in
+                let urls = await loadOrderedPDFURLs(from: fileProviders)
+                if !urls.isEmpty {
+                    state.appendPDFFiles(urls, at: insertionSlot)
+                }
+            }
+            return true
+        }
+
+        guard let provider = info.itemProviders(for: [.plainText]).first else { return false }
+        let expected = expectedDocToken
+        let targetState = state
+        provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let raw = object as? String else { return }
+            let parts = raw.split(separator: "|")
+            guard parts.count == 3,
+                  parts[0] == "vellum-page",
+                  String(parts[1]) == expected,
+                  let srcIdx = Int(parts[2]) else { return }
+            Task { @MainActor in
+                targetState.movePages(draggedSourceIndex: srcIdx, to: insertionSlot)
+            }
+        }
+        return true
     }
 }

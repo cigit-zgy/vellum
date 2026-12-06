@@ -138,9 +138,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.0</string>
+    <string>2.6.0</string>
     <key>CFBundleVersion</key>
-    <string>7</string>
+    <string>8</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -172,11 +172,36 @@ PLIST
 
 xattr -cr "$APP_BUNDLE"
 codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "==> [4/4] Installing to $INSTALL_PATH..."
-rm -rf "$INSTALL_PATH"
-ditto --noextattr --norsrc "$APP_BUNDLE" "$INSTALL_PATH"
-xattr -cr "$INSTALL_PATH"
-codesign --force --deep --sign - "$INSTALL_PATH"
+echo "==> [4/4] Staging & atomically installing to $INSTALL_PATH..."
+STAGE_PATH="/Applications/.${APP_NAME}.app.staging.$$"
+BACKUP_PATH="/Applications/.${APP_NAME}.app.backup.$$"
+rm -rf "$STAGE_PATH" "$BACKUP_PATH"
 
-echo "Done! Installed at $INSTALL_PATH"
+cleanup_staging() {
+    rm -rf "$STAGE_PATH"
+}
+trap cleanup_staging EXIT
+
+ditto --noextattr --norsrc "$APP_BUNDLE" "$STAGE_PATH"
+xattr -cr "$STAGE_PATH"
+codesign --force --deep --sign - "$STAGE_PATH"
+codesign --verify --deep --strict "$STAGE_PATH"
+test -x "$STAGE_PATH/Contents/MacOS/${APP_NAME}"
+
+if [[ -e "$INSTALL_PATH" ]]; then
+    mv "$INSTALL_PATH" "$BACKUP_PATH"
+fi
+
+if mv "$STAGE_PATH" "$INSTALL_PATH"; then
+    rm -rf "$BACKUP_PATH"
+else
+    echo "Install swap failed; restoring previous $INSTALL_PATH" >&2
+    if [[ -e "$BACKUP_PATH" ]]; then
+        mv "$BACKUP_PATH" "$INSTALL_PATH"
+    fi
+    exit 1
+fi
+
+echo "Done! Atomically installed at $INSTALL_PATH"
