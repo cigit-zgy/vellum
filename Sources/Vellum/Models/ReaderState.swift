@@ -162,6 +162,14 @@ public final class ReaderState: ObservableObject {
     @Published public var showFullScreenHoverBar: Bool = false
     public var sidebarVisibleBeforeFullScreen: Bool = true
 
+    // PDF Expert Page Thumbnails Manager
+    @Published public var showPageThumbnails: Bool = false
+    @Published public var selectedPageIndices: Set<Int> = []
+    @Published public var lastSelectedPageIndex: Int? = nil
+    @Published public var pageMutationToken: Int = 0
+    @Published public var canUndoPageEdit: Bool = false
+    private var pageUndoSnapshots: [Data] = []
+
     // Hot-reload & status toast
     @Published public var statusMessage: String?
     @Published public var reloadTriggerCount: Int = 0
@@ -237,6 +245,12 @@ public final class ReaderState: ObservableObject {
         self.searchQuery = ""
         self.undoStack = []
         self.canUndoAnnotation = false
+        self.pageUndoSnapshots = []
+        self.canUndoPageEdit = false
+        self.selectedPageIndices = []
+        self.lastSelectedPageIndex = nil
+        self.showPageThumbnails = false
+        self.pageMutationToken += 1
         self.hasUnsavedAnnotations = false
         self.isAreaSelectionMode = false
         refreshAnnotationsIndex()
@@ -645,6 +659,282 @@ public final class ReaderState: ObservableObject {
             try? md.write(to: dest, atomically: true, encoding: .utf8)
             showToast(s.t("已导出至 \(dest.lastPathComponent)", "Exported to \(dest.lastPathComponent)"))
         }
+    }
+
+    // MARK: - PDF Expert Page Thumbnails Management
+
+    public func togglePageThumbnails() {
+        guard document != nil else { return }
+        dismissAnnotationPopovers()
+        isAreaSelectionMode = false
+        showPageThumbnails.toggle()
+        if showPageThumbnails && selectedPageIndices.isEmpty && pageCount > 0 {
+            let cur = max(0, min(pageCount - 1, currentPageIndex))
+            selectedPageIndices = [cur]
+            lastSelectedPageIndex = cur
+        }
+    }
+
+    public func selectThumbnail(index: Int, commandPressed: Bool, shiftPressed: Bool) {
+        guard index >= 0 && index < pageCount else { return }
+        if shiftPressed, let anchor = lastSelectedPageIndex {
+            let low = min(anchor, index)
+            let high = max(anchor, index)
+            if commandPressed {
+                selectedPageIndices.formUnion(low...high)
+            } else {
+                selectedPageIndices = Set(low...high)
+            }
+        } else if commandPressed {
+            if selectedPageIndices.contains(index) {
+                selectedPageIndices.remove(index)
+            } else {
+                selectedPageIndices.insert(index)
+                lastSelectedPageIndex = index
+            }
+        } else {
+            selectedPageIndices = [index]
+            lastSelectedPageIndex = index
+        }
+    }
+
+    public func selectAllThumbnails() {
+        guard pageCount > 0 else { return }
+        selectedPageIndices = Set(0..<pageCount)
+    }
+
+    public func clearThumbnailSelection() {
+        selectedPageIndices = []
+        lastSelectedPageIndex = nil
+    }
+
+    private func pushPageUndoSnapshot() {
+        guard let data = document?.dataRepresentation() else { return }
+        pageUndoSnapshots.append(data)
+        if pageUndoSnapshots.count > 12 {
+            pageUndoSnapshots.removeFirst()
+        }
+        canUndoPageEdit = !pageUndoSnapshots.isEmpty
+    }
+
+    private func finishPageMutation(newSelection: Set<Int>, toastZh: String, toastEn: String) {
+        guard let doc = document else { return }
+        pageCount = doc.pageCount
+        currentPageIndex = max(0, min(doc.pageCount - 1, currentPageIndex))
+        selectedPageIndices = newSelection.filter { $0 >= 0 && $0 < doc.pageCount }
+        lastSelectedPageIndex = selectedPageIndices.sorted().last
+        outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot, english: AppSettings.shared.isEnglish)
+        refreshAnnotationsIndex()
+        pageMutationToken += 1
+        reloadTriggerCount += 1
+        pdfView?.layoutDocumentView()
+        pdfView?.needsDisplay = true
+        persistAnnotationsIfNeeded()
+        showToast(AppSettings.shared.t(toastZh, toastEn))
+    }
+
+    /// Insert a matching-size blank page after the last selected page (or at index).
+    public func insertBlankPage(at explicitIndex: Int? = nil) {
+        guard let doc = document else { return }
+        let insertIdx: Int = {
+            if let explicitIndex { return max(0, min(doc.pageCount, explicitIndex)) }
+            if let last = selectedPageIndices.sorted().last { return min(doc.pageCount, last + 1) }
+            return doc.pageCount
+        }()
+        let refPage = doc.page(at: max(0, min(doc.pageCount - 1, insertIdx - 1))) ?? doc.page(at: 0)
+        guard let blank = PDFPageOperations.makeBlankPage(matching: refPage) else { return }
+
+        pushPageUndoSnapshot()
+        doc.insert(blank, at: insertIdx)
+        finishPageMutation(
+            newSelection: [insertIdx],
+            toastZh: "已在第 \(insertIdx + 1) 页插入空白页",
+            toastEn: "Inserted blank page at page \(insertIdx + 1)"
+        )
+    }
+
+    /// Append or insert all pages from one or more external PDF files.
+    public func appendPDFFiles(_ urls: [URL], at explicitIndex: Int? = nil) {
+        guard let doc = document else { return }
+        let pdfURLs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
+        guard !pdfURLs.isEmpty else { return }
+
+        var incomingPages: [PDFPage] = []
+        for url in pdfURLs {
+            guard let extDoc = PDFDocument(url: url), extDoc.pageCount > 0 else { continue }
+            for i in 0..<extDoc.pageCount {
+                if let p = extDoc.page(at: i)?.copy() as? PDFPage {
+                    incomingPages.append(p)
+                }
+            }
+        }
+        guard !incomingPages.isEmpty else { return }
+
+        let insertIdx: Int = {
+            if let explicitIndex { return max(0, min(doc.pageCount, explicitIndex)) }
+            if let last = selectedPageIndices.sorted().last { return min(doc.pageCount, last + 1) }
+            return doc.pageCount
+        }()
+
+        pushPageUndoSnapshot()
+        for (offset, page) in incomingPages.enumerated() {
+            doc.insert(page, at: insertIdx + offset)
+        }
+        let addedRange = Set(insertIdx..<(insertIdx + incomingPages.count))
+        finishPageMutation(
+            newSelection: addedRange,
+            toastZh: "已插入 \(incomingPages.count) 页 PDF",
+            toastEn: "Inserted \(incomingPages.count) page(s) from PDF"
+        )
+    }
+
+    public func promptAppendPDFFile(at explicitIndex: Int? = nil) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK {
+            appendPDFFiles(panel.urls, at: explicitIndex)
+        }
+    }
+
+    /// Rotates all selected pages by deltaDegrees (+90 clockwise or -90 counter-clockwise).
+    public func rotateSelectedPages(by deltaDegrees: Int = 90) {
+        guard let doc = document else { return }
+        let targets = selectedPageIndices.isEmpty
+            ? [max(0, min(doc.pageCount - 1, currentPageIndex))]
+            : selectedPageIndices.sorted()
+        guard !targets.isEmpty else { return }
+
+        pushPageUndoSnapshot()
+        for idx in targets {
+            if let page = doc.page(at: idx) {
+                page.rotation = (page.rotation + deltaDegrees + 360) % 360
+            }
+        }
+        finishPageMutation(
+            newSelection: Set(targets),
+            toastZh: "已旋转 \(targets.count) 页",
+            toastEn: "Rotated \(targets.count) page(s)"
+        )
+    }
+
+    /// Copies selected pages into Vellum's cross-tab PDF page clipboard.
+    public func copySelectedPages() {
+        guard let doc = document else { return }
+        let targets = selectedPageIndices.sorted()
+        guard !targets.isEmpty else { return }
+        let pages = targets.compactMap { doc.page(at: $0) }
+        guard !pages.isEmpty else { return }
+        PDFPageClipboard.shared.copy(pages: pages)
+        showToast(AppSettings.shared.t("已复制 \(pages.count) 页", "Copied \(pages.count) page(s)"))
+    }
+
+    /// Pastes pages from Vellum's PDF page clipboard right after the current selection.
+    public func pasteCopiedPages(at explicitIndex: Int? = nil) {
+        guard let doc = document else { return }
+        let pages = PDFPageClipboard.shared.makePagesForPaste()
+        guard !pages.isEmpty else {
+            showToast(AppSettings.shared.t("剪贴板中没有可粘贴的页面", "No copied pages in clipboard"))
+            return
+        }
+
+        let insertIdx: Int = {
+            if let explicitIndex { return max(0, min(doc.pageCount, explicitIndex)) }
+            if let last = selectedPageIndices.sorted().last { return min(doc.pageCount, last + 1) }
+            return doc.pageCount
+        }()
+
+        pushPageUndoSnapshot()
+        for (offset, page) in pages.enumerated() {
+            doc.insert(page, at: insertIdx + offset)
+        }
+        let pastedRange = Set(insertIdx..<(insertIdx + pages.count))
+        finishPageMutation(
+            newSelection: pastedRange,
+            toastZh: "已粘贴 \(pages.count) 页",
+            toastEn: "Pasted \(pages.count) page(s)"
+        )
+    }
+
+    /// Extracts selected pages into a brand-new standalone PDF via NSSavePanel.
+    public func extractSelectedPages() {
+        guard let doc = document else { return }
+        let targets = selectedPageIndices.sorted()
+        guard !targets.isEmpty, let extracted = PDFPageOperations.extractDocument(from: doc, indices: targets) else {
+            return
+        }
+        let s = AppSettings.shared
+        let baseName = fileURL?.deletingPathExtension().lastPathComponent ?? "Vellum"
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(baseName)-extracted.pdf"
+        panel.allowedContentTypes = [.pdf]
+        if panel.runModal() == .OK, let dest = panel.url {
+            if extracted.write(to: dest) {
+                showToast(s.t("已提取 \(targets.count) 页至 \(dest.lastPathComponent)", "Extracted \(targets.count) page(s) to \(dest.lastPathComponent)"))
+            } else {
+                showToast(s.t("提取失败", "Extract failed"))
+            }
+        }
+    }
+
+    /// Deletes all selected pages while preventing a 0-page invalid PDF.
+    public func deleteSelectedPages() {
+        guard let doc = document else { return }
+        let targets = selectedPageIndices.sorted()
+        guard !targets.isEmpty else { return }
+        let s = AppSettings.shared
+        if targets.count >= doc.pageCount {
+            showToast(s.t("至少需要保留 1 页，无法删除全部页面", "Cannot delete all pages — at least 1 page must remain"))
+            return
+        }
+
+        pushPageUndoSnapshot()
+        for idx in targets.reversed() {
+            doc.removePage(at: idx)
+        }
+        let nextSel = max(0, min(doc.pageCount - 1, targets.first ?? 0))
+        finishPageMutation(
+            newSelection: [nextSel],
+            toastZh: "已删除 \(targets.count) 页",
+            toastEn: "Deleted \(targets.count) page(s)"
+        )
+    }
+
+    /// Reorders dragged page(s) onto destination index.
+    public func movePages(draggedSourceIndex: Int, to destinationIndex: Int) {
+        guard let doc = document else { return }
+        let moving: [Int]
+        if selectedPageIndices.contains(draggedSourceIndex) {
+            moving = selectedPageIndices.sorted()
+        } else {
+            moving = [draggedSourceIndex]
+        }
+        guard !moving.isEmpty else { return }
+
+        pushPageUndoSnapshot()
+        let landed = PDFPageOperations.reorderPages(in: doc, selectedIndices: moving, to: destinationIndex)
+        finishPageMutation(
+            newSelection: Set(landed),
+            toastZh: "已调整 \(moving.count) 页顺序",
+            toastEn: "Reordered \(moving.count) page(s)"
+        )
+    }
+
+    /// Undoes the last page structure mutation (insert/append/rotate/paste/reorder/delete).
+    public func undoLastPageEdit() {
+        guard let snapshotData = pageUndoSnapshots.popLast(),
+              let restoredDoc = PDFDocument(data: snapshotData),
+              restoredDoc.pageCount > 0 else { return }
+        canUndoPageEdit = !pageUndoSnapshots.isEmpty
+        let snap = captureViewportSnapshot()
+        self.pendingRestorePosition = snap
+        self.document = restoredDoc
+        finishPageMutation(
+            newSelection: [max(0, min(restoredDoc.pageCount - 1, currentPageIndex))],
+            toastZh: "已撤销页面操作",
+            toastEn: "Page edit undone"
+        )
     }
 
     // MARK: - Pure Full Screen

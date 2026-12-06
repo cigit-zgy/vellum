@@ -45,12 +45,39 @@ struct SidebarView: View {
             switch state.sidebarTab {
             case .thumbnails:
                 if state.document != nil {
-                    NativeThumbnailView(
-                        pdfView: state.pdfView,
-                        reloadToken: state.reloadTriggerCount,
-                        attachToken: state.pdfViewAttachToken
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text(settings.t("共 \(state.pageCount) 页", "\(state.pageCount) pages"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    state.togglePageThumbnails()
+                                }
+                            } label: {
+                                Label(
+                                    state.showPageThumbnails
+                                        ? settings.t("返回阅读", "Reader")
+                                        : settings.t("管理页面", "Manage"),
+                                    systemImage: "square.grid.2x2"
+                                )
+                                .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+
+                        Divider()
+
+                        NativeThumbnailView(
+                            pdfView: state.pdfView,
+                            reloadToken: state.reloadTriggerCount,
+                            attachToken: state.pdfViewAttachToken
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 } else {
                     emptyHint(settings.t("打开 PDF 后显示页面缩略图", "Open a PDF to browse thumbnails"))
                 }

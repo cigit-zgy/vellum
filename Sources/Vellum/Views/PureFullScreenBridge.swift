@@ -89,8 +89,38 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                     guard let self, event.window === self.window else { return event }
+                    // Page Thumbnails native keyboard shortcuts (when not typing in a text field)
+                    if self.state.showPageThumbnails, !(self.window?.firstResponder is NSTextView) {
+                        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                        if flags == .command && chars == "a" {
+                            self.state.selectAllThumbnails()
+                            return nil
+                        }
+                        if flags == .command && chars == "c" && !self.state.selectedPageIndices.isEmpty {
+                            self.state.copySelectedPages()
+                            return nil
+                        }
+                        if flags == .command && chars == "v" && PDFPageClipboard.shared.hasPages {
+                            self.state.pasteCopiedPages()
+                            return nil
+                        }
+                        if (event.keyCode == 51 || event.keyCode == 117) && !self.state.selectedPageIndices.isEmpty {
+                            self.state.deleteSelectedPages()
+                            return nil
+                        }
+                    }
+
                     // Escape key (53)
                     if event.keyCode == 53 {
+                        if self.state.showPageThumbnails {
+                            if !self.state.selectedPageIndices.isEmpty {
+                                self.state.clearThumbnailSelection()
+                            } else {
+                                self.state.showPageThumbnails = false
+                            }
+                            return nil
+                        }
                         if self.state.selectionPopover != nil || self.state.editingAnnotation != nil {
                             self.state.dismissAnnotationPopovers()
                             return nil

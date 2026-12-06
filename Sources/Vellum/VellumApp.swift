@@ -215,14 +215,27 @@ struct VellumCommands: Commands {
         }
 
         CommandGroup(replacing: .undoRedo) {
-            Button(settings.t("撤销标注", "Undo Annotation")) {
-                active?.undoLastAnnotation()
+            Button(settings.t("撤销", "Undo")) {
+                guard let active else { return }
+                if active.showPageThumbnails && active.canUndoPageEdit {
+                    active.undoLastPageEdit()
+                } else if active.canUndoAnnotation {
+                    active.undoLastAnnotation()
+                } else if active.canUndoPageEdit {
+                    active.undoLastPageEdit()
+                }
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(!(active?.canUndoAnnotation ?? false))
+            .disabled(!((active?.canUndoAnnotation ?? false) || (active?.canUndoPageEdit ?? false)))
         }
 
         CommandMenu(settings.t("视图与阅读", "View & Reading")) {
+            Button(settings.t("页面缩略图管理（PDF Expert 网格）", "Page Thumbnails Manager")) {
+                active?.togglePageThumbnails()
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(active?.document == nil)
+
             Button(settings.t("完全全屏（无边纯净画布）", "Pure Full Screen (Zero Chrome)")) {
                 active?.togglePureFullScreen()
             }
@@ -314,6 +327,66 @@ struct VellumCommands: Commands {
                 active?.exportAnnotationsToMarkdownFile()
             }
             .disabled(active?.annotations.isEmpty ?? true)
+        }
+
+        CommandMenu(settings.t("页面", "Pages")) {
+            Button(settings.t("打开 / 关闭页面缩略图网格", "Toggle Page Thumbnails Grid")) {
+                active?.togglePageThumbnails()
+            }
+            .disabled(active?.document == nil)
+
+            Divider()
+
+            Button(settings.t("插入空白页", "Insert Blank Page")) {
+                active?.insertBlankPage()
+            }
+            .disabled(active?.document == nil)
+
+            Button(settings.t("追加 / 插入 PDF 文件…", "Append PDF File…")) {
+                active?.promptAppendPDFFile()
+            }
+            .disabled(active?.document == nil)
+
+            Divider()
+
+            Button(settings.t("顺时针旋转 90°", "Rotate Clockwise 90°")) {
+                active?.rotateSelectedPages(by: 90)
+            }
+            .disabled(active?.document == nil)
+
+            Button(settings.t("逆时针旋转 90°", "Rotate Counter-Clockwise 90°")) {
+                active?.rotateSelectedPages(by: -90)
+            }
+            .disabled(active?.document == nil)
+
+            Divider()
+
+            Button(settings.t("复制选中页面", "Copy Selected Pages")) {
+                active?.copySelectedPages()
+            }
+            .disabled(active?.selectedPageIndices.isEmpty ?? true)
+
+            Button(settings.t("粘贴页面", "Paste Pages")) {
+                active?.pasteCopiedPages()
+            }
+            .disabled(!PDFPageClipboard.shared.hasPages || active?.document == nil)
+
+            Button(settings.t("提取选中页面为新 PDF…", "Extract Selected Pages…")) {
+                active?.extractSelectedPages()
+            }
+            .disabled(active?.selectedPageIndices.isEmpty ?? true)
+
+            Divider()
+
+            Button(settings.t("全选所有页面", "Select All Pages")) {
+                active?.selectAllThumbnails()
+            }
+            .disabled(!(active?.showPageThumbnails ?? false))
+
+            Button(settings.t("删除选中页面", "Delete Selected Pages")) {
+                active?.deleteSelectedPages()
+            }
+            .disabled((active?.selectedPageIndices.isEmpty ?? true) || ((active?.selectedPageIndices.count ?? 0) >= (active?.pageCount ?? 0)))
         }
     }
 }

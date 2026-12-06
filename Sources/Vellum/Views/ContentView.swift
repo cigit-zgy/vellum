@@ -25,6 +25,14 @@ public struct ContentView: View {
                     if state.document != nil {
                         VellumPDFView(state: state)
                             .ignoresSafeArea(state.isPureFullScreen ? .all : .container, edges: state.isPureFullScreen ? .all : .bottom)
+                            .opacity(state.showPageThumbnails ? 0 : 1)
+                            .allowsHitTesting(!state.showPageThumbnails)
+
+                        if state.showPageThumbnails {
+                            PageThumbnailsView(state: state)
+                                .transition(.opacity)
+                                .zIndex(18)
+                        }
                     } else {
                         welcomeDropZone
                     }
@@ -123,6 +131,21 @@ public struct ContentView: View {
                     Label(settings.t("打开", "Open"), systemImage: "folder")
                 }
                 .help(settings.t("打开 PDF (⌘O)", "Open PDF (⌘O)"))
+
+                if state.document != nil {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            state.togglePageThumbnails()
+                        }
+                    } label: {
+                        Label(
+                            settings.t("页面缩略图", "Page Thumbnails"),
+                            systemImage: state.showPageThumbnails ? "square.grid.2x2.fill" : "square.grid.2x2"
+                        )
+                        .foregroundStyle(state.showPageThumbnails ? Color.accentColor : .primary)
+                    }
+                    .help(settings.t("页面缩略图管理：增删/排序/旋转/复制粘贴/提取 (⇧⌘T)", "Page Thumbnails Manager: Insert/Append/Reorder/Rotate/Paste/Extract/Delete (⇧⌘T)"))
+                }
             }
 
             ToolbarItemGroup(placement: .principal) {
