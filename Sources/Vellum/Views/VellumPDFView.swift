@@ -117,7 +117,7 @@ public struct VellumPDFView: NSViewRepresentable {
         if view.document !== state.document {
             let restore = state.pendingRestorePosition
             state.pendingRestorePosition = nil
-            context.coordinator.isRestoring = true
+            context.coordinator.beginRestore()
 
             NSAnimationContext.beginGrouping()
             NSAnimationContext.current.duration = 0
@@ -130,18 +130,26 @@ public struct VellumPDFView: NSViewRepresentable {
             }
             NSAnimationContext.endGrouping()
 
-            // Re-apply once layout finishes on the next runloop tick so PDFKit never snaps back to page 1
+            // Re-apply after initial SwiftUI/AppKit layout pass settles so PDFKit never snaps back to page 1
             let coordinator = context.coordinator
+            let generation = coordinator.restoreGeneration
             if let restore {
                 DispatchQueue.main.async {
+                    guard coordinator.restoreGeneration == generation else { return }
                     self.restoreViewport(restore, in: view)
                     self.syncMetrics(from: view)
-                    coordinator.isRestoring = false
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    guard coordinator.restoreGeneration == generation else { return }
+                    self.restoreViewport(restore, in: view)
+                    self.syncMetrics(from: view)
+                    coordinator.endRestore(generation: generation)
                 }
             } else {
-                DispatchQueue.main.async {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    guard coordinator.restoreGeneration == generation else { return }
                     self.syncMetrics(from: view)
-                    coordinator.isRestoring = false
+                    coordinator.endRestore(generation: generation)
                 }
             }
         }
@@ -153,6 +161,7 @@ public struct VellumPDFView: NSViewRepresentable {
         if !pos.autoScales, pos.scaleFactor > 0.05 {
             view.scaleFactor = CGFloat(pos.scaleFactor)
         }
+        view.layoutDocumentView()
         let safeIdx = max(0, min(doc.pageCount - 1, pos.pageIndex))
         guard let targetPage = doc.page(at: safeIdx) else { return }
         let pageBounds = targetPage.bounds(for: view.displayBox)
@@ -210,6 +219,18 @@ public struct VellumPDFView: NSViewRepresentable {
         private weak var pdfView: PDFView?
         nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
         var isRestoring: Bool = false
+        var restoreGeneration: Int = 0
+
+        func beginRestore() {
+            restoreGeneration += 1
+            isRestoring = true
+        }
+
+        func endRestore(generation: Int) {
+            if restoreGeneration == generation {
+                isRestoring = false
+            }
+        }
 
         init(state: ReaderState) {
             self.state = state

@@ -143,6 +143,14 @@ public final class ReaderState: ObservableObject {
     }
 
     public func openFile(_ url: URL) {
+        let canonicalNew = url.standardizedFileURL.resolvingSymlinksInPath().path
+        if let current = fileURL,
+           current.standardizedFileURL.resolvingSymlinksInPath().path == canonicalNew,
+           document != nil {
+            // Ignore duplicate open events (e.g. AppDelegate.open + SwiftUI onOpenURL firing together)
+            return
+        }
+
         // Save previous file's position before switching
         saveCurrentPosition(immediate: true)
 

@@ -36,9 +36,15 @@ struct VellumApp: App {
     @NSApplicationDelegateAdaptor(VellumAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup {
+        Window("Vellum", id: "main") {
             ContentView(state: appDelegate.sharedState)
+                .onOpenURL { url in
+                    if url.isFileURL && url.pathExtension.lowercased() == "pdf" {
+                        appDelegate.sharedState.openFile(url)
+                    }
+                }
         }
+        .handlesExternalEvents(matching: ["*"])
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {
