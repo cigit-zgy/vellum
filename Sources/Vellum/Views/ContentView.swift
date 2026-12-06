@@ -4,11 +4,13 @@ import UniformTypeIdentifiers
 
 public struct ContentView: View {
     @ObservedObject public var workspace: WorkspaceController
+    private let windowRequestID: UUID?
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.openSettings) private var openSettings
 
-    public init(workspace: WorkspaceController) {
+    public init(workspace: WorkspaceController, windowRequestID: UUID? = nil) {
         self.workspace = workspace
+        self.windowRequestID = windowRequestID
     }
 
     private var focusedState: ReaderState {
@@ -24,22 +26,21 @@ public struct ContentView: View {
 
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
-                    // Single pane OR Left + Right side-by-side Split View (tabs live in the unified top titlebar — zero duplicate bar!)
                     if let rightState = workspace.splitState {
                         HSplitView {
                             ReaderPaneView(
-                                state: workspace.activeLeftTab,
+                                state: workspace.primaryState,
                                 isPureFullScreen: workspace.isPureFullScreen,
                                 isFocusedPane: workspace.activePane == .left,
                                 onActivatePane: { workspace.activePane = .left },
-                                onOpenFilePanel: { openFilePanel(forSplit: false) },
+                                onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
                                 onCloseContactSheet: {
                                     withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                                        workspace.setContactSheetVisible(false, for: workspace.activeLeftTab)
+                                        workspace.setContactSheetVisible(false, for: workspace.primaryState)
                                     }
                                 }
                             )
-                            .id(workspace.activeLeftTab.windowID)
+                            .id(workspace.primaryState.windowID)
                             .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
 
                             VStack(spacing: 0) {
@@ -69,18 +70,18 @@ public struct ContentView: View {
                         }
                     } else {
                         ReaderPaneView(
-                            state: workspace.activeLeftTab,
+                            state: workspace.primaryState,
                             isPureFullScreen: workspace.isPureFullScreen,
                             isFocusedPane: true,
                             onActivatePane: { workspace.activePane = .left },
-                            onOpenFilePanel: { openFilePanel(forSplit: false) },
+                            onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
                             onCloseContactSheet: {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                                    workspace.setContactSheetVisible(false, for: workspace.activeLeftTab)
+                                    workspace.setContactSheetVisible(false, for: workspace.primaryState)
                                 }
                             }
                         )
-                        .id(workspace.activeLeftTab.windowID)
+                        .id(workspace.primaryState.windowID)
                     }
                 }
 
@@ -97,9 +98,9 @@ public struct ContentView: View {
             }
             .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(PureFullScreenBridge(workspace: workspace))
+        .background(PureFullScreenBridge(workspace: workspace, windowRequestID: windowRequestID))
         .toolbar(workspace.isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
-        .navigationTitle(workspace.tabs.count > 1 ? "" : windowTitle)
+        .navigationTitle(workspace.windowTitle)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 // 1:1 Apple Preview View / Hide Sidebar dropdown menu (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6)
@@ -171,12 +172,13 @@ public struct ContentView: View {
                 } label: {
                     Image(systemName: "sidebar.leading")
                 }
+                .accessibilityLabel(settings.t("边栏与视图切换", "Sidebar & View Options"))
                 .help(settings.t("边栏与视图切换", "Sidebar & View Options"))
 
                 // Preserved 6 core actions menu
                 Menu {
                     Button {
-                        openFilePanel(forSplit: false)
+                        WindowRouter.shared.promptOpenFiles()
                     } label: {
                         Label(settings.t("打开文件…", "Open File…"), systemImage: "folder")
                     }
@@ -189,16 +191,15 @@ public struct ContentView: View {
                     .disabled(focusedState.fileURL == nil)
 
                     Button {
-                        workspace.closeTab(workspace.activeTabID)
+                        WindowRouter.shared.closeWindow(for: workspace)
                     } label: {
                         Label(settings.t("关闭标签页", "Close Tab"), systemImage: "xmark.square")
                     }
-                    .disabled(focusedState.document == nil && workspace.tabs.count == 1)
 
                     Divider()
 
                     Button {
-                        workspace.toggleSplitView(referenceTab: workspace.activeLeftTab)
+                        workspace.toggleSplitView()
                     } label: {
                         Label(
                             workspace.isSplitViewActive
@@ -207,7 +208,7 @@ public struct ContentView: View {
                             systemImage: "rectangle.split.2x1"
                         )
                     }
-                    .disabled(focusedState.document == nil && !workspace.isSplitViewActive)
+                    .disabled(workspace.primaryState.document == nil && !workspace.isSplitViewActive)
 
                     Button {
                         workspace.promptOpenFileInSplitView()
@@ -229,15 +230,8 @@ public struct ContentView: View {
                     Image(systemName: "folder")
                 }
                 .menuIndicator(.hidden)
+                .accessibilityLabel(settings.t("文件与分屏菜单", "File & Split View Menu"))
                 .help(settings.t("文件与分屏菜单", "File & Split View Menu"))
-            }
-
-            // Unified titlebar tabs: when 2+ tabs are open, tabs replace the title directly in the single top bar
-            if !workspace.isPureFullScreen && workspace.tabs.count > 1 {
-                ToolbarItem(placement: .principal) {
-                    PreviewTabBar(workspace: workspace)
-                        .frame(minWidth: 360, idealWidth: 960, maxWidth: .infinity)
-                }
             }
         }
         .frame(minWidth: 780, minHeight: 540)
@@ -249,237 +243,6 @@ public struct ContentView: View {
             Label(title, systemImage: "checkmark")
         } else {
             Label(title, systemImage: icon)
-        }
-    }
-
-    private var windowTitle: String {
-        let base = focusedState.fileURL?.lastPathComponent ?? "Vellum"
-        return focusedState.hasUnsavedAnnotations ? "\(base) •" : base
-    }
-
-    private func openFilePanel(forSplit: Bool) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf]
-        panel.allowsMultipleSelection = !forSplit
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK {
-            let urls = panel.urls.filter { $0.pathExtension.lowercased() == "pdf" }
-            if forSplit, let first = urls.first {
-                workspace.openURLInSplitPane(first)
-            } else {
-                for url in urls {
-                    workspace.openURL(url)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Apple Preview-Style Equal-Width Tab Bar (13pt text, drag-reorder, drag-off to new window)
-
-private struct PreviewTabBar: View {
-    @ObservedObject var workspace: WorkspaceController
-    @ObservedObject private var settings = AppSettings.shared
-    @Environment(\.colorScheme) private var colorScheme
-
-    @State private var hoveredTabID: UUID? = nil
-    @State private var draggingTabID: UUID? = nil
-    @State private var dragTranslation: CGSize = .zero
-
-    private var isTearOffActive: Bool {
-        draggingTabID != nil && abs(dragTranslation.height) > 44 && workspace.tabs.count > 1
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let plusWidth: CGFloat = 30
-            let tabCount = max(1, workspace.tabs.count)
-            let singleTabWidth = max(80, (geo.size.width - plusWidth) / CGFloat(tabCount))
-
-            HStack(spacing: 0) {
-                ForEach(Array(workspace.tabs.enumerated()), id: \.element.windowID) { idx, tab in
-                    if idx > 0 {
-                        Rectangle()
-                            .fill(VellumPalette.hairlineBorder(colorScheme))
-                            .frame(width: 0.5)
-                            .padding(.vertical, 5)
-                    }
-                    previewTabCell(tab, index: idx, tabWidth: singleTabWidth)
-                }
-
-                Rectangle()
-                    .fill(VellumPalette.hairlineBorder(colorScheme))
-                    .frame(width: 0.5)
-                    .padding(.vertical, 5)
-
-                Button {
-                    workspace.openNewEmptyTab()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: plusWidth, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(settings.t("新建标签页 (⌘T)", "New Tab (⌘T)"))
-            }
-        }
-        .frame(height: 28)
-        .background(
-            Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045),
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.6)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(alignment: .bottom) {
-            if isTearOffActive {
-                Text(settings.t("松开即可分离为独立窗口", "Release to detach into a new window"))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .vellumGlassRounded(5)
-                    .offset(y: 34)
-                    .allowsHitTesting(false)
-            }
-        }
-        .zIndex(50)
-    }
-
-    private func previewTabCell(_ tab: ReaderState, index: Int, tabWidth: CGFloat) -> some View {
-        let isActive = tab.windowID == workspace.activeTabID
-        let isHovered = hoveredTabID == tab.windowID
-        let isDragging = draggingTabID == tab.windowID
-        let title = tab.fileURL?.lastPathComponent ?? settings.t("未命名", "Untitled")
-
-        return ZStack {
-            HStack {
-                Button {
-                    workspace.closeTab(tab.windowID)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 17, height: 17)
-                        .background(
-                            isHovered ? Color.primary.opacity(0.11) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .opacity(isHovered ? 1.0 : 0.0)
-                .padding(.leading, 9)
-                Spacer()
-            }
-
-            Text(tab.hasUnsavedAnnotations ? "\(title) •" : title)
-                .font(.system(size: 13, weight: isActive ? .medium : .regular))
-                .foregroundStyle(isActive ? .primary : .secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 32)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(isActive ? Color(nsColor: .windowBackgroundColor) : Color.clear)
-        .overlay(
-            RoundedRectangle(cornerRadius: isDragging && isTearOffActive ? 5 : 0, style: .continuous)
-                .strokeBorder(
-                    isDragging && isTearOffActive ? VellumPalette.accent(colorScheme) : Color.clear,
-                    lineWidth: 1.5
-                )
-        )
-        .offset(x: isDragging ? dragTranslation.width * 0.35 : 0, y: isDragging && isTearOffActive ? 6 : 0)
-        .opacity(isDragging && isTearOffActive ? 0.82 : 1.0)
-        .zIndex(isDragging ? 20 : 0)
-        .contentShape(Rectangle())
-        .onHover { inside in
-            hoveredTabID = inside ? tab.windowID : (hoveredTabID == tab.windowID ? nil : hoveredTabID)
-        }
-        .onTapGesture {
-            workspace.activeTabID = tab.windowID
-            workspace.activePane = .left
-        }
-        .gesture(
-            DragGesture(minimumDistance: 6)
-                .onChanged { value in
-                    if draggingTabID == nil {
-                        draggingTabID = tab.windowID
-                        workspace.activeTabID = tab.windowID
-                        workspace.activePane = .left
-                    }
-                    dragTranslation = value.translation
-
-                    if abs(value.translation.height) <= 44,
-                       let currentIdx = workspace.tabs.firstIndex(where: { $0.windowID == tab.windowID }) {
-                        let threshold = tabWidth * 0.55
-                        if value.translation.width > threshold && currentIdx < workspace.tabs.count - 1 {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                workspace.moveTab(id: tab.windowID, toIndex: currentIdx + 1)
-                            }
-                            dragTranslation.width = 0
-                        } else if value.translation.width < -threshold && currentIdx > 0 {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                workspace.moveTab(id: tab.windowID, toIndex: currentIdx - 1)
-                            }
-                            dragTranslation.width = 0
-                        }
-                    }
-                }
-                .onEnded { value in
-                    let shouldDetach = abs(value.translation.height) > 44 && workspace.tabs.count > 1
-                    let targetID = tab.windowID
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                        draggingTabID = nil
-                        dragTranslation = .zero
-                    }
-                    if shouldDetach {
-                        workspace.detachTabToNewWindow(targetID)
-                    }
-                }
-        )
-        .contextMenu {
-            Button {
-                workspace.showFileInFinder(tab.fileURL)
-            } label: {
-                Label(settings.t("在访达中显示", "Show File in Finder"), systemImage: "folder")
-            }
-            .disabled(tab.fileURL == nil)
-
-            Button {
-                workspace.closeTab(tab.windowID)
-            } label: {
-                Label(settings.t("关闭标签页", "Close Tab"), systemImage: "xmark.square")
-            }
-
-            if workspace.tabs.count > 1 {
-                Button {
-                    workspace.detachTabToNewWindow(tab.windowID)
-                } label: {
-                    Label(settings.t("移至独立窗口", "Move Tab to New Window"), systemImage: "macwindow.badge.plus")
-                }
-            }
-
-            Divider()
-
-            Button {
-                workspace.toggleSplitView(referenceTab: tab)
-            } label: {
-                Label(
-                    workspace.isSplitViewActive
-                        ? settings.t("关闭左右分屏对比", "Close Split View")
-                        : settings.t("左右分屏对比当前文档", "Split View (Compare Same PDF)"),
-                    systemImage: "rectangle.split.2x1"
-                )
-            }
-
-            Button {
-                workspace.promptOpenFileInSplitView()
-            } label: {
-                Label(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…"), systemImage: "doc.badge.plus")
-            }
         }
     }
 }
@@ -735,8 +498,8 @@ private struct ReaderPaneView: View {
             Text("Vellum")
                 .font(.system(size: 26, weight: .semibold))
             Text(settings.t(
-                "拖入任意文档，或按 ⌘O 打开\n划词即弹彩色标注 · 顶部菜单支持左右分屏对比 · ⇧⌘F 纯净全屏",
-                "Drop any PDF here or press ⌘O to open\nSelect text to annotate · Split View in top menu · ⇧⌘F Pure Full Screen"
+                "拖入任意文档，或按 ⌘O 打开\n划词即弹彩色标注 · 顶部菜单支持左右分屏对比 · ⌃⌘F 纯净全屏",
+                "Drop any PDF here or press ⌘O to open\nSelect text to annotate · Split View in top menu · ⌃⌘F Pure Full Screen"
             ))
             .font(.system(size: 13))
             .foregroundStyle(.secondary)

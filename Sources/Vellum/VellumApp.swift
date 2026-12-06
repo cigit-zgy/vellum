@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
-// MARK: - Window Focus, Multi-Tab Routing & Tab Tear-Off
+// MARK: - Reader Window Focus
 
 private struct ActiveWorkspaceKey: FocusedValueKey {
     typealias Value = WorkspaceController
@@ -12,98 +11,6 @@ extension FocusedValues {
     var activeWorkspace: WorkspaceController? {
         get { self[ActiveWorkspaceKey.self] }
         set { self[ActiveWorkspaceKey.self] = newValue }
-    }
-}
-
-@MainActor
-final class WindowRouter: ObservableObject {
-    static let shared = WindowRouter()
-
-    private struct WeakEntry {
-        weak var workspace: WorkspaceController?
-        weak var window: NSWindow?
-    }
-
-    private var entries: [WeakEntry] = []
-    private(set) weak var lastActiveWorkspace: WorkspaceController?
-    var pendingExternalURLs: [URL] = []
-    var pendingDetachedStates: [ReaderState] = []
-    var openNewReaderWindow: (() -> Void)?
-
-    func dequeueInitialDetachedState() -> ReaderState? {
-        guard !pendingDetachedStates.isEmpty else { return nil }
-        return pendingDetachedStates.removeFirst()
-    }
-
-    func openDetachedTab(_ state: ReaderState) {
-        pendingDetachedStates.append(state)
-        openNewReaderWindow?()
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func register(_ workspace: WorkspaceController) {
-        prune()
-        if !entries.contains(where: { $0.workspace === workspace }) {
-            entries.append(WeakEntry(workspace: workspace, window: nil))
-        }
-        lastActiveWorkspace = workspace
-        while !pendingExternalURLs.isEmpty {
-            let next = pendingExternalURLs.removeFirst()
-            workspace.openURL(next)
-        }
-    }
-
-    func unregister(_ workspace: WorkspaceController) {
-        workspace.cleanupAll()
-        entries.removeAll { $0.workspace == nil || $0.workspace === workspace }
-        if lastActiveWorkspace === workspace {
-            lastActiveWorkspace = entries.last?.workspace
-        }
-    }
-
-    func markActive(_ workspace: WorkspaceController, window: NSWindow) {
-        prune()
-        guard let idx = entries.firstIndex(where: { $0.workspace === workspace }) else { return }
-        entries[idx].window = window
-        lastActiveWorkspace = workspace
-    }
-
-    func routeExternalURL(_ url: URL) {
-        prune()
-        // Only route to a currently registered live workspace
-        if let target = registeredActiveWorkspace() {
-            target.openURL(url)
-            if let win = entries.first(where: { $0.workspace === target })?.window {
-                win.makeKeyAndOrderFront(nil)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        pendingExternalURLs.append(url)
-        openNewReaderWindow?()
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func saveAllPositionsImmediately() {
-        prune()
-        for entry in entries {
-            entry.workspace?.saveAllPositionsImmediately()
-        }
-    }
-
-    private func registeredActiveWorkspace() -> WorkspaceController? {
-        if let last = lastActiveWorkspace, entries.contains(where: { $0.workspace === last }) {
-            return last
-        }
-        return entries.last?.workspace
-    }
-
-    private func prune() {
-        entries.removeAll { $0.workspace == nil }
-        if let last = lastActiveWorkspace, !entries.contains(where: { $0.workspace === last }) {
-            lastActiveWorkspace = entries.last?.workspace
-        }
     }
 }
 
@@ -134,25 +41,17 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct ReaderWindowRoot: View {
-    @StateObject private var workspace: WorkspaceController
+    let requestID: UUID?
+    @StateObject private var workspace = WorkspaceController()
     @Environment(\.openWindow) private var openWindow
 
-    init() {
-        let detached = WindowRouter.shared.dequeueInitialDetachedState()
-        _workspace = StateObject(wrappedValue: WorkspaceController(initialState: detached))
-    }
-
     var body: some View {
-        ContentView(workspace: workspace)
+        ContentView(workspace: workspace, windowRequestID: requestID)
             .focusedSceneValue(\.activeWorkspace, workspace)
             .onAppear {
-                WindowRouter.shared.openNewReaderWindow = { [openWindow] in
-                    openWindow(id: "reader")
+                WindowRouter.shared.openReaderScene = { [openWindow] id in
+                    openWindow(id: "reader", value: id)
                 }
-                WindowRouter.shared.register(workspace)
-            }
-            .onDisappear {
-                WindowRouter.shared.unregister(workspace)
             }
             .onOpenURL { url in
                 if url.isFileURL && url.pathExtension.lowercased() == "pdf" {
@@ -168,8 +67,8 @@ struct VellumApp: App {
     @ObservedObject private var settings = AppSettings.shared
 
     var body: some Scene {
-        WindowGroup(id: "reader") {
-            ReaderWindowRoot()
+        WindowGroup(id: "reader", for: UUID.self) { $requestID in
+            ReaderWindowRoot(requestID: requestID)
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
         }
@@ -191,8 +90,6 @@ struct VellumCommands: Commands {
     @FocusedValue(\.activeWorkspace) private var focusedWorkspace
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var clipboard = PDFPageClipboard.shared
-    @Environment(\.openWindow) private var openWindow
-
     private var workspace: WorkspaceController? {
         focusedWorkspace ?? WindowRouter.shared.lastActiveWorkspace
     }
@@ -204,24 +101,17 @@ struct VellumCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button(settings.t("新建标签页", "New Tab")) {
-                workspace?.openNewEmptyTab()
+                WindowRouter.shared.openNewTab(from: workspace)
             }
             .keyboardShortcut("t", modifiers: .command)
 
             Button(settings.t("新建窗口", "New Window")) {
-                openWindow(id: "reader")
+                WindowRouter.shared.openNewWindow()
             }
             .keyboardShortcut("n", modifiers: .command)
 
             Button(settings.t("打开文件…", "Open File…")) {
-                let panel = NSOpenPanel()
-                panel.allowedContentTypes = [.pdf]
-                panel.allowsMultipleSelection = true
-                if panel.runModal() == .OK {
-                    for url in panel.urls where url.pathExtension.lowercased() == "pdf" {
-                        WindowRouter.shared.routeExternalURL(url)
-                    }
-                }
+                WindowRouter.shared.promptOpenFiles()
             }
             .keyboardShortcut("o", modifiers: .command)
 
@@ -233,8 +123,8 @@ struct VellumCommands: Commands {
             .disabled(active?.fileURL == nil)
 
             Button(settings.t("关闭当前标签页", "Close Tab")) {
-                if let ws = workspace {
-                    ws.closeTab(ws.activeTabID)
+                if let workspace {
+                    WindowRouter.shared.closeWindow(for: workspace)
                 }
             }
             .keyboardShortcut("w", modifiers: .command)
@@ -321,7 +211,7 @@ struct VellumCommands: Commands {
             Button(settings.t("完全全屏", "Pure Full Screen")) {
                 workspace?.togglePureFullScreen()
             }
-            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .keyboardShortcut("f", modifiers: [.command, .control])
             .disabled(active?.document == nil)
 
             Divider()

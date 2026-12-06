@@ -9,22 +9,17 @@ public enum WorkspacePane: Equatable {
 }
 
 /// Window-level coordinator owning:
-/// - Document tabs (reorderable + tear-off preserving exact viewport)
+/// - One primary reader and an optional comparison pane per native window
 /// - Side-by-side Split View (same PDF or two different PDFs)
 /// - Single source of truth for window-level `showSidebar`, `isPureFullScreen`, and `showFullScreenHoverBar`
-/// - Live subscription forwarding focused pane changes so window title/menus stay 100% reactive.
+/// - Pane changes forwarded to the window chrome and commands.
 @MainActor
 public final class WorkspaceController: ObservableObject {
-    @Published public var tabs: [ReaderState]
-    @Published public var activeTabID: UUID {
-        didSet { rebindFocusedStateObserver() }
+    @Published public private(set) var primaryState = ReaderState()
+    @Published public private(set) var splitState: ReaderState? {
+        didSet { observeSplitState() }
     }
-    @Published public var splitState: ReaderState? = nil {
-        didSet { rebindFocusedStateObserver() }
-    }
-    @Published public var activePane: WorkspacePane = .left {
-        didSet { rebindFocusedStateObserver() }
-    }
+    @Published public var activePane: WorkspacePane = .left
 
     // Window-level display chrome (single source of truth across tabs & Split View)
     @Published public var showSidebar: Bool = true
@@ -33,32 +28,37 @@ public final class WorkspaceController: ObservableObject {
 
     private var sidebarBeforePureFullScreen: Bool = true
     private var sidebarBeforeContactSheet: Bool = true
-    private var focusedObserver: AnyCancellable?
+    private var primaryObserver: AnyCancellable?
+    private var splitObserver: AnyCancellable?
 
-    public init(initialState: ReaderState? = nil) {
-        let initial = initialState ?? ReaderState()
-        self.tabs = [initial]
-        self.activeTabID = initial.windowID
-        rebindFocusedStateObserver()
-    }
-
-    public var activeLeftTab: ReaderState {
-        tabs.first(where: { $0.windowID == activeTabID }) ?? tabs[0]
+    public init() {
+        observePrimaryState()
     }
 
     public var focusedState: ReaderState {
         if activePane == .right, let splitState {
             return splitState
         }
-        return activeLeftTab
+        return primaryState
     }
 
     public var isSplitViewActive: Bool {
         splitState != nil
     }
 
-    private func rebindFocusedStateObserver() {
-        focusedObserver = focusedState.objectWillChange.sink { [weak self] _ in
+    var windowTitle: String {
+        let title = primaryState.fileURL?.lastPathComponent ?? "Vellum"
+        return primaryState.hasUnsavedAnnotations ? "\(title) •" : title
+    }
+
+    private func observePrimaryState() {
+        primaryObserver = primaryState.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
+
+    private func observeSplitState() {
+        splitObserver = splitState?.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
     }
@@ -124,95 +124,18 @@ public final class WorkspaceController: ObservableObject {
         }
     }
 
-    // MARK: - Tabs & Tear-Off Window
-
-    public func openURL(_ url: URL) {
-        let canonical = url.standardizedFileURL.resolvingSymlinksInPath().path
-
-        if let existing = tabs.first(where: { $0.canonicalFilePath == canonical }) {
-            activeTabID = existing.windowID
-            activePane = .left
-            return
-        }
-
-        if activeLeftTab.document == nil {
-            activeLeftTab.openFile(url)
-            activePane = .left
-            return
-        }
-
-        let newTab = ReaderState(initialURL: url)
-        tabs.append(newTab)
-        activeTabID = newTab.windowID
-        activePane = .left
-    }
-
-    public func openNewEmptyTab() {
-        let newTab = ReaderState()
-        tabs.append(newTab)
-        activeTabID = newTab.windowID
-        activePane = .left
-    }
-
-    public func closeTab(_ id: UUID) {
-        guard let idx = tabs.firstIndex(where: { $0.windowID == id }) else { return }
-        guard tabs[idx].confirmDiscardOrSaveIfDirty() else { return }
-        tabs[idx].cleanup()
-
-        if tabs.count == 1 {
-            let fresh = ReaderState()
-            tabs = [fresh]
-            activeTabID = fresh.windowID
-            activePane = .left
-            return
-        }
-
-        tabs.remove(at: idx)
-        if activeTabID == id {
-            let nextIdx = max(0, min(tabs.count - 1, idx - 1))
-            activeTabID = tabs[nextIdx].windowID
-        }
-    }
-
-    public func moveTab(id: UUID, toIndex targetIndex: Int) {
-        guard let fromIndex = tabs.firstIndex(where: { $0.windowID == id }) else { return }
-        let clamped = max(0, min(tabs.count - 1, targetIndex))
-        guard fromIndex != clamped else { return }
-        let tab = tabs.remove(at: fromIndex)
-        tabs.insert(tab, at: clamped)
-    }
-
-    /// Captures exact viewport snapshot BEFORE detaching so the new window restores the exact page & zoom.
-    public func detachTabToNewWindow(_ id: UUID) {
-        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.windowID == id }) else { return }
-        let detached = tabs[idx]
-        if let snap = detached.captureViewportSnapshot() {
-            detached.pendingRestorePosition = snap
-            detached.saveCurrentPosition(immediate: true)
-        }
-        tabs.remove(at: idx)
-        if activeTabID == id {
-            let nextIdx = max(0, min(tabs.count - 1, idx - 1))
-            activeTabID = tabs[nextIdx].windowID
-        }
-        WindowRouter.shared.openDetachedTab(detached)
+    func confirmClose() -> Bool {
+        primaryState.confirmDiscardOrSaveIfDirty(clearDirtyOnDiscard: false)
+            && (splitState?.confirmDiscardOrSaveIfDirty(clearDirtyOnDiscard: false) ?? true)
     }
 
     // MARK: - Split View
 
-    public func toggleSplitView(referenceTab: ReaderState? = nil) {
-        if let existing = splitState {
-            guard existing.confirmDiscardOrSaveIfDirty() else { return }
-            existing.cleanup()
-            splitState = nil
-            activePane = .left
-        } else {
-            let source = referenceTab ?? activeLeftTab
-            let right = ReaderState()
-            if let url = source.fileURL {
-                right.openFile(url)
-            }
-            splitState = right
+    public func toggleSplitView() {
+        if splitState != nil {
+            closeSplitView()
+        } else if let url = primaryState.fileURL {
+            splitState = ReaderState(initialURL: url)
             activePane = .right
         }
     }
@@ -235,14 +158,13 @@ public final class WorkspaceController: ObservableObject {
     }
 
     public func swapSplitPanes() {
-        guard let right = splitState,
-              let idx = tabs.firstIndex(where: { $0.windowID == activeTabID }) else { return }
-        let left = tabs[idx]
-        // Preserve both panes' viewports across swap
+        guard let right = splitState else { return }
+        let left = primaryState
+        // Preserve both panes' viewports across the swap.
         if let leftSnap = left.captureViewportSnapshot() { left.pendingRestorePosition = leftSnap }
         if let rightSnap = right.captureViewportSnapshot() { right.pendingRestorePosition = rightSnap }
-        tabs[idx] = right
-        activeTabID = right.windowID
+        primaryState = right
+        observePrimaryState()
         splitState = left
     }
 
@@ -261,24 +183,26 @@ public final class WorkspaceController: ObservableObject {
         }
     }
 
-    /// Saves inactive tabs/panes first and focused pane LAST so the most recently interacted pane wins
-    /// when both Split View panes view the same canonical file.
+    /// Save the focused pane last when both panes show the same PDF.
     public func saveAllPositionsImmediately() {
-        let focused = focusedState
-        for tab in tabs where tab !== focused {
-            tab.saveCurrentPosition(immediate: true)
+        switch activePane {
+        case .left:
+            splitState?.saveCurrentPosition(immediate: true)
+            primaryState.saveCurrentPosition(immediate: true)
+        case .right:
+            primaryState.saveCurrentPosition(immediate: true)
+            splitState?.saveCurrentPosition(immediate: true)
         }
-        if let right = splitState, right !== focused {
-            right.saveCurrentPosition(immediate: true)
-        }
-        focused.saveCurrentPosition(immediate: true)
     }
 
     public func cleanupAll() {
-        saveAllPositionsImmediately()
-        for tab in tabs {
-            tab.cleanup()
+        switch activePane {
+        case .left:
+            splitState?.cleanup()
+            primaryState.cleanup()
+        case .right:
+            primaryState.cleanup()
+            splitState?.cleanup()
         }
-        splitState?.cleanup()
     }
 }

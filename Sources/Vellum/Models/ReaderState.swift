@@ -245,6 +245,7 @@ public final class ReaderState: ObservableObject {
 
     public func cleanup() {
         saveCurrentPosition(immediate: true)
+        watcherGeneration += 1
         watcher?.stop()
         watcher = nil
         SharedDocumentSync.shared.unregister(self)
@@ -257,7 +258,7 @@ public final class ReaderState: ObservableObject {
 
     /// Prompts user before discarding dirty unsaved edits when auto-save is off or a previous save failed.
     /// Returns `true` if safe to proceed (either clean, saved, or user chose Discard), `false` if cancelled.
-    public func confirmDiscardOrSaveIfDirty() -> Bool {
+    public func confirmDiscardOrSaveIfDirty(clearDirtyOnDiscard: Bool = true) -> Bool {
         guard hasUnsavedAnnotations, document != nil else { return true }
         if AppSettings.shared.autoSaveAnnotations {
             if saveAnnotationsToPDF(silent: true) {
@@ -280,7 +281,9 @@ public final class ReaderState: ObservableObject {
         case .alertFirstButtonReturn:
             return saveAnnotationsToPDF(silent: false)
         case .alertSecondButtonReturn:
-            hasUnsavedAnnotations = false
+            if clearDirtyOnDiscard {
+                hasUnsavedAnnotations = false
+            }
             return true
         default:
             return false
