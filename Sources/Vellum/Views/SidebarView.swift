@@ -96,6 +96,19 @@ private struct SidebarThumbnailCell: View {
     }
 }
 
+/// Native macOS translucent sidebar vibrancy backdrop matching Apple Preview's sidebar material.
+struct SidebarVibrancyBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
 /// 1:1 Apple Preview native translucent sidebar — no redundant in-sidebar tab bar;
 /// supports physical page thumbnails with Preview drag-reorder, dynamically localized Outline, and Notes.
 struct SidebarView: View {
@@ -214,7 +227,8 @@ struct SidebarView: View {
                 annotationsTab
             }
         }
-        .navigationSplitViewColumnWidth(min: 185, ideal: 215, max: 320)
+        .frame(minWidth: 185, idealWidth: 215, maxWidth: 320, maxHeight: .infinity)
+        .background(SidebarVibrancyBackground().ignoresSafeArea())
     }
 
     private var annotationsTab: some View {

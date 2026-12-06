@@ -16,12 +16,12 @@ public struct ContentView: View {
     }
 
     public var body: some View {
-        NavigationSplitView(columnVisibility: Binding(
-            get: { (workspace.showSidebar && !workspace.isPureFullScreen) ? .all : .detailOnly },
-            set: { if !workspace.isPureFullScreen { workspace.showSidebar = ($0 != .detailOnly) } }
-        )) {
-            SidebarView(state: focusedState)
-        } detail: {
+        HSplitView {
+            if workspace.showSidebar && !workspace.isPureFullScreen {
+                SidebarView(state: focusedState)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
                     // Authentic macOS Preview-style equal-width tab bar (13pt text, drag-reorder & tear-off)
@@ -100,9 +100,9 @@ public struct ContentView: View {
                     .zIndex(50)
                 }
             }
+            .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(PureFullScreenBridge(workspace: workspace))
-        .toolbar(removing: .sidebarToggle)
         .toolbar(workspace.isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
         .navigationTitle(windowTitle)
         .toolbar {
