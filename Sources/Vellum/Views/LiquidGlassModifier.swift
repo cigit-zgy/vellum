@@ -1,41 +1,37 @@
+import AppKit
 import SwiftUI
 
-/// T3 Code (Claude × Dracula) inspired surface & accent palette, adapting cleanly to Light and Dark modes.
+/// 1:1 native macOS Apple Preview color & surface tokens adapting cleanly to Light and Dark modes.
 public enum VellumPalette {
     public static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.851, green: 0.467, blue: 0.341) // #D97757
-            : Color(red: 0.761, green: 0.380, blue: 0.247) // #C2613F
+        Color.accentColor
     }
 
     public static func sidebarBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.122, green: 0.118, blue: 0.114) // #1F1E1D
-            : Color(red: 0.961, green: 0.957, blue: 0.945)
+            ? Color(nsColor: .windowBackgroundColor).opacity(0.65)
+            : Color(nsColor: .controlBackgroundColor)
     }
 
+    /// Exact Apple Preview PDF canvas backdrop (#323232 dark / #E5E5E5 light).
     public static func canvasBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.149, green: 0.149, blue: 0.141) // #262624
-            : Color(red: 0.984, green: 0.980, blue: 0.973)
+            ? Color(red: 0.196, green: 0.196, blue: 0.196)
+            : Color(red: 0.898, green: 0.898, blue: 0.898)
     }
 
     public static func controlSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.188, green: 0.188, blue: 0.180) // #30302E
-            : Color(red: 0.925, green: 0.918, blue: 0.902)
+        Color(nsColor: .controlBackgroundColor)
     }
 
     public static func hairlineBorder(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.227, green: 0.224, blue: 0.208) // #3A3935
-            : Color.black.opacity(0.09)
+        Color(nsColor: .separatorColor)
     }
 }
 
-/// Configurable Liquid Glass / Frosted Glass surface modifier:
+/// Configurable native macOS Liquid Glass / Frosted Glass surface modifier:
 /// - Toggleable on/off in Preferences (`enableLiquidGlass`)
-/// - Continuous tint/frost intensity slider (`glassTintOpacity`: 15% macOS Clear Glass -> 95% dense frosted mask)
+/// - Continuous tint/frost intensity slider (`glassTintOpacity`: 15% macOS Clear Glass -> 95% frosted mask)
 public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -51,9 +47,9 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
 
     private var adaptiveSurfaceColor: Color {
         if colorScheme == .dark {
-            return Color(red: 0.180, green: 0.180, blue: 0.173).opacity(tintOpacity)
+            return Color(red: 0.175, green: 0.175, blue: 0.178).opacity(tintOpacity)
         } else {
-            return Color(red: 0.978, green: 0.975, blue: 0.967).opacity(tintOpacity)
+            return Color(red: 0.975, green: 0.975, blue: 0.980).opacity(tintOpacity)
         }
     }
 
@@ -72,18 +68,17 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
                             shape.fill(adaptiveSurfaceColor)
                         }
                     }
-                    .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
+                    .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.6))
                     .glassEffect(glassBase, in: shape)
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.15), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14), radius: 12, y: 4)
             } else {
                 frostedFallback(content)
             }
         } else {
-            // Liquid Glass OFF: clean opaque Claude/macOS panel with hairline border
             content
                 .background(adaptiveSurfaceColor, in: shape)
-                .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.8))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.38 : 0.14), radius: 10, y: 4)
+                .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.13), radius: 10, y: 4)
         }
     }
 
@@ -96,8 +91,8 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
                     shape.fill(adaptiveSurfaceColor)
                 }
             }
-            .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.8))
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.40 : 0.16), radius: 12, y: 4)
+            .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.15), radius: 12, y: 4)
     }
 }
 

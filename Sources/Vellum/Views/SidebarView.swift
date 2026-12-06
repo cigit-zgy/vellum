@@ -2,15 +2,14 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-/// Async thumbnail card displaying physical 1-based page numbers (always 1, 2, 3...)
-/// rather than embedded journal page labels (like 318, 319...).
+/// Async thumbnail card matching Apple Preview's sidebar thumbnail style,
+/// always displaying physical 1-based page numbers (1, 2, 3...).
 private struct SidebarThumbnailCell: View {
     let doc: PDFDocument
     let page: PDFPage
     let pageIndex: Int
     let mutationToken: Int
     let isCurrent: Bool
-    let accentColor: Color
 
     @State private var image: NSImage? = nil
 
@@ -22,32 +21,32 @@ private struct SidebarThumbnailCell: View {
                         .resizable()
                         .scaledToFit()
                 } else {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
                         .fill(Color.primary.opacity(0.06))
                         .aspectRatio(0.72, contentMode: .fit)
                 }
             }
-            .frame(maxWidth: 136, maxHeight: 192)
+            .frame(maxWidth: 132, maxHeight: 186)
             .background(Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
                     .strokeBorder(
-                        isCurrent ? accentColor : Color.primary.opacity(0.14),
-                        lineWidth: isCurrent ? 2.2 : 0.7
+                        isCurrent ? Color.accentColor : Color.black.opacity(0.14),
+                        lineWidth: isCurrent ? 2.5 : 0.6
                     )
             )
-            .shadow(color: .black.opacity(isCurrent ? 0.24 : 0.12), radius: isCurrent ? 6 : 3, y: 2)
+            .shadow(color: .black.opacity(isCurrent ? 0.22 : 0.12), radius: isCurrent ? 5 : 2.5, y: 1.5)
 
             // Physical 1-based page number (always starts from 1)
             Text("\(pageIndex + 1)")
                 .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
                 .foregroundStyle(isCurrent ? Color.white : .secondary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 2)
+                .padding(.vertical, 1.5)
                 .background(
-                    isCurrent ? accentColor : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    isCurrent ? Color.accentColor : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                 )
         }
         .padding(.vertical, 4)
@@ -59,45 +58,20 @@ private struct SidebarThumbnailCell: View {
                 docID: ObjectIdentifier(doc),
                 mutationToken: mutationToken,
                 index: pageIndex,
-                pixelWidth: 140
+                pixelWidth: 136
             )
         }
     }
 }
 
+/// 1:1 Apple Preview native translucent sidebar — no redundant in-sidebar tab bar;
+/// mode switching lives in the Preview top-left Sidebar dropdown (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6).
 struct SidebarView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Minimal 3-icon switcher (Pages / Outline / Notes) — T3 Code Claude chrome
-            HStack(spacing: 4) {
-                ForEach(SidebarTab.allCases) { tab in
-                    Button {
-                        state.sidebarTab = tab
-                    } label: {
-                        Image(systemName: iconName(for: tab))
-                            .font(.system(size: 13.5, weight: state.sidebarTab == tab ? .semibold : .regular))
-                            .frame(maxWidth: .infinity, minHeight: 28)
-                            .background(
-                                state.sidebarTab == tab ? VellumPalette.controlSurface(colorScheme) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            )
-                            .foregroundStyle(state.sidebarTab == tab ? VellumPalette.accent(colorScheme) : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(tab.label(english: settings.isEnglish))
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-
-            Rectangle()
-                .fill(VellumPalette.hairlineBorder(colorScheme))
-                .frame(height: 0.5)
-
+        Group {
             switch state.sidebarTab {
             case .thumbnails:
                 if let doc = state.document, doc.pageCount > 0 {
@@ -111,8 +85,7 @@ struct SidebarView: View {
                                             page: page,
                                             pageIndex: idx,
                                             mutationToken: state.pageMutationToken,
-                                            isCurrent: state.currentPageIndex == idx,
-                                            accentColor: VellumPalette.accent(colorScheme)
+                                            isCurrent: state.currentPageIndex == idx
                                         )
                                         .id(idx)
                                         .onTapGesture {
@@ -136,7 +109,7 @@ struct SidebarView: View {
 
             case .outline:
                 if state.outlineNodes.isEmpty {
-                    emptyHint(settings.t("该文档没有内置目录", "No table of contents"))
+                    emptyHint(settings.t("该文档没有内置目录", "No Table of Contents"))
                 } else {
                     List(state.outlineNodes, children: \.children) { node in
                         Button {
@@ -166,15 +139,7 @@ struct SidebarView: View {
                 annotationsTab
             }
         }
-        .frame(minWidth: 200, idealWidth: 230, maxWidth: 320)
-    }
-
-    private func iconName(for tab: SidebarTab) -> String {
-        switch tab {
-        case .thumbnails: return "square.grid.2x2"
-        case .outline: return "list.bullet.indent"
-        case .annotations: return "highlighter"
-        }
+        .navigationSplitViewColumnWidth(min: 185, ideal: 215, max: 320)
     }
 
     private var annotationsTab: some View {
@@ -209,7 +174,7 @@ struct SidebarView: View {
             if state.filteredAnnotations.isEmpty {
                 emptyHint(settings.t(
                     "划词选中文字即可添加标注",
-                    "Select text to annotate"
+                    "Select text to highlight or annotate"
                 ))
             } else {
                 List(state.filteredAnnotations) { item in

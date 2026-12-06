@@ -61,12 +61,12 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let effectiveAlpha = enableGlass ? max(0.15, min(0.95, tintOpacity)) : 0.96
         if isDark {
-            tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.180, green: 0.180, blue: 0.173, alpha: effectiveAlpha).cgColor
-            layer?.borderColor = NSColor(srgbRed: 0.227, green: 0.224, blue: 0.208, alpha: 0.9).cgColor
-            label.textColor = NSColor(srgbRed: 0.945, green: 0.937, blue: 0.910, alpha: 1.0)
+            tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.175, green: 0.175, blue: 0.178, alpha: effectiveAlpha).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            label.textColor = NSColor.labelColor
         } else {
-            tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.978, green: 0.975, blue: 0.967, alpha: effectiveAlpha).cgColor
-            layer?.borderColor = NSColor.black.withAlphaComponent(0.11).cgColor
+            tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.975, green: 0.975, blue: 0.980, alpha: effectiveAlpha).cgColor
+            layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
             label.textColor = NSColor.labelColor
         }
     }
@@ -322,6 +322,7 @@ private struct AppearanceCacheKey: Equatable {
     let contrast: Double
     let pureFullScreen: Bool
     let fullScreenBG: FullScreenBackgroundStyle
+    let isDarkChrome: Bool
 }
 
 private struct HUDStyleKey: Equatable {
@@ -333,6 +334,7 @@ private struct HUDStyleKey: Equatable {
 public struct VellumPDFView: NSViewRepresentable {
     @ObservedObject public var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(state: ReaderState) {
         self.state = state
@@ -346,7 +348,8 @@ public struct VellumPDFView: NSViewRepresentable {
         let view = InteractivePDFView()
         view.autoScales = true
         view.displaysPageBreaks = true
-        view.pageBreakMargins = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        view.pageShadowsEnabled = true
+        view.pageBreakMargins = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         view.displayMode = state.displayLayout.pdfDisplayMode
         view.interpolationQuality = .high
         view.wantsLayer = true
@@ -516,23 +519,29 @@ public struct VellumPDFView: NSViewRepresentable {
     }
 
     private func applyAppearanceIfNeeded(to view: PDFView, coordinator: Coordinator) {
+        let isDarkChrome = (colorScheme == .dark)
         let key = AppearanceCacheKey(
             mode: state.appearance,
             warmth: settings.warmthIntensity,
             contrast: settings.darkContrast,
             pureFullScreen: state.isPureFullScreen,
-            fullScreenBG: settings.fullScreenBackground
+            fullScreenBG: settings.fullScreenBackground,
+            isDarkChrome: isDarkChrome
         )
         guard coordinator.lastAppearanceKey != key else { return }
         coordinator.lastAppearanceKey = key
 
         let warmth = max(0.3, min(1.3, settings.warmthIntensity))
         let contrast = max(0.75, min(1.05, settings.darkContrast))
+        // Exact Apple Preview PDF canvas backdrop (#323232 dark / #E5E5E5 light)
+        let previewCanvas = isDarkChrome
+            ? NSColor(srgbRed: 0.196, green: 0.196, blue: 0.196, alpha: 1.0)
+            : NSColor(srgbRed: 0.898, green: 0.898, blue: 0.898, alpha: 1.0)
 
         switch state.appearance {
         case .original:
             view.contentFilters = []
-            view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.149, green: 0.149, blue: 0.141, alpha: 1.0), inverted: false)
+            view.backgroundColor = canvasBackground(defaultColor: previewCanvas, inverted: false)
         case .vellum:
             let rGain = 1.0 - (0.035 * warmth)
             let gGain = 1.0 - (0.067 * warmth)
@@ -543,7 +552,7 @@ public struct VellumPDFView: NSViewRepresentable {
             warm?.setValue(CIVector(x: 0, y: 0, z: bGain, w: 0), forKey: "inputBVector")
             warm?.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
             view.contentFilters = warm.map { [$0] } ?? []
-            view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.17, green: 0.16, blue: 0.14, alpha: 1.0), inverted: false)
+            view.backgroundColor = canvasBackground(defaultColor: previewCanvas, inverted: false)
         case .dark:
             let invert = CIFilter(name: "CIColorInvert")
             let hue = CIFilter(name: "CIHueAdjust")

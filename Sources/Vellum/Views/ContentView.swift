@@ -72,10 +72,90 @@ public struct ContentView: View {
             }
         }
         .background(PureFullScreenBridge(workspace: workspace))
+        .toolbar(removing: .sidebarToggle)
         .toolbar(isPureFullScreen ? .hidden : .visible, for: .windowToolbar)
         .navigationTitle(windowTitle)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
+                // 1:1 Apple Preview View / Hide Sidebar dropdown menu (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6)
+                Menu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            workspace.activeLeftTab.showSidebar = false
+                            focusedState.showPageThumbnails = false
+                        }
+                    } label: {
+                        previewMenuItem(
+                            title: settings.t("隐藏边栏", "Hide Sidebar"),
+                            icon: "sidebar.leading",
+                            selected: !workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            focusedState.showPageThumbnails = false
+                            workspace.activeLeftTab.showSidebar = true
+                            focusedState.sidebarTab = .thumbnails
+                        }
+                    } label: {
+                        previewMenuItem(
+                            title: settings.t("缩略图", "Thumbnails"),
+                            icon: "rectangle.grid.1x2",
+                            selected: workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .thumbnails
+                        )
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            focusedState.showPageThumbnails = false
+                            workspace.activeLeftTab.showSidebar = true
+                            focusedState.sidebarTab = .outline
+                        }
+                    } label: {
+                        previewMenuItem(
+                            title: settings.t("目录", "Table of Contents"),
+                            icon: "list.bullet.indent",
+                            selected: workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .outline
+                        )
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            focusedState.showPageThumbnails = false
+                            workspace.activeLeftTab.showSidebar = true
+                            focusedState.sidebarTab = .annotations
+                        }
+                    } label: {
+                        previewMenuItem(
+                            title: settings.t("高亮与笔记", "Highlights and Notes"),
+                            icon: "highlighter",
+                            selected: workspace.activeLeftTab.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .annotations
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                            focusedState.showPageThumbnails = true
+                        }
+                    } label: {
+                        previewMenuItem(
+                            title: settings.t("缩略图网格", "Contact Sheet"),
+                            icon: "square.grid.2x2",
+                            selected: focusedState.showPageThumbnails
+                        )
+                    }
+                    .disabled(focusedState.document == nil)
+                } label: {
+                    Image(systemName: "sidebar.leading")
+                }
+                .help(settings.t("边栏与视图切换", "Sidebar & View Options"))
+
+                // Preserved 6 core actions menu (Open / Show in Finder / Close Tab / Split View / Open Another / Page Thumbnails)
                 Menu {
                     Button {
                         openFilePanel(forSplit: false)
@@ -135,6 +215,15 @@ public struct ContentView: View {
             }
         }
         .frame(minWidth: 780, minHeight: 540)
+    }
+
+    @ViewBuilder
+    private func previewMenuItem(title: String, icon: String, selected: Bool) -> some View {
+        if selected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Label(title, systemImage: icon)
+        }
     }
 
     private var windowTitle: String {

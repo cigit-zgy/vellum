@@ -161,7 +161,6 @@ struct VellumApp: App {
             ReaderWindowRoot()
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
-                .tint(Color(red: 0.851, green: 0.467, blue: 0.341))
         }
         .handlesExternalEvents(matching: ["vellum-open"])
         .windowToolbarStyle(.unified)
@@ -173,7 +172,6 @@ struct VellumApp: App {
             PreferencesView()
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
-                .tint(Color(red: 0.851, green: 0.467, blue: 0.341))
         }
     }
 }
@@ -260,14 +258,52 @@ struct VellumCommands: Commands {
             .disabled(!((active?.canUndoAnnotation ?? false) || (active?.canUndoPageEdit ?? false)))
         }
 
-        CommandMenu(settings.t("阅读", "Reading")) {
-            Button(settings.t("页面缩略图管理", "Page Thumbnails")) {
+        CommandGroup(replacing: .sidebar) {
+            // 1:1 Apple Preview View / Sidebar menu shortcuts (⌥⌘1 / ⌥⌘2 / ⌥⌘3 / ⌥⌘4 / ⌥⌘6)
+            Button(settings.t("隐藏边栏", "Hide Sidebar")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    workspace?.activeLeftTab.showSidebar = false
+                    active?.showPageThumbnails = false
+                }
+            }
+            .keyboardShortcut("1", modifiers: [.command, .option])
+
+            Button(settings.t("缩略图", "Thumbnails")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    active?.showPageThumbnails = false
+                    workspace?.activeLeftTab.showSidebar = true
+                    active?.sidebarTab = .thumbnails
+                }
+            }
+            .keyboardShortcut("2", modifiers: [.command, .option])
+
+            Button(settings.t("目录", "Table of Contents")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    active?.showPageThumbnails = false
+                    workspace?.activeLeftTab.showSidebar = true
+                    active?.sidebarTab = .outline
+                }
+            }
+            .keyboardShortcut("3", modifiers: [.command, .option])
+
+            Button(settings.t("高亮与笔记", "Highlights and Notes")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    active?.showPageThumbnails = false
+                    workspace?.activeLeftTab.showSidebar = true
+                    active?.sidebarTab = .annotations
+                }
+            }
+            .keyboardShortcut("4", modifiers: [.command, .option])
+
+            Button(settings.t("缩略图网格", "Contact Sheet")) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
                     active?.togglePageThumbnails()
                 }
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .keyboardShortcut("6", modifiers: [.command, .option])
             .disabled(active?.document == nil)
+
+            Divider()
 
             Button(
                 (workspace?.isSplitViewActive ?? false)
@@ -285,16 +321,11 @@ struct VellumCommands: Commands {
 
             Divider()
 
-            Button(settings.t("完全全屏（无边纯净画布）", "Pure Full Screen")) {
+            Button(settings.t("完全全屏", "Pure Full Screen")) {
                 workspace?.activeLeftTab.togglePureFullScreen()
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
             .disabled(active?.document == nil)
-
-            Button(settings.t("显示或隐藏侧边栏", "Toggle Sidebar")) {
-                workspace?.activeLeftTab.showSidebar.toggle()
-            }
-            .keyboardShortcut("s", modifiers: [.command, .control])
 
             Divider()
 
