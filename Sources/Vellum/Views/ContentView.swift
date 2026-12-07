@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 public struct ContentView: View {
     @ObservedObject public var workspace: WorkspaceController
+    @State private var sidebarDragWidth: CGFloat?
 
     public init(workspace: WorkspaceController) {
         self.workspace = workspace
@@ -14,61 +15,56 @@ public struct ContentView: View {
     }
 
     public var body: some View {
-        HSplitView {
-            if workspace.showSidebar && !workspace.isPureFullScreen {
-                SidebarView(state: focusedState)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-            }
-
-            ZStack(alignment: .top) {
-                VStack(spacing: 0) {
-                    if let rightState = workspace.splitState {
-                        HSplitView {
-                            ReaderPaneView(
-                                state: workspace.primaryState,
-                                isPureFullScreen: workspace.isPureFullScreen,
-                                isFocusedPane: workspace.activePane == .left,
-                                onActivatePane: { workspace.activePane = .left },
-                                onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
-                                onCloseContactSheet: {
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                                        workspace.setContactSheetVisible(false, for: workspace.primaryState)
-                                    }
-                                }
-                            )
-                            .id(workspace.primaryState.windowID)
-                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-
-                            VStack(spacing: 0) {
-                                if !workspace.isPureFullScreen {
-                                    SplitPaneHeaderBar(
-                                        workspace: workspace,
-                                        rightState: rightState,
-                                        isFocused: workspace.activePane == .right
-                                    )
-                                    Divider()
-                                }
-                                ReaderPaneView(
-                                    state: rightState,
-                                    isPureFullScreen: workspace.isPureFullScreen,
-                                    isFocusedPane: workspace.activePane == .right,
-                                    onActivatePane: { workspace.activePane = .right },
-                                    onOpenFilePanel: { workspace.promptOpenFileInSplitView() },
-                                    onCloseContactSheet: {
-                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
-                                            workspace.setContactSheetVisible(false, for: rightState)
-                                        }
-                                    }
+        GeometryReader { geometry in
+            let readerMinimum: CGFloat = workspace.isSplitViewActive ? 560 : 480
+            let availableWidth = geometry.size.width - readerMinimum - 5
+            HStack(spacing: 0) {
+                if workspace.showSidebar && !workspace.isPureFullScreen {
+                    SidebarView(state: focusedState)
+                        .frame(width: ReaderSidebarMetrics.width(
+                            for: sidebarDragWidth ?? workspace.sidebarWidth,
+                            availableWidth: availableWidth
+                        ))
+                    SidebarResizeDivider { delta, ended in
+                        let initialWidth = ReaderSidebarMetrics.width(
+                            for: workspace.sidebarWidth,
+                            availableWidth: availableWidth
+                        )
+                        let requestedWidth = initialWidth + delta
+                        if ended {
+                            sidebarDragWidth = nil
+                            if requestedWidth <= ReaderSidebarMetrics.collapseWidth {
+                                workspace.sidebarWidth = ReaderSidebarMetrics.minimumWidth
+                                workspace.setSidebarMode(visible: false)
+                            } else {
+                                workspace.sidebarWidth = ReaderSidebarMetrics.width(
+                                    for: requestedWidth,
+                                    availableWidth: availableWidth
                                 )
-                                .id(rightState.windowID)
                             }
-                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            sidebarDragWidth = requestedWidth
                         }
-                    } else {
+                    }
+                    .overlay { Divider().frame(width: 1).allowsHitTesting(false) }
+                    .frame(width: 5)
+                    .frame(maxHeight: .infinity)
+                }
+
+                readerBody
+            }
+        }
+    }
+
+    private var readerBody: some View {
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                if let rightState = workspace.splitState {
+                    HSplitView {
                         ReaderPaneView(
                             state: workspace.primaryState,
                             isPureFullScreen: workspace.isPureFullScreen,
-                            isFocusedPane: true,
+                            isFocusedPane: workspace.activePane == .left,
                             onActivatePane: { workspace.activePane = .left },
                             onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
                             onCloseContactSheet: {
@@ -78,22 +74,52 @@ public struct ContentView: View {
                             }
                         )
                         .id(workspace.primaryState.windowID)
-                    }
-                }
+                        .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
 
-                // Window-level Pure Full Screen hover-reveal bar (works cleanly in single & Split View)
-                if workspace.isPureFullScreen && workspace.showFullScreenHoverBar && focusedState.document != nil {
-                    PureFullScreenTopBar(
-                        state: focusedState,
-                        onExitFullScreen: { workspace.togglePureFullScreen() }
+                        ReaderPaneView(
+                            state: rightState,
+                            isPureFullScreen: workspace.isPureFullScreen,
+                            isFocusedPane: workspace.activePane == .right,
+                            onActivatePane: { workspace.activePane = .right },
+                            onOpenFilePanel: { workspace.promptOpenFileInSplitView() },
+                            onCloseContactSheet: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                                    workspace.setContactSheetVisible(false, for: rightState)
+                                }
+                            }
+                        )
+                        .id(rightState.windowID)
+                        .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ReaderPaneView(
+                        state: workspace.primaryState,
+                        isPureFullScreen: workspace.isPureFullScreen,
+                        isFocusedPane: true,
+                        onActivatePane: { workspace.activePane = .left },
+                        onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
+                        onCloseContactSheet: {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                                workspace.setContactSheetVisible(false, for: workspace.primaryState)
+                            }
+                        }
                     )
-                    .padding(.top, 14)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(50)
+                    .id(workspace.primaryState.windowID)
                 }
             }
-            .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+
+            // Window-level Pure Full Screen hover-reveal bar (works cleanly in single & Split View)
+            if workspace.isPureFullScreen && workspace.showFullScreenHoverBar && focusedState.document != nil {
+                PureFullScreenTopBar(
+                    state: focusedState,
+                    onExitFullScreen: { workspace.togglePureFullScreen() }
+                )
+                .padding(.top, 14)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(50)
+            }
         }
+        .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -132,28 +158,14 @@ struct ReaderTopBar: View {
                 .layoutPriority(1)
             }
 
-            Button {
-                WindowRouter.shared.openNewTab(from: workspace)
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(settings.t("新建标签页", "New Tab"))
-            .help(settings.t("新建标签页", "New Tab"))
-            .dropDestination(for: ReaderTabDrag.self) { items, _ in
-                guard let item = items.first else { return false }
-                return WindowRouter.shared.moveTab(id: item.id, to: tabs, before: nil)
-            }
-
-            ReaderToolbar(workspace: workspace)
-                .fixedSize()
-
             WindowDragHandle()
-                .frame(width: 10)
+                .frame(width: 18)
+                .dropDestination(for: ReaderTabDrag.self) { items, _ in
+                    guard let item = items.first else { return false }
+                    return WindowRouter.shared.moveTab(id: item.id, to: tabs, before: nil)
+                }
         }
-        .frame(height: 42)
+        .frame(height: 38)
         .background(.regularMaterial)
         .overlay(alignment: .bottom) { Divider() }
     }
@@ -227,83 +239,6 @@ struct ReaderTopBar: View {
     }
 }
 
-private struct ReaderToolbar: View {
-    @ObservedObject var workspace: WorkspaceController
-    @ObservedObject private var settings = AppSettings.shared
-
-    private var state: ReaderState { workspace.focusedState }
-    private var canRead: Bool { state.document != nil && state.document?.isLocked == false }
-
-    var body: some View {
-        VellumGlassGroup(spacing: 5) {
-            HStack(spacing: 6) {
-                HStack(spacing: 0) {
-                    toolButton("minus.magnifyingglass", settings.t("缩小", "Zoom Out")) {
-                        state.zoomOut()
-                    }
-                    toolButton("plus.magnifyingglass", settings.t("放大", "Zoom In")) {
-                        state.zoomIn()
-                    }
-                    toolButton("arrow.up.left.and.arrow.down.right", settings.t("适应窗口", "Fit Window")) {
-                        state.zoomToFit()
-                    }
-                }
-                .modifier(ReaderChromeSurface())
-                .disabled(!canRead || state.showPageThumbnails)
-
-                HStack(spacing: 0) {
-                    toolButton("rotate.left", settings.t("向左旋转", "Rotate Left")) {
-                        state.rotateSelectedPages(by: -90)
-                    }
-                    Menu {
-                        Button(settings.t("区域框选标注", "Area Box Annotation")) {
-                            state.isAreaSelectionMode.toggle()
-                        }
-                        Button(settings.t("查看标注", "Show Annotations")) {
-                            workspace.setSidebarMode(visible: true, tab: .annotations)
-                        }
-                    } label: {
-                        Image(systemName: "pencil.tip.crop.circle")
-                            .frame(height: 30)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .padding(.horizontal, 5)
-                    .accessibilityLabel(settings.t("标注", "Markup"))
-                    .help(settings.t("标注", "Markup"))
-                }
-                .modifier(ReaderChromeSurface())
-                .disabled(!canRead)
-
-                HStack(spacing: 0) {
-                    toolButton("printer", settings.t("打印", "Print")) {
-                        WindowRouter.shared.printDocument(in: workspace)
-                    }
-                    .disabled(!state.canPrint)
-                    toolButton("magnifyingglass", settings.t("查找", "Find")) {
-                        workspace.setContactSheetVisible(false)
-                        state.showSearchBar = true
-                    }
-                    .disabled(!canRead)
-                }
-                .modifier(ReaderChromeSurface())
-            }
-        }
-        .font(.system(size: 13, weight: .medium))
-    }
-
-    private func toolButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .frame(width: 30, height: 30)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .help(label)
-    }
-}
-
 private struct ReaderChromeSurface: ViewModifier {
     @ObservedObject private var settings = AppSettings.shared
 
@@ -334,65 +269,89 @@ private struct ReaderTabButton: View {
     @State private var dropTargeted = false
 
     private var isActive: Bool { tabs.active === tab }
+    private var hasPair: Bool { tab.hasDistinctComparison }
 
     var body: some View {
-        HStack(spacing: 0) {
-            Button {
-                tabs.select(tab)
-            } label: {
-                Text(tab.windowTitle)
-                    .font(.system(size: 13, weight: isActive ? .semibold : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 10)
-                    .frame(height: 28)
-                    .contentShape(Rectangle())
+        HStack(spacing: 2) {
+            tabSegment(.left, state: tab.primaryState)
+            if hasPair, let right = tab.splitState {
+                ComparisonZipper()
+                    .stroke(.secondary, style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
+                    .frame(width: 10, height: 13)
+                    .padding(.horizontal, 3)
+                    .accessibilityLabel(settings.t("已配对的分屏对比", "Linked comparison"))
+                    .help(settings.t("拖动任一标签可一起移动", "Drag either tab to move the pair"))
+                tabSegment(.right, state: right)
             }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(isActive ? .isSelected : [])
-            .help(tab.primaryState.fileURL?.path ?? tab.windowTitle)
-            .draggable(ReaderTabDrag(id: tab.tabID))
-
-            Button {
-                WindowRouter.shared.closeTab(tab)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .frame(width: 26, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel(settings.t("关闭标签页", "Close Tab"))
-            .help(settings.t("关闭标签页", "Close Tab"))
         }
-        .frame(minWidth: 118, idealWidth: 242, maxWidth: 260)
+        .padding(2)
         .background(
-            Color.primary.opacity(isActive ? (colorScheme == .dark ? 0.15 : 0.09) : 0.035),
-            in: RoundedRectangle(cornerRadius: 10)
+            Color.primary.opacity(hasPair ? 0.07 : 0.035),
+            in: RoundedRectangle(cornerRadius: 8)
         )
         .overlay(alignment: .leading) {
-            if dropTargeted {
-                Capsule().fill(Color.accentColor).frame(width: 2)
-            }
+            if dropTargeted { Capsule().fill(Color.accentColor).frame(width: 2) }
         }
-        .contextMenu { tabMenu }
         .dropDestination(for: ReaderTabDrag.self) { items, _ in
             guard let item = items.first else { return false }
             return WindowRouter.shared.moveTab(id: item.id, to: tabs, before: tab)
         } isTargeted: { dropTargeted = $0 }
     }
 
+    private func tabSegment(_ pane: WorkspacePane, state: ReaderState) -> some View {
+        let selected = isActive && (!hasPair || tab.activePane == pane)
+        let title = tab.tabTitle(for: pane)
+        return HStack(spacing: 0) {
+            Button {
+                tabs.select(tab)
+                if hasPair { tab.activePane = pane }
+            } label: {
+                Text(title)
+                    .font(.system(size: NSFont.systemFontSize(for: .regular), weight: selected ? .medium : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 9)
+                    .frame(height: 25)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help(state.fileURL?.path ?? title)
+            .draggable(ReaderTabDrag(id: tab.tabID))
+
+            Button {
+                WindowRouter.shared.closeTab(tab, pane: pane)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .frame(width: 23, height: 25)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(settings.t("关闭标签页", "Close Tab"))
+        }
+        .frame(minWidth: 102, idealWidth: 200, maxWidth: 238)
+        .background(
+            Color.primary.opacity(selected ? (colorScheme == .dark ? 0.17 : 0.10) : 0),
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .contextMenu { tabMenu(pane, state: state) }
+    }
+
     @ViewBuilder
-    private var tabMenu: some View {
+    private func tabMenu(_ pane: WorkspacePane, state: ReaderState) -> some View {
+        Button(settings.t("新建标签页", "New Tab")) {
+            WindowRouter.shared.openNewTab(from: tab)
+        }
         Button(settings.t("打开文件…", "Open File…")) {
             WindowRouter.shared.promptOpenFiles(from: tab)
         }
         Button(settings.t("在访达中显示", "Show File in Finder")) {
-            tab.showFileInFinder(tab.primaryState.fileURL)
+            tab.showFileInFinder(state.fileURL)
         }
-        .disabled(tab.primaryState.fileURL == nil)
+        .disabled(state.fileURL == nil)
 
         Divider()
 
@@ -400,25 +359,82 @@ private struct ReaderTabButton: View {
             tabs.select(tab)
             tab.compareSamePDF()
         }
-        .disabled(tab.primaryState.document == nil)
+        .disabled(tab.primaryState.document == nil || (tab.isSplitViewActive && !hasPair))
         Button(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…")) {
             tabs.select(tab)
             tab.promptOpenFileInSplitView()
         }
+        if tab.isSplitViewActive {
+            Button(settings.t("交换左右视图", "Swap Left & Right")) {
+                tab.swapSplitPanes()
+            }
+            Button(settings.t("关闭分屏", "Close Split View")) {
+                tab.closeSplitView()
+            }
+        }
         Button(settings.t("页面缩略图管理", "Page Thumbnails")) {
             tabs.select(tab)
+            if hasPair { tab.activePane = pane }
             tab.toggleContactSheet()
         }
-        .disabled(tab.focusedState.document == nil)
+        .disabled(state.document == nil)
 
         Divider()
         if tabs.tabs.count > 1 {
-            Button(settings.t("将标签页移到新窗口", "Move Tab to New Window")) {
+            Button(settings.t("移到新窗口", "Move to New Window")) {
                 WindowRouter.shared.detachTab(tab)
             }
         }
         Button(settings.t("关闭标签页", "Close Tab")) {
-            WindowRouter.shared.closeTab(tab)
+            WindowRouter.shared.closeTab(tab, pane: pane)
+        }
+    }
+}
+
+private struct ComparisonZipper: Shape {
+    func path(in rect: CGRect) -> Path {
+        let x = rect.midX
+        let y = rect.minY
+        var path = Path()
+        path.move(to: CGPoint(x: x - 3, y: y + 1))
+        path.addLine(to: CGPoint(x: x - 3, y: y + 9))
+        path.move(to: CGPoint(x: x + 3, y: y + 1))
+        path.addLine(to: CGPoint(x: x + 3, y: y + 9))
+        for (offset, side) in [(2.0, -1.0), (4.0, 1.0), (6.0, -1.0), (8.0, 1.0)] {
+            path.move(to: CGPoint(x: x + side * 3, y: y + offset))
+            path.addLine(to: CGPoint(x: x, y: y + offset))
+        }
+        path.addRoundedRect(in: CGRect(x: x - 1.5, y: y + 9, width: 3, height: 3), cornerSize: CGSize(width: 1, height: 1))
+        return path
+    }
+}
+
+private struct SidebarResizeDivider: NSViewRepresentable {
+    let onResize: (CGFloat, Bool) -> Void
+
+    func makeNSView(context: Context) -> ResizeView { ResizeView() }
+    func updateNSView(_ view: ResizeView, context: Context) { view.onResize = onResize }
+
+    final class ResizeView: NSView {
+        var onResize: ((CGFloat, Bool) -> Void)?
+        private var dragStartX: CGFloat = 0
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            dragStartX = event.locationInWindow.x
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            onResize?(event.locationInWindow.x - dragStartX, false)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            onResize?(event.locationInWindow.x - dragStartX, true)
         }
     }
 }
@@ -430,73 +446,6 @@ private struct WindowDragHandle: NSViewRepresentable {
     final class DragView: NSView {
         override func mouseDown(with event: NSEvent) {
             window?.performDrag(with: event)
-        }
-    }
-}
-
-// MARK: - Split View Right Pane Header
-
-private struct SplitPaneHeaderBar: View {
-    @ObservedObject var workspace: WorkspaceController
-    @ObservedObject var rightState: ReaderState
-    @ObservedObject private var settings = AppSettings.shared
-    @Environment(\.colorScheme) private var colorScheme
-    let isFocused: Bool
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text(rightState.fileURL?.lastPathComponent ?? settings.t("右侧对比视图", "Comparison Pane"))
-                .font(.system(size: 12.5, weight: isFocused ? .semibold : .regular))
-                .foregroundStyle(isFocused ? .primary : .secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer()
-
-            Button {
-                workspace.closeSplitView()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(settings.t("关闭左右分屏对比", "Close Split View"))
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 30)
-        .background(VellumPalette.canvasBackground(colorScheme))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            workspace.activePane = .right
-        }
-        .contextMenu {
-            Button {
-                workspace.showFileInFinder(rightState.fileURL)
-            } label: {
-                Label(settings.t("在访达中显示", "Show File in Finder"), systemImage: "folder")
-            }
-            .disabled(rightState.fileURL == nil)
-
-            Button {
-                workspace.promptOpenFileInSplitView()
-            } label: {
-                Label(settings.t("打开其他文档对比…", "Open Another PDF…"), systemImage: "doc.badge.plus")
-            }
-
-            Button {
-                workspace.swapSplitPanes()
-            } label: {
-                Label(settings.t("交换左右视图", "Swap Left & Right"), systemImage: "arrow.left.arrow.right")
-            }
-
-            Divider()
-
-            Button {
-                workspace.closeSplitView()
-            } label: {
-                Label(settings.t("关闭左右分屏对比", "Close Split View"), systemImage: "xmark.square")
-            }
         }
     }
 }

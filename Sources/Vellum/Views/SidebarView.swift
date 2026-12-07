@@ -3,6 +3,20 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum ReaderSidebarMetrics {
+    static let thumbnailWidth: CGFloat = 132
+    static let horizontalPadding: CGFloat = 10
+    // Reserve room for the scrollbar even when macOS displays it permanently.
+    static let minimumWidth = thumbnailWidth + 2 * horizontalPadding + 16
+    static let maximumWidth: CGFloat = 300
+    static let collapseWidth = minimumWidth - 38
+
+    static func width(for requestedWidth: CGFloat, availableWidth: CGFloat) -> CGFloat {
+        let maximum = min(maximumWidth, max(minimumWidth, availableWidth))
+        return min(maximum, max(minimumWidth, requestedWidth))
+    }
+}
+
 /// Async thumbnail card matching Apple Preview's sidebar thumbnail style,
 /// displaying physical 1-based page numbers (1, 2, 3...) and supporting drag-to-reorder.
 private struct SidebarThumbnailCell: View {
@@ -19,7 +33,7 @@ private struct SidebarThumbnailCell: View {
         let taskKey = "\(ObjectIdentifier(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)"
         let bounds = page.bounds(for: .cropBox)
         let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
-        let width = min(132, 186 * ratio)
+        let width = min(ReaderSidebarMetrics.thumbnailWidth, 186 * ratio)
         let height = ratio > 0 ? width / ratio : 186
 
         VStack(spacing: 6) {
@@ -40,7 +54,8 @@ private struct SidebarThumbnailCell: View {
             .shadow(color: .black.opacity(0.12), radius: 2.5, y: 1.5)
 
             Text("\(pageIndex + 1)")
-                .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
+                .font(.system(size: NSFont.systemFontSize(for: .small), weight: isCurrent ? .semibold : .regular))
+                .monospacedDigit()
                 .foregroundStyle(isCurrent ? Color.white : .secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 1.5)
@@ -198,7 +213,7 @@ struct SidebarView: View {
                                 }
                             }
                             .padding(.vertical, 12)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, ReaderSidebarMetrics.horizontalPadding)
                         }
                         .onAppear {
                             if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex) }
@@ -245,7 +260,7 @@ struct SidebarView: View {
                 annotationsTab
             }
         }
-        .frame(minWidth: 185, idealWidth: 215, maxWidth: 320, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SidebarVibrancyBackground().ignoresSafeArea())
     }
 

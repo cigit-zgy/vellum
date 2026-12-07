@@ -24,6 +24,7 @@ public final class WorkspaceController: ObservableObject {
 
     // Reader chrome is stored with the tab so switching restores its view.
     @Published public var showSidebar: Bool = true
+    @Published var sidebarWidth = ReaderSidebarMetrics.minimumWidth
     @Published public var isPureFullScreen: Bool = false
     @Published public var showFullScreenHoverBar: Bool = false
 
@@ -47,9 +48,18 @@ public final class WorkspaceController: ObservableObject {
         splitState != nil
     }
 
-    var windowTitle: String {
-        let title = primaryState.fileURL?.lastPathComponent ?? "Vellum"
-        return primaryState.hasUnsavedAnnotations ? "\(title) •" : title
+    var hasDistinctComparison: Bool {
+        guard let left = primaryState.canonicalFilePath,
+              let right = splitState?.canonicalFilePath else { return false }
+        return left != right
+    }
+
+    var windowTitle: String { tabTitle(for: .left) }
+
+    func tabTitle(for pane: WorkspacePane) -> String {
+        let state = pane == .right ? splitState ?? primaryState : primaryState
+        let title = state.fileURL?.lastPathComponent ?? "Vellum"
+        return state.hasUnsavedAnnotations ? "\(title) •" : title
     }
 
     private func observePrimaryState() {
@@ -183,6 +193,18 @@ public final class WorkspaceController: ObservableObject {
         activePane = .left
     }
 
+    func closeComparedPane(_ pane: WorkspacePane) {
+        guard hasDistinctComparison else { return }
+        if pane == .right {
+            closeSplitView()
+        } else if primaryState.confirmDiscardOrSaveIfDirty() {
+            swapSplitPanes()
+            splitState?.cleanup()
+            splitState = nil
+            activePane = .left
+        }
+    }
+
     public func swapSplitPanes() {
         guard let right = splitState else { return }
         let left = primaryState
@@ -204,8 +226,15 @@ public final class WorkspaceController: ObservableObject {
         panel.allowedContentTypes = [.pdf]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
-            openURLInSplitPane(url)
+        let didChoose: (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
+            guard response == .OK, let url = panel?.url else { return }
+            self?.openURLInSplitPane(url)
+        }
+        if let window = WindowRouter.shared.window(for: self) {
+            guard window.attachedSheet == nil else { return }
+            panel.beginSheetModal(for: window, completionHandler: didChoose)
+        } else {
+            panel.begin(completionHandler: didChoose)
         }
     }
 

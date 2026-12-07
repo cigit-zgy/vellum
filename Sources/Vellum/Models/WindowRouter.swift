@@ -141,8 +141,12 @@ final class WindowRouter {
         requestWindow(.empty)
     }
 
-    func closeTab(_ workspace: WorkspaceController) {
+    func closeTab(_ workspace: WorkspaceController, pane: WorkspacePane? = nil) {
         guard let entry = entry(containing: workspace), let tabs = entry.tabs else { return }
+        if workspace.hasDistinctComparison {
+            workspace.closeComparedPane(pane ?? workspace.activePane)
+            return
+        }
         if tabs.tabs.count == 1 {
             entry.window?.performClose(nil)
         } else if workspace.confirmClose() {
@@ -211,8 +215,12 @@ final class WindowRouter {
         active?.saveAllPositionsImmediately()
     }
 
+    func window(for workspace: WorkspaceController) -> NSWindow? {
+        entry(containing: workspace)?.window
+    }
+
     func printDocument(in workspace: WorkspaceController) {
-        guard let window = entry(containing: workspace)?.window else { return }
+        guard let window = window(for: workspace) else { return }
         workspace.focusedState.printDocument(in: window)
     }
 
