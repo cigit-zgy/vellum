@@ -1,93 +1,198 @@
 import AppKit
+import Combine
 import UniformTypeIdentifiers
+
+/// Tabs own their reading state independently of the SwiftUI view mounted in the window.
+@MainActor
+final class ReaderWindowTabs: ObservableObject {
+    @Published private(set) var tabs: [WorkspaceController]
+    @Published private(set) var active: WorkspaceController
+
+    init() {
+        let initial = WorkspaceController()
+        tabs = [initial]
+        active = initial
+    }
+
+    func select(_ tab: WorkspaceController) {
+        guard active !== tab, tabs.contains(where: { $0 === tab }) else { return }
+        active.preserveViewports()
+        if active.isPureFullScreen {
+            active.syncExitedFullScreenFromSystem()
+            tab.togglePureFullScreen()
+        }
+        active = tab
+    }
+
+    func advance(by offset: Int) {
+        guard let index = tabs.firstIndex(where: { $0 === active }), tabs.count > 1 else { return }
+        select(tabs[(index + offset + tabs.count) % tabs.count])
+    }
+
+    func insert(_ tab: WorkspaceController, before target: WorkspaceController? = nil) {
+        let index = target.flatMap { target in tabs.firstIndex { $0 === target } } ?? tabs.endIndex
+        tabs.insert(tab, at: index)
+        select(tab)
+    }
+
+    func move(_ tab: WorkspaceController, before target: WorkspaceController?) {
+        guard tab !== target, let source = tabs.firstIndex(where: { $0 === tab }) else { return }
+        var reordered = tabs
+        reordered.remove(at: source)
+        let index = target.flatMap { target in reordered.firstIndex { $0 === target } } ?? reordered.endIndex
+        reordered.insert(tab, at: index)
+        tabs = reordered
+    }
+
+    func remove(_ tab: WorkspaceController) {
+        guard tabs.count > 1, let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        if active === tab {
+            select(tabs[index + 1 < tabs.count ? index + 1 : index - 1])
+        }
+        tabs.remove(at: index)
+    }
+
+    func adoptDetachedTab(_ tab: WorkspaceController) {
+        active.cleanupAll()
+        tabs = [tab]
+        active = tab
+    }
+
+    func relinquishOnlyTab() {
+        let replacement = WorkspaceController()
+        tabs = [replacement]
+        active = replacement
+    }
+
+    func confirmClose() -> Bool {
+        for tab in [active] + tabs.filter({ $0 !== active }) {
+            guard tab.confirmClose() else {
+                select(tab)
+                return false
+            }
+        }
+        return true
+    }
+}
 
 @MainActor
 final class WindowRouter {
     static let shared = WindowRouter()
 
     private struct Entry {
-        weak var workspace: WorkspaceController?
+        weak var tabs: ReaderWindowTabs?
         weak var window: NSWindow?
     }
 
-    private struct WindowRequest {
-        weak var tabAfter: NSWindow?
-        let url: URL?
+    private enum WindowRequest {
+        case empty
+        case document(URL)
+        case detached(WorkspaceController)
     }
 
     private var entries: [Entry] = []
     private var requests: [UUID: WindowRequest] = [:]
     private var pendingURLs: [URL] = []
-    private(set) weak var lastActiveWorkspace: WorkspaceController?
+    private weak var lastActiveTabs: ReaderWindowTabs?
+    var lastActiveWorkspace: WorkspaceController? { lastActiveTabs?.active }
     var openReaderScene: ((UUID) -> Void)?
 
-    func register(_ workspace: WorkspaceController, window: NSWindow, requestID: UUID?) {
-        entries.removeAll { $0.workspace == nil || $0.window == nil }
+    func register(_ tabs: ReaderWindowTabs, window: NSWindow, requestID: UUID?) {
+        entries.removeAll { $0.tabs == nil || $0.window == nil }
         guard !entries.contains(where: { $0.window === window }) else { return }
-        entries.append(Entry(workspace: workspace, window: window))
+        entries.append(Entry(tabs: tabs, window: window))
 
         if let requestID, let request = requests.removeValue(forKey: requestID) {
-            if let url = request.url {
-                workspace.primaryState.openFile(url)
+            switch request {
+            case .empty: break
+            case let .document(url): tabs.active.primaryState.openFile(url)
+            case let .detached(tab): tabs.adoptDetachedTab(tab)
             }
-
-            if let anchor = request.tabAfter, entries.contains(where: { $0.window === anchor }) {
-                if anchor.tabGroup?.windows.contains(window) != true {
-                    anchor.addTabbedWindow(window, ordered: .above)
-                }
-            } else if let group = window.tabGroup, group.windows.count > 1 {
-                group.removeWindow(window)
-            }
-            select(window, workspace: workspace)
-        } else if window.isKeyWindow || lastActiveWorkspace == nil {
-            lastActiveWorkspace = workspace
+            select(window, tabs: tabs)
+        } else if window.isKeyWindow || lastActiveTabs == nil {
+            lastActiveTabs = tabs
         }
-
         routePendingURLs()
     }
 
-    func unregister(_ workspace: WorkspaceController, window: NSWindow) {
+    func unregister(_ tabs: ReaderWindowTabs, window: NSWindow) {
         guard entries.contains(where: { $0.window === window }) else { return }
-        workspace.cleanupAll()
-        entries.removeAll { $0.workspace == nil || $0.window == nil || $0.window === window }
-        if lastActiveWorkspace === workspace {
-            lastActiveWorkspace = activeReader()?.workspace
-        }
+        for tab in tabs.tabs where tab !== tabs.active { tab.cleanupAll() }
+        tabs.active.cleanupAll()
+        entries.removeAll { $0.tabs == nil || $0.window == nil || $0.window === window }
+        if lastActiveTabs === tabs { lastActiveTabs = activeReader()?.tabs }
     }
 
-    func markActive(_ workspace: WorkspaceController, window: NSWindow) {
+    func markActive(_ tabs: ReaderWindowTabs, window: NSWindow) {
         guard entries.contains(where: { $0.window === window }) else { return }
-        lastActiveWorkspace = workspace
+        lastActiveTabs = tabs
     }
 
     func openNewTab(from workspace: WorkspaceController?) {
-        let window = workspace.flatMap { workspace in
-            entries.first { $0.workspace === workspace }?.window
+        let tabs = workspace.flatMap { entry(containing: $0)?.tabs } ?? activeReader()?.tabs
+        if let tabs {
+            tabs.insert(WorkspaceController())
+        } else {
+            openNewWindow()
         }
-        openNewTab(after: window ?? activeReader()?.window)
-    }
-
-    func openNewTab(after window: NSWindow?) {
-        requestWindow(tabAfter: window, url: nil)
     }
 
     func openNewWindow() {
-        requestWindow(tabAfter: nil, url: nil)
+        requestWindow(.empty)
     }
 
-    func closeWindow(for workspace: WorkspaceController) {
-        entries.first { $0.workspace === workspace }?.window?.performClose(nil)
+    func closeTab(_ workspace: WorkspaceController) {
+        guard let entry = entry(containing: workspace), let tabs = entry.tabs else { return }
+        if tabs.tabs.count == 1 {
+            entry.window?.performClose(nil)
+        } else if workspace.confirmClose() {
+            tabs.remove(workspace)
+            workspace.cleanupAll()
+        }
     }
 
-    func promptOpenFiles() {
+    func detachTab(_ workspace: WorkspaceController) {
+        guard openReaderScene != nil, let tabs = entry(containing: workspace)?.tabs,
+              tabs.tabs.count > 1 else { return }
+        tabs.remove(workspace)
+        requestWindow(.detached(workspace))
+    }
+
+    @discardableResult
+    func moveTab(id: UUID, to destination: ReaderWindowTabs, before target: WorkspaceController?) -> Bool {
+        for entry in entries {
+            guard let source = entry.tabs, let tab = source.tabs.first(where: { $0.tabID == id }) else { continue }
+            if source === destination {
+                source.move(tab, before: target)
+            } else {
+                guard let sourceWindow = entry.window else { return false }
+                if source.tabs.count == 1 {
+                    tab.preserveViewports()
+                    tab.syncExitedFullScreenFromSystem()
+                    // Replace the source's ownership before closing its now-empty window.
+                    source.relinquishOnlyTab()
+                    sourceWindow.close()
+                } else {
+                    source.remove(tab)
+                }
+                destination.insert(tab, before: target)
+            }
+            return true
+        }
+        return false
+    }
+
+    func promptOpenFiles(from workspace: WorkspaceController? = nil) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            routeExternalURL(url)
+        if let workspace, let entry = entry(containing: workspace), let tabs = entry.tabs, let window = entry.window {
+            tabs.select(workspace)
+            select(window, tabs: tabs)
         }
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls { routeExternalURL(url) }
     }
 
     func routeExternalURL(_ url: URL) {
@@ -97,81 +202,84 @@ final class WindowRouter {
     }
 
     func saveAllPositionsImmediately() {
-        for entry in entries where entry.workspace !== lastActiveWorkspace {
-            entry.workspace?.saveAllPositionsImmediately()
+        let active = lastActiveWorkspace
+        for entry in entries {
+            for tab in entry.tabs?.tabs ?? [] where tab !== active {
+                tab.saveAllPositionsImmediately()
+            }
         }
-        lastActiveWorkspace?.saveAllPositionsImmediately()
+        active?.saveAllPositionsImmediately()
     }
 
-    private func requestWindow(tabAfter window: NSWindow?, url: URL?) {
+    func printDocument(in workspace: WorkspaceController) {
+        guard let window = entry(containing: workspace)?.window else { return }
+        workspace.focusedState.printDocument(in: window)
+    }
+
+    private func requestWindow(_ request: WindowRequest) {
         guard let openReaderScene else { return }
         let id = UUID()
-        requests[id] = WindowRequest(tabAfter: window, url: url)
+        requests[id] = request
         openReaderScene(id)
     }
 
     private func routePendingURLs() {
-        // Let a pending window claim its document before handling the next open event.
         while requests.isEmpty, let url = pendingURLs.first {
             let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-            if let (window, workspace, pane) = reader(for: path) {
+            if let (window, tabs, workspace, pane) = reader(for: path) {
                 pendingURLs.removeFirst()
                 workspace.activePane = pane
-                select(window, workspace: workspace)
-            } else if let target = activeReader(), let window = target.window, let workspace = target.workspace {
+                tabs.select(workspace)
+                select(window, tabs: tabs)
+            } else if let entry = activeReader(), let window = entry.window, let tabs = entry.tabs {
                 pendingURLs.removeFirst()
-                if workspace.primaryState.document == nil {
-                    workspace.primaryState.openFile(url)
-                    workspace.activePane = .left
-                    select(window, workspace: workspace)
-                } else {
-                    requestWindow(tabAfter: window, url: url)
-                }
+                let tab = tabs.active.primaryState.document == nil ? tabs.active : WorkspaceController()
+                tab.primaryState.openFile(url)
+                guard tab.primaryState.document != nil else { continue }
+                tab.activePane = .left
+                if tab !== tabs.active { tabs.insert(tab) }
+                select(window, tabs: tabs)
             } else if openReaderScene != nil {
                 pendingURLs.removeFirst()
-                requestWindow(tabAfter: nil, url: url)
+                requestWindow(.document(url))
             } else {
-                // At launch, the initial SwiftUI window registers after the open event.
                 break
             }
         }
     }
 
-    private func reader(for path: String) -> (NSWindow, WorkspaceController, WorkspacePane)? {
+    private func reader(for path: String) -> (NSWindow, ReaderWindowTabs, WorkspaceController, WorkspacePane)? {
         for pane in [WorkspacePane.left, .right] {
             for entry in entries {
-                guard let window = entry.window, let workspace = entry.workspace else { continue }
-                let state = pane == .left ? workspace.primaryState : workspace.splitState
-                if state?.canonicalFilePath == path, state?.document != nil {
-                    return (window, workspace, pane)
+                guard let window = entry.window, let tabs = entry.tabs else { continue }
+                for tab in tabs.tabs {
+                    let state = pane == .left ? tab.primaryState : tab.splitState
+                    if state?.canonicalFilePath == path, state?.document != nil {
+                        return (window, tabs, tab, pane)
+                    }
                 }
             }
         }
         return nil
     }
 
+    private func entry(containing workspace: WorkspaceController) -> Entry? {
+        entries.first { $0.tabs?.tabs.contains(where: { $0 === workspace }) == true }
+    }
+
     private func activeReader() -> Entry? {
         if let key = NSApp.keyWindow, let entry = entries.first(where: { $0.window === key }) {
             return entry
         }
-        if let lastActiveWorkspace, let entry = entries.first(where: { $0.workspace === lastActiveWorkspace }) {
-            if let selected = entry.window?.tabGroup?.selectedWindow,
-               let selectedEntry = entries.first(where: { $0.window === selected }) {
-                return selectedEntry
-            }
+        if let lastActiveTabs, let entry = entries.first(where: { $0.tabs === lastActiveTabs }) {
             return entry
         }
         return entries.last { $0.window?.isVisible == true } ?? entries.last
     }
 
-    private func select(_ window: NSWindow, workspace: WorkspaceController) {
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
-        }
-        if let group = window.tabGroup, group.windows.contains(window) {
-            group.selectedWindow = window
-        }
+    private func select(_ window: NSWindow, tabs: ReaderWindowTabs) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        lastActiveWorkspace = workspace
+        lastActiveTabs = tabs
     }
 }

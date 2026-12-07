@@ -1,14 +1,14 @@
 import AppKit
-import Combine
 import SwiftUI
 
-/// Connects the SwiftUI reader to AppKit's window lifecycle and native tab group.
-public struct PureFullScreenBridge: NSViewRepresentable {
+/// Connects the SwiftUI reader to AppKit's window lifecycle.
+struct PureFullScreenBridge: NSViewRepresentable {
+    let tabs: ReaderWindowTabs
     @ObservedObject var workspace: WorkspaceController
     let windowRequestID: UUID?
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(workspace: workspace, windowRequestID: windowRequestID)
+        Coordinator(tabs: tabs, windowRequestID: windowRequestID)
     }
 
     public func makeNSView(context: Context) -> NSView {
@@ -22,7 +22,7 @@ public struct PureFullScreenBridge: NSViewRepresentable {
     public func updateNSView(_ nsView: NSView, context: Context) {
         guard let window = nsView.window else { return }
         context.coordinator.bind(window: window)
-        context.coordinator.scheduleTabRefresh()
+        context.coordinator.scheduleChromeRefresh()
     }
 
     public static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -42,17 +42,13 @@ public struct PureFullScreenBridge: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSWindowDelegate {
-        private let workspace: WorkspaceController
+        private let tabs: ReaderWindowTabs
+        private var workspace: WorkspaceController { tabs.active }
         private let windowRequestID: UUID?
         private weak var window: NSWindow?
         // AppKit delegates and Objective-C forwarding are used on the UI thread.
         nonisolated(unsafe) private weak var originalDelegate: (any NSWindowDelegate)?
-        private var workspaceObservation: AnyCancellable?
-        private var visibilityObservation: NSKeyValueObservation?
-        private var tabGroupObservation: NSKeyValueObservation?
-        private var groupWindowsObservation: NSKeyValueObservation?
-        private weak var observedGroup: NSWindowTabGroup?
-        private var tabRefreshScheduled = false
+        private var chromeRefreshScheduled = false
         private var isClosing = false
         private var appliedPureFullScreen: Bool = false
         private var savedTitleVisibility: NSWindow.TitleVisibility = .visible
@@ -62,8 +58,8 @@ public struct PureFullScreenBridge: NSViewRepresentable {
         nonisolated(unsafe) private var mouseMonitor: Any?
         nonisolated(unsafe) private var notifTokens: [NSObjectProtocol] = []
 
-        init(workspace: WorkspaceController, windowRequestID: UUID?) {
-            self.workspace = workspace
+        init(tabs: ReaderWindowTabs, windowRequestID: UUID?) {
+            self.tabs = tabs
             self.windowRequestID = windowRequestID
         }
 
@@ -78,11 +74,7 @@ public struct PureFullScreenBridge: NSViewRepresentable {
 
         public func windowShouldClose(_ sender: NSWindow) -> Bool {
             guard originalDelegate?.windowShouldClose?(sender) != false else { return false }
-            return workspace.confirmClose()
-        }
-
-        @objc func newWindowForTab(_ sender: Any?) {
-            WindowRouter.shared.openNewTab(after: window)
+            return tabs.confirmClose()
         }
 
         deinit {
@@ -102,14 +94,9 @@ public struct PureFullScreenBridge: NSViewRepresentable {
                 if window.delegate === self {
                     window.delegate = originalDelegate
                 }
-                WindowRouter.shared.unregister(workspace, window: window)
+                WindowRouter.shared.unregister(tabs, window: window)
             }
             originalDelegate = nil
-            workspaceObservation = nil
-            visibilityObservation = nil
-            groupWindowsObservation = nil
-            tabGroupObservation = nil
-            observedGroup = nil
             if let km = keyMonitor { NSEvent.removeMonitor(km); keyMonitor = nil }
             if let mm = mouseMonitor { NSEvent.removeMonitor(mm); mouseMonitor = nil }
             for token in notifTokens {
@@ -124,25 +111,14 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             teardown()
             self.window = window
             window.collectionBehavior.insert(.fullScreenPrimary)
-            window.tabbingIdentifier = "local.vellum.reader.tab"
-            // SwiftUI orders the new window before the router places it.
-            window.tabbingMode = windowRequestID == nil ? .preferred : .disallowed
+            window.tabbingMode = .disallowed
+            window.titleVisibility = .hidden
             installWindowDelegate(on: window)
-            workspaceObservation = workspace.objectWillChange.sink { [weak self] _ in
-                self?.scheduleTabRefresh()
-            }
-            visibilityObservation = window.observe(\.titleVisibility, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.scheduleTabRefresh() }
-            }
-            tabGroupObservation = window.observe(\.tabGroup, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.scheduleTabRefresh() }
-            }
 
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window, self.window === window else { return }
                 self.installWindowDelegate(on: window)
-                window.tabbingMode = .preferred
-                WindowRouter.shared.register(self.workspace, window: window, requestID: self.windowRequestID)
+                WindowRouter.shared.register(self.tabs, window: window, requestID: self.windowRequestID)
                 self.syncWindowChrome()
             }
 
@@ -182,17 +158,10 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             notifTokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, let win = self.window else { return }
-                    WindowRouter.shared.markActive(self.workspace, window: win)
-                    self.scheduleTabRefresh()
+                    WindowRouter.shared.markActive(self.tabs, window: win)
+                    self.scheduleChromeRefresh()
                 }
             })
-
-            for name in [NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification,
-                         NSWindow.didResignKeyNotification, NSWindow.didResizeNotification] {
-                notifTokens.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.scheduleTabRefresh() }
-                })
-            }
 
             notifTokens.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -214,44 +183,22 @@ public struct PureFullScreenBridge: NSViewRepresentable {
             window.delegate = self
         }
 
-        func scheduleTabRefresh() {
-            guard !tabRefreshScheduled else { return }
-            tabRefreshScheduled = true
+        func scheduleChromeRefresh() {
+            guard !chromeRefreshScheduled else { return }
+            chromeRefreshScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.tabRefreshScheduled = false
+                self.chromeRefreshScheduled = false
                 self.syncWindowChrome()
             }
         }
 
         func syncWindowChrome() {
             guard let window else { return }
-            let group = window.tabGroup
-            if observedGroup !== group {
-                observedGroup = group
-                groupWindowsObservation = group?.observe(\.windows, options: [.new]) { [weak self] _, _ in
-                    MainActor.assumeIsolated { self?.scheduleTabRefresh() }
-                }
-            }
-
             let title = workspace.windowTitle
             if window.title != title { window.title = title }
-            if window.tab.title != title { window.tab.title = title }
             let url = workspace.primaryState.fileURL
             if window.representedURL != url { window.representedURL = url }
-            let toolTip = url?.path ?? title
-            if window.tab.toolTip != toolTip { window.tab.toolTip = toolTip }
-
-            if !appliedPureFullScreen {
-                let hasMultipleTabs = (group?.windows.count ?? 1) > 1
-                let visibility: NSWindow.TitleVisibility = hasMultipleTabs ? .hidden : .visible
-                if window.titleVisibility != visibility {
-                    window.titleVisibility = visibility
-                }
-                if !hasMultipleTabs, group?.isTabBarVisible == true {
-                    window.toggleTabBar(nil)
-                }
-            }
             syncPureFullScreen(desired: workspace.isPureFullScreen, on: window)
         }
 
@@ -263,13 +210,13 @@ public struct PureFullScreenBridge: NSViewRepresentable {
                     let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
                     let chars = event.characters(byApplyingModifiers: [])?.lowercased() ?? ""
 
-                    if (window.tabGroup?.windows.count ?? 1) > 1 {
+                    if self.tabs.tabs.count > 1 {
                         if (event.keyCode == 48 && flags == .control) || (flags == [.command, .shift] && chars == "]") {
-                            window.selectNextTab(nil)
+                            self.tabs.advance(by: 1)
                             return nil
                         }
                         if (event.keyCode == 48 && flags == [.control, .shift]) || (flags == [.command, .shift] && chars == "[") {
-                            window.selectPreviousTab(nil)
+                            self.tabs.advance(by: -1)
                             return nil
                         }
                     }

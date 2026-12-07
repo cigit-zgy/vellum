@@ -18,7 +18,7 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         blendingMode = .withinWindow
         state = .active
         wantsLayer = true
-        layer?.cornerRadius = 5
+        layer?.cornerRadius = 10
         layer?.masksToBounds = true
         layer?.borderWidth = 0.8
         alphaValue = 0
@@ -28,7 +28,7 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         addSubview(tintOverlay)
 
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .medium)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 14 * sqrt(2), weight: .medium)
         label.alignment = .center
         label.lineBreakMode = .byClipping
         label.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -40,10 +40,10 @@ final class NativeScrollPageHUD: NSVisualEffectView {
             tintOverlay.topAnchor.constraint(equalTo: topAnchor),
             tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 7),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7)
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13 * sqrt(2)),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13 * sqrt(2)),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 7 * sqrt(2)),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7 * sqrt(2))
         ])
 
         applyStyle(enableGlass: true, tintOpacity: 0.82, isDark: true)
@@ -115,6 +115,7 @@ final class NativeScrollPageHUD: NSVisualEffectView {
 /// PDF Expert floating selection/edit bubbles with per-quad hit-testing, area-box drawing,
 /// and native 120Hz bottom-right scroll page HUD.
 public final class InteractivePDFView: PDFView {
+    var onExplicitNavigation: (() -> Void)?
     public var onDropPDF: ((URL) -> Void)?
     public var onSyncTeXClick: ((Int, NSPoint, CGFloat) -> Void)?
     public var onTextSelectionPopover: ((PDFSelection, CGPoint) -> Void)?
@@ -467,10 +468,12 @@ public struct VellumPDFView: NSViewRepresentable {
 
     public static func dismantleNSView(_ nsView: InteractivePDFView, coordinator: Coordinator) {
         coordinator.detach()
+        if coordinator.state.pdfView === nsView { coordinator.state.pdfView = nil }
         nsView.scrollHUD.cancelTimers()
     }
 
     private func bindCallbacks(on view: InteractivePDFView, coordinator: Coordinator) {
+        view.onExplicitNavigation = { [weak coordinator] in coordinator?.cancelTimers() }
         view.onDropPDF = { [weak coordinator] url in
             Task { @MainActor in
                 coordinator?.state.openFile(url)

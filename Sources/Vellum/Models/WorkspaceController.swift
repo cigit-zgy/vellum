@@ -9,19 +9,20 @@ public enum WorkspacePane: Equatable {
 }
 
 /// Window-level coordinator owning:
-/// - One primary reader and an optional comparison pane per native window
+/// - One primary reader and an optional comparison pane per tab
 /// - Side-by-side Split View (same PDF or two different PDFs)
 /// - Single source of truth for window-level `showSidebar`, `isPureFullScreen`, and `showFullScreenHoverBar`
 /// - Pane changes forwarded to the window chrome and commands.
 @MainActor
 public final class WorkspaceController: ObservableObject {
+    let tabID = UUID()
     @Published public private(set) var primaryState = ReaderState()
     @Published public private(set) var splitState: ReaderState? {
         didSet { observeSplitState() }
     }
     @Published public var activePane: WorkspacePane = .left
 
-    // Window-level display chrome (single source of truth across tabs & Split View)
+    // Reader chrome is stored with the tab so switching restores its view.
     @Published public var showSidebar: Bool = true
     @Published public var isPureFullScreen: Bool = false
     @Published public var showFullScreenHoverBar: Bool = false
@@ -124,6 +125,18 @@ public final class WorkspaceController: ObservableObject {
         }
     }
 
+    func preserveViewports() {
+        for state in [primaryState, splitState].compactMap({ $0 }) {
+            if let snapshot = state.captureViewportSnapshot() {
+                state.pendingRestorePosition = snapshot
+                state.saveCurrentPosition(immediate: true)
+            }
+            if state.showSearchBar, !state.searchQuery.isEmpty {
+                state.pendingSearchAfterDocumentAttach = state.searchQuery
+            }
+        }
+    }
+
     func confirmClose() -> Bool {
         primaryState.confirmDiscardOrSaveIfDirty(clearDirtyOnDiscard: false)
             && (splitState?.confirmDiscardOrSaveIfDirty(clearDirtyOnDiscard: false) ?? true)
@@ -134,9 +147,17 @@ public final class WorkspaceController: ObservableObject {
     public func toggleSplitView() {
         if splitState != nil {
             closeSplitView()
-        } else if let url = primaryState.fileURL {
-            splitState = ReaderState(initialURL: url)
+        } else {
+            compareSamePDF()
+        }
+    }
+
+    func compareSamePDF() {
+        guard let url = primaryState.fileURL else { return }
+        if let right = splitState, right.canonicalFilePath == primaryState.canonicalFilePath {
             activePane = .right
+        } else {
+            openURLInSplitPane(url)
         }
     }
 
@@ -144,7 +165,12 @@ public final class WorkspaceController: ObservableObject {
         if let right = splitState {
             right.openFile(url)
         } else {
-            splitState = ReaderState(initialURL: url)
+            let right = ReaderState(initialURL: url)
+            guard right.document != nil else {
+                right.cleanup()
+                return
+            }
+            splitState = right
         }
         activePane = .right
     }

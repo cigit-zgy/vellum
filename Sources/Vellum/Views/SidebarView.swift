@@ -17,29 +17,27 @@ private struct SidebarThumbnailCell: View {
 
     var body: some View {
         let taskKey = "\(ObjectIdentifier(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)"
+        let bounds = page.bounds(for: .cropBox)
+        let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
+        let width = min(132, 186 * ratio)
+        let height = ratio > 0 ? width / ratio : 186
+
         VStack(spacing: 6) {
             ZStack {
+                Color.white
                 if let image {
                     Image(nsImage: image)
                         .resizable()
                         .scaledToFit()
-                } else {
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                        .aspectRatio(0.72, contentMode: .fit)
                 }
             }
-            .frame(maxWidth: 132, maxHeight: 186)
-            .background(Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .strokeBorder(
-                        isCurrent ? Color.accentColor : Color.black.opacity(0.14),
-                        lineWidth: isCurrent ? 2.5 : 0.6
-                    )
-            )
-            .shadow(color: .black.opacity(isCurrent ? 0.22 : 0.12), radius: isCurrent ? 5 : 2.5, y: 1.5)
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+            .overlay {
+                RoundedRectangle(cornerRadius: 3)
+                    .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.6)
+            }
+            .shadow(color: .black.opacity(0.12), radius: 2.5, y: 1.5)
 
             Text("\(pageIndex + 1)")
                 .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
@@ -51,8 +49,13 @@ private struct SidebarThumbnailCell: View {
                     in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                 )
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity)
+        .background(
+            isCurrent ? Color.accentColor.opacity(0.19) : .clear,
+            in: RoundedRectangle(cornerRadius: 9)
+        )
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .overlay(alignment: .top) {
             if dropSide == .before {
                 RoundedRectangle(cornerRadius: 1.5)
@@ -115,6 +118,7 @@ struct SidebarView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
     @State private var sidebarDropIndicator: PageDropIndicator? = nil
+    @State private var visibleThumbnailIndices: Set<Int> = []
 
     var body: some View {
         Group {
@@ -127,18 +131,29 @@ struct SidebarView: View {
                             LazyVStack(spacing: 12) {
                                 ForEach(0..<doc.pageCount, id: \.self) { idx in
                                     if let page = doc.page(at: idx) {
-                                        SidebarThumbnailCell(
-                                            doc: doc,
-                                            page: page,
-                                            pageIndex: idx,
-                                            mutationToken: state.pageMutationToken,
-                                            isCurrent: state.currentPageIndex == idx,
-                                            dropSide: (sidebarDropIndicator?.index == idx) ? sidebarDropIndicator?.side : nil
-                                        )
-                                        .id(idx)
-                                        .onTapGesture {
+                                        Button {
                                             state.jumpToPage(idx + 1)
+                                        } label: {
+                                            SidebarThumbnailCell(
+                                                doc: doc,
+                                                page: page,
+                                                pageIndex: idx,
+                                                mutationToken: state.pageMutationToken,
+                                                isCurrent: state.currentPageIndex == idx,
+                                                dropSide: sidebarDropIndicator?.index == idx ? sidebarDropIndicator?.side : nil
+                                            )
                                         }
+                                        .buttonStyle(.plain)
+                                        .id(idx)
+                                        .onGeometryChange(for: Bool.self) { geometry in
+                                            guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                                            let row = geometry.frame(in: .scrollView)
+                                            return row.maxY > 0 && row.minY < viewport.height
+                                        } action: { visible in
+                                            if visible { visibleThumbnailIndices.insert(idx) }
+                                            else { visibleThumbnailIndices.remove(idx) }
+                                        }
+                                        .onDisappear { visibleThumbnailIndices.remove(idx) }
                                         .onDrag {
                                             let payload = "vellum-page|\(docToken)|\(idx)"
                                             return NSItemProvider(object: payload as NSString)
@@ -185,9 +200,12 @@ struct SidebarView: View {
                             .padding(.vertical, 12)
                             .padding(.horizontal, 10)
                         }
+                        .onAppear {
+                            if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex) }
+                        }
                         .onChange(of: state.currentPageIndex) { _, newIdx in
-                            withAnimation(.easeOut(duration: 0.20)) {
-                                proxy.scrollTo(newIdx, anchor: .center)
+                            if !visibleThumbnailIndices.contains(newIdx) {
+                                proxy.scrollTo(newIdx)
                             }
                         }
                     }

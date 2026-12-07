@@ -387,7 +387,7 @@ public final class ReaderState: ObservableObject {
         guard !hasUnsavedAnnotations else { return }
         guard let syncedDoc = PDFDocument(data: pdfData), syncedDoc.pageCount > 0 else { return }
         dismissAnnotationPopovers()
-        let snapshot = captureViewportSnapshot()
+        let snapshot = captureViewportSnapshot() ?? pendingRestorePosition
         self.documentGeneration += 1
         self.editHistory = []
         self.canUndo = false
@@ -429,7 +429,7 @@ public final class ReaderState: ObservableObject {
         }
 
         dismissAnnotationPopovers()
-        let snapshot = captureViewportSnapshot()
+        let snapshot = captureViewportSnapshot() ?? pendingRestorePosition
         self.documentGeneration += 1
         self.editHistory = []
         self.canUndo = false
@@ -482,6 +482,22 @@ public final class ReaderState: ObservableObject {
         )
     }
 
+    var canPrint: Bool {
+        guard let document else { return false }
+        return !document.isLocked && document.allowsPrinting && document.pageCount > 0
+    }
+
+    func printDocument(in window: NSWindow) {
+        guard canPrint, let document, window.attachedSheet == nil,
+              let printInfo = NSPrintInfo.shared.copy() as? NSPrintInfo,
+              let operation = document.printOperation(for: printInfo, scalingMode: .pageScaleToFit, autoRotate: true)
+        else { return }
+        operation.jobTitle = fileURL?.lastPathComponent ?? "Vellum"
+        operation.showsPrintPanel = true
+        operation.showsProgressPanel = true
+        operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+    }
+
     public func saveCurrentPosition(immediate: Bool = false) {
         guard AppSettings.shared.rememberPosition else { return }
         guard let url = fileURL, let snap = captureViewportSnapshot() else { return }
@@ -492,6 +508,8 @@ public final class ReaderState: ObservableObject {
         guard let pdfView, let doc = pdfView.document else { return }
         let idx = max(0, min(doc.pageCount - 1, oneBasedPage - 1))
         if let page = doc.page(at: idx) {
+            (pdfView as? InteractivePDFView)?.onExplicitNavigation?()
+            if currentPageIndex != idx { currentPageIndex = idx }
             pdfView.go(to: page)
         }
     }

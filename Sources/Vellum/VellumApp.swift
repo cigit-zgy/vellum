@@ -1,23 +1,10 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Reader Window Focus
-
-private struct ActiveWorkspaceKey: FocusedValueKey {
-    typealias Value = WorkspaceController
-}
-
-extension FocusedValues {
-    var activeWorkspace: WorkspaceController? {
-        get { self[ActiveWorkspaceKey.self] }
-        set { self[ActiveWorkspaceKey.self] = newValue }
-    }
-}
-
 @MainActor
 final class VellumAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSWindow.allowsAutomaticWindowTabbing = true
+        NSWindow.allowsAutomaticWindowTabbing = false
         AppSettings.shared.applyAppTheme()
         for arg in CommandLine.arguments.dropFirst() {
             if arg.lowercased().hasSuffix(".pdf") {
@@ -42,12 +29,11 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
 
 struct ReaderWindowRoot: View {
     let requestID: UUID?
-    @StateObject private var workspace = WorkspaceController()
+    @StateObject private var tabs = ReaderWindowTabs()
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        ContentView(workspace: workspace, windowRequestID: requestID)
-            .focusedSceneValue(\.activeWorkspace, workspace)
+        ReaderWindowBody(tabs: tabs, workspace: tabs.active, requestID: requestID)
             .onAppear {
                 WindowRouter.shared.openReaderScene = { [openWindow] id in
                     openWindow(id: "reader", value: id)
@@ -58,6 +44,26 @@ struct ReaderWindowRoot: View {
                     WindowRouter.shared.routeExternalURL(url)
                 }
             }
+    }
+}
+
+private struct ReaderWindowBody: View {
+    @ObservedObject var tabs: ReaderWindowTabs
+    @ObservedObject var workspace: WorkspaceController
+    let requestID: UUID?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !workspace.isPureFullScreen {
+                ReaderTopBar(tabs: tabs, workspace: workspace)
+            }
+            ContentView(workspace: workspace)
+                .id(workspace.tabID)
+        }
+        .frame(minWidth: 780, minHeight: 540)
+        .ignoresSafeArea(.container, edges: .top)
+        .background(PureFullScreenBridge(tabs: tabs, workspace: workspace, windowRequestID: requestID))
+        .focusedSceneObject(workspace)
     }
 }
 
@@ -73,7 +79,7 @@ struct VellumApp: App {
                 .environment(\.locale, settings.effectiveLocale)
         }
         .handlesExternalEvents(matching: ["vellum-open"])
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             VellumCommands()
         }
@@ -87,7 +93,7 @@ struct VellumApp: App {
 }
 
 struct VellumCommands: Commands {
-    @FocusedValue(\.activeWorkspace) private var focusedWorkspace
+    @FocusedObject private var focusedWorkspace: WorkspaceController?
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var clipboard = PDFPageClipboard.shared
     private var workspace: WorkspaceController? {
@@ -124,7 +130,7 @@ struct VellumCommands: Commands {
 
             Button(settings.t("关闭当前标签页", "Close Tab")) {
                 if let workspace {
-                    WindowRouter.shared.closeWindow(for: workspace)
+                    WindowRouter.shared.closeTab(workspace)
                 }
             }
             .keyboardShortcut("w", modifiers: .command)
@@ -143,6 +149,16 @@ struct VellumCommands: Commands {
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(active?.document == nil)
+        }
+
+        CommandGroup(replacing: .printItem) {
+            Button(settings.t("打印…", "Print…")) {
+                if let workspace {
+                    WindowRouter.shared.printDocument(in: workspace)
+                }
+            }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(active?.canPrint != true)
         }
 
         CommandGroup(replacing: .undoRedo) {
