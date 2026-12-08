@@ -25,6 +25,7 @@ private struct SidebarThumbnailCell: View {
     let pageIndex: Int
     let mutationToken: Int
     let isCurrent: Bool
+    let isSelected: Bool
     let dropSide: DropInsertSide?
 
     @State private var image: NSImage? = nil
@@ -49,28 +50,28 @@ private struct SidebarThumbnailCell: View {
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(isCurrent ? VellumPalette.accentColor : Color.black.opacity(0.12), lineWidth: isCurrent ? 2 : 0.5)
+                    .strokeBorder(isCurrent || isSelected ? VellumPalette.accentColor : Color.black.opacity(0.12), lineWidth: isCurrent || isSelected ? 2 : 0.5)
             }
             .shadow(color: .black.opacity(0.10), radius: 3, y: 1.5)
 
             Text("\(pageIndex + 1)")
                 .font(.system(size: NSFont.systemFontSize(for: .small), weight: isCurrent ? .semibold : .regular))
                 .monospacedDigit()
-                .foregroundStyle(isCurrent ? Color.white : .secondary)
+                .foregroundStyle(isCurrent || isSelected ? Color.white : .secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 1.5)
                 .background(
-                    isCurrent ? VellumPalette.accentColor : Color.clear,
+                    isCurrent || isSelected ? VellumPalette.accentColor : Color.clear,
                     in: Capsule()
                 )
         }
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity)
         .background(
-            isCurrent ? VellumPalette.accentColor.opacity(0.12) : .clear,
+            isCurrent || isSelected ? VellumPalette.accentColor.opacity(0.12) : .clear,
             in: RoundedRectangle(cornerRadius: VellumPalette.Radius.medium, style: .continuous)
         )
-        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+        .accessibilityAddTraits(isCurrent || isSelected ? .isSelected : [])
         .overlay(alignment: .top) {
             if dropSide == .before {
                 RoundedRectangle(cornerRadius: 1.5)
@@ -147,7 +148,7 @@ struct SidebarView: View {
                                 ForEach(0..<doc.pageCount, id: \.self) { idx in
                                     if let page = doc.page(at: idx) {
                                         Button {
-                                            state.jumpToPage(idx + 1)
+                                            handleThumbnailClick(idx)
                                         } label: {
                                             SidebarThumbnailCell(
                                                 doc: doc,
@@ -155,6 +156,7 @@ struct SidebarView: View {
                                                 pageIndex: idx,
                                                 mutationToken: state.pageMutationToken,
                                                 isCurrent: state.currentPageIndex == idx,
+                                                isSelected: state.selectedPageIndices.count > 1 && state.selectedPageIndices.contains(idx),
                                                 dropSide: sidebarDropIndicator?.index == idx ? sidebarDropIndicator?.side : nil
                                             )
                                         }
@@ -181,13 +183,19 @@ struct SidebarView: View {
                                             dropIndicator: $sidebarDropIndicator
                                         ))
                                         .contextMenu {
+                                            let targets = state.sidebarTargets(for: idx)
+                                            let count = targets?.count ?? state.selectedPageIndices.count
+                                            if count > 1 {
+                                                Text(settings.t("已选 \(count) 页", "\(count) pages selected"))
+                                                Divider()
+                                            }
                                             Button {
-                                                state.rotateSelectedPages(by: 90, explicitIndices: [idx])
+                                                state.rotateSelectedPages(by: 90, explicitIndices: targets)
                                             } label: {
                                                 Label(settings.t("顺时针旋转 90°", "Rotate Clockwise 90°"), systemImage: "rotate.right")
                                             }
                                             Button {
-                                                state.rotateSelectedPages(by: -90, explicitIndices: [idx])
+                                                state.rotateSelectedPages(by: -90, explicitIndices: targets)
                                             } label: {
                                                 Label(settings.t("逆时针旋转 90°", "Rotate Counterclockwise 90°"), systemImage: "rotate.left")
                                             }
@@ -198,17 +206,22 @@ struct SidebarView: View {
                                                 Label(settings.t("插入空白页", "Insert Blank Page"), systemImage: "doc.badge.plus")
                                             }
                                             Button {
-                                                state.copySelectedPages(explicitIndices: [idx])
+                                                state.copySelectedPages(explicitIndices: targets)
                                             } label: {
-                                                Label(settings.t("复制页面", "Copy Page"), systemImage: "doc.on.doc")
+                                                Label(settings.t("复制页面", "Copy Pages"), systemImage: "doc.on.doc")
+                                            }
+                                            Button {
+                                                state.extractSelectedPages(explicitIndices: targets)
+                                            } label: {
+                                                Label(settings.t("提取页面…", "Extract Pages…"), systemImage: "arrow.up.doc")
                                             }
                                             Divider()
                                             Button(role: .destructive) {
-                                                state.deleteSelectedPages(explicitIndices: [idx])
+                                                state.deleteSelectedPages(explicitIndices: targets)
                                             } label: {
-                                                Label(settings.t("删除页面", "Delete Page"), systemImage: "trash")
+                                                Label(count > 1 ? settings.t("删除 \(count) 页", "Delete \(count) Pages") : settings.t("删除页面", "Delete Page"), systemImage: "trash")
                                             }
-                                            .disabled(state.pageCount <= 1)
+                                            .disabled(state.pageCount <= 1 || count >= state.pageCount)
                                         }
                                     }
                                 }
@@ -220,6 +233,7 @@ struct SidebarView: View {
                             if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex) }
                         }
                         .onChange(of: state.currentPageIndex) { _, newIdx in
+                            state.syncSidebarSelectionToCurrentPage()
                             if !visibleThumbnailIndices.contains(newIdx) {
                                 proxy.scrollTo(newIdx)
                             }
@@ -365,6 +379,20 @@ struct SidebarView: View {
                 }
                 .listStyle(.sidebar)
             }
+        }
+    }
+
+    /// Preview-style selection: click selects and jumps, ⌘-click toggles, ⇧-click extends.
+    private func handleThumbnailClick(_ idx: Int) {
+        let flags = NSEvent.modifierFlags.intersection([.command, .shift])
+        if flags.isEmpty {
+            state.selectThumbnail(index: idx, commandPressed: false, shiftPressed: false)
+            state.jumpToPage(idx + 1)
+        } else {
+            if state.selectedPageIndices.isEmpty {
+                state.selectThumbnail(index: state.currentPageIndex, commandPressed: false, shiftPressed: false)
+            }
+            state.selectThumbnail(index: idx, commandPressed: flags.contains(.command), shiftPressed: flags.contains(.shift))
         }
     }
 

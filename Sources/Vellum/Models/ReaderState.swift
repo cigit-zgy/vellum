@@ -978,6 +978,29 @@ public final class ReaderState: ObservableObject {
         }
     }
 
+    /// Sidebar pages that a context-menu or key action should target.
+    public func sidebarTargets(for index: Int) -> [Int]? {
+        selectedPageIndices.count > 1 && selectedPageIndices.contains(index) ? nil : [index]
+    }
+
+    /// Keeps a single sidebar selection in step with scrolling, like Preview.
+    public func syncSidebarSelectionToCurrentPage() {
+        guard !showPageThumbnails, selectedPageIndices.count <= 1, pageCount > 0 else { return }
+        let cur = max(0, min(pageCount - 1, currentPageIndex))
+        if selectedPageIndices != [cur] {
+            selectedPageIndices = [cur]
+            lastSelectedPageIndex = cur
+        }
+    }
+
+    /// Collapses a sidebar multi-selection back to the current page (Esc).
+    public func syncSidebarSelectionToCurrentPageForcing() {
+        guard pageCount > 0 else { return }
+        let cur = max(0, min(pageCount - 1, currentPageIndex))
+        selectedPageIndices = [cur]
+        lastSelectedPageIndex = cur
+    }
+
     public func selectAllThumbnails() {
         guard pageCount > 0 else { return }
         selectedPageIndices = Set(0..<pageCount)
@@ -995,7 +1018,8 @@ public final class ReaderState: ObservableObject {
         if let explicit {
             return Array(Set(explicit.filter { $0 >= 0 && $0 < doc.pageCount })).sorted()
         }
-        if showPageThumbnails && !selectedPageIndices.isEmpty {
+        // Contact Sheet: any selection. Sidebar: a deliberate multi-selection (⌘/⇧-click).
+        if (showPageThumbnails && !selectedPageIndices.isEmpty) || selectedPageIndices.count > 1 {
             return selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
         }
         return [max(0, min(doc.pageCount - 1, currentPageIndex))]
@@ -1010,7 +1034,10 @@ public final class ReaderState: ObservableObject {
         guard let doc = document else { return }
         pageCount = doc.pageCount
         currentPageIndex = max(0, min(doc.pageCount - 1, currentPageIndex))
-        selectedPageIndices = showPageThumbnails ? newSelection.filter { $0 >= 0 && $0 < doc.pageCount } : []
+        let keepSidebarSelection = selectedPageIndices.count > 1
+        selectedPageIndices = (showPageThumbnails || keepSidebarSelection)
+            ? newSelection.filter { $0 >= 0 && $0 < doc.pageCount }
+            : []
         lastSelectedPageIndex = selectedPageIndices.sorted().last
         outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
         refreshAnnotationsIndex()
@@ -1198,7 +1225,7 @@ public final class ReaderState: ObservableObject {
     public func movePages(draggedSourceIndex: Int, to destinationSlot: Int) {
         guard let doc = document, draggedSourceIndex >= 0, draggedSourceIndex < doc.pageCount else { return }
         let moving: [Int]
-        if showPageThumbnails && selectedPageIndices.contains(draggedSourceIndex) {
+        if selectedPageIndices.contains(draggedSourceIndex) && (showPageThumbnails || selectedPageIndices.count > 1) {
             moving = selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
         } else {
             moving = [draggedSourceIndex]

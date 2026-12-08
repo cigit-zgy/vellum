@@ -159,6 +159,18 @@ struct VellumCommands: Commands {
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(active?.document == nil)
+
+            Divider()
+
+            Button(settings.t("导出…", "Export…")) {
+                active?.exportDocument()
+            }
+            .disabled(active?.document == nil)
+
+            Button(settings.t("导出为 PDF…", "Export as PDF…")) {
+                active?.exportAsPDF()
+            }
+            .disabled(active?.document == nil)
         }
 
         CommandGroup(replacing: .printItem) {

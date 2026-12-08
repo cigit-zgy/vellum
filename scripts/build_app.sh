@@ -9,6 +9,14 @@ INSTALL_PATH="/Applications/${APP_NAME}.app"
 
 cd "$ROOT_DIR"
 
+# A stable signing identity keeps macOS privacy grants (Downloads, Documents) across rebuilds.
+# Ad-hoc signatures change every build, so TCC treats each build as a new app and asks again.
+SIGN_IDENTITY="${VELLUM_SIGN_IDENTITY:-human-in-loop Local Code Signing}"
+if ! security find-identity -v -p codesigning | grep -qF "\"$SIGN_IDENTITY\""; then
+    echo "Warning: signing identity '$SIGN_IDENTITY' not found; falling back to ad-hoc signing." >&2
+    SIGN_IDENTITY="-"
+fi
+
 echo "==> [1/4] Compiling Release binary (SwiftPM)..."
 swift build -c release
 
@@ -138,9 +146,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.8.0</string>
+    <string>2.9.0</string>
     <key>CFBundleVersion</key>
-    <string>13</string>
+    <string>14</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -182,7 +190,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 PLIST
 
 xattr -cr "$APP_BUNDLE"
-codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> [4/4] Staging & atomically installing to $INSTALL_PATH..."
@@ -197,7 +205,7 @@ trap cleanup_staging EXIT
 
 ditto --noextattr --norsrc "$APP_BUNDLE" "$STAGE_PATH"
 xattr -cr "$STAGE_PATH"
-codesign --force --deep --sign - "$STAGE_PATH"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_PATH"
 codesign --verify --deep --strict "$STAGE_PATH"
 test -x "$STAGE_PATH/Contents/MacOS/${APP_NAME}"
 

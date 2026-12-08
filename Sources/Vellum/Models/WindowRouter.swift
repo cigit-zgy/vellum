@@ -143,8 +143,8 @@ final class WindowRouter {
 
     func closeTab(_ workspace: WorkspaceController, pane: WorkspacePane? = nil) {
         guard let entry = entry(containing: workspace), let tabs = entry.tabs else { return }
-        if workspace.hasDistinctComparison {
-            workspace.closeComparedPane(pane ?? workspace.activePane)
+        if workspace.isSplitViewActive {
+            workspace.closePane(pane ?? workspace.activePane)
             return
         }
         if tabs.tabs.count == 1 {

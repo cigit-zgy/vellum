@@ -72,7 +72,8 @@ public struct ContentView: View {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
                                     workspace.setContactSheetVisible(false, for: workspace.primaryState)
                                 }
-                            }
+                            },
+                            onClosePane: { workspace.closePane(.left) }
                         )
                         .id(workspace.primaryState.windowID)
                         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
@@ -87,7 +88,8 @@ public struct ContentView: View {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
                                     workspace.setContactSheetVisible(false, for: rightState)
                                 }
-                            }
+                            },
+                            onClosePane: { workspace.closePane(.right) }
                         )
                         .id(rightState.windowID)
                         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
@@ -285,10 +287,12 @@ private struct ReaderTabButton: View {
         HStack(spacing: 2) {
             tabSegment(.left, state: tab.primaryState)
             if hasPair, let right = tab.splitState {
-                ComparisonZipper()
-                    .stroke(VellumPalette.accentColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
-                    .frame(width: 10, height: 13)
-                    .padding(.horizontal, 3)
+                Image(systemName: "paperclip")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(VellumPalette.accentColor)
+                    .rotationEffect(.degrees(-45))
+                    .frame(width: 14, height: 14)
+                    .padding(.horizontal, 2)
                     .accessibilityLabel(settings.t("已配对的分屏对比", "Linked comparison"))
                     .help(settings.t("拖动任一标签可一起移动", "Drag either tab to move the pair"))
                 tabSegment(.right, state: right)
@@ -331,7 +335,7 @@ private struct ReaderTabButton: View {
             .draggable(ReaderTabDrag(id: tab.tabID))
 
             Button {
-                WindowRouter.shared.closeTab(tab, pane: pane)
+                WindowRouter.shared.closeTab(tab, pane: hasPair ? pane : nil)
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))
@@ -377,6 +381,12 @@ private struct ReaderTabButton: View {
             tab.showFileInFinder(state.fileURL)
         }
         .disabled(state.fileURL == nil)
+        Button(settings.t("导出…", "Export…")) {
+            tabs.select(tab)
+            if hasPair { tab.activePane = pane }
+            state.exportDocument()
+        }
+        .disabled(state.document == nil)
 
         Divider()
 
@@ -413,24 +423,6 @@ private struct ReaderTabButton: View {
         Button(settings.t("关闭标签页", "Close Tab")) {
             WindowRouter.shared.closeTab(tab, pane: pane)
         }
-    }
-}
-
-private struct ComparisonZipper: Shape {
-    func path(in rect: CGRect) -> Path {
-        let x = rect.midX
-        let y = rect.minY
-        var path = Path()
-        path.move(to: CGPoint(x: x - 3, y: y + 1))
-        path.addLine(to: CGPoint(x: x - 3, y: y + 9))
-        path.move(to: CGPoint(x: x + 3, y: y + 1))
-        path.addLine(to: CGPoint(x: x + 3, y: y + 9))
-        for (offset, side) in [(2.0, -1.0), (4.0, 1.0), (6.0, -1.0), (8.0, 1.0)] {
-            path.move(to: CGPoint(x: x + side * 3, y: y + offset))
-            path.addLine(to: CGPoint(x: x, y: y + offset))
-        }
-        path.addRoundedRect(in: CGRect(x: x - 1.5, y: y + 9, width: 3, height: 3), cornerSize: CGSize(width: 1, height: 1))
-        return path
     }
 }
 
@@ -489,6 +481,8 @@ private struct ReaderPaneView: View {
     let onActivatePane: () -> Void
     let onOpenFilePanel: () -> Void
     let onCloseContactSheet: () -> Void
+    var onClosePane: (() -> Void)? = nil
+    @State private var isHovering = false
 
     private var contactSheetSpring: Animation {
         .spring(response: 0.34, dampingFraction: 0.87)
@@ -586,7 +580,27 @@ private struct ReaderPaneView: View {
                 }
             }
             .animation(contactSheetSpring, value: state.showPageThumbnails)
+            .overlay(alignment: .topTrailing) {
+                if let onClosePane, !isPureFullScreen {
+                    Button(action: onClosePane) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .vellumGlassCapsule(interactive: true)
+                    .padding(.top, 10)
+                    .padding(.trailing, 22)
+                    .opacity(isHovering || isFocusedPane ? 1 : 0)
+                    .help(settings.t("关闭此侧分屏", "Close This Side"))
+                    .accessibilityLabel(settings.t("关闭此侧分屏", "Close This Side"))
+                    .zIndex(40)
+                }
+            }
         }
+        .onHover { isHovering = $0 }
         .simultaneousGesture(TapGesture().onEnded {
             if !isFocusedPane {
                 onActivatePane()

@@ -261,6 +261,20 @@ struct PureFullScreenBridge: NSViewRepresentable {
                         }
                     }
 
+                    // Sidebar thumbnail multi-selection (⌘/⇧-click): Delete or ⌘⌫ removes pages, Esc clears.
+                    if !state.showPageThumbnails, self.workspace.showSidebar, state.sidebarTab == .thumbnails,
+                       !(window.firstResponder is NSTextView) {
+                        let isDeleteKey = event.keyCode == 51 || event.keyCode == 117
+                        if isDeleteKey && (state.selectedPageIndices.count > 1 || flags == .command) {
+                            state.deleteSelectedPages()
+                            return nil
+                        }
+                        if event.keyCode == 53 && state.selectedPageIndices.count > 1 {
+                            state.syncSidebarSelectionToCurrentPageForcing()
+                            return nil
+                        }
+                    }
+
                     // Escape key (53)
                     if event.keyCode == 53 {
                         if state.showPageThumbnails {

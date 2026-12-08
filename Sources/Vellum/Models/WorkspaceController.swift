@@ -204,8 +204,9 @@ public final class WorkspaceController: ObservableObject {
         activePane = .left
     }
 
-    func closeComparedPane(_ pane: WorkspacePane) {
-        guard hasDistinctComparison else { return }
+    /// Closes one side of a Split View (same PDF or two PDFs) and keeps the other.
+    func closePane(_ pane: WorkspacePane) {
+        guard splitState != nil else { return }
         if pane == .right {
             closeSplitView()
         } else if primaryState.confirmDiscardOrSaveIfDirty() {
