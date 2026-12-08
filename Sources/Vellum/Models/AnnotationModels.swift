@@ -77,6 +77,8 @@ public struct ExistingAnnotationContext {
     public let kind: AnnotationKind
     public let color: AnnotationColor
     public let anchorPoint: CGPoint
+    /// Opens the note editor immediately (used by "Highlight & add note").
+    public var openNoteEditor: Bool = false
 }
 
 /// Unified chronological undo entry covering both annotations and page structure edits,
@@ -310,11 +312,14 @@ public enum AnnotationEngine {
 
                 var quoted = ""
                 if kind.isTextMarkup {
-                    if let sel = page.selection(for: annot.bounds), let str = sel.string {
-                        quoted = str
-                            .replacingOccurrences(of: "\n", with: " ")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
+                    // Per-line quads avoid pulling in neighbouring text that the padded bounds overlap.
+                    let quads = quadRectsInPageSpace(for: annot)
+                    let pieces = quads.isEmpty
+                        ? [page.selection(for: annot.bounds)?.string].compactMap { $0 }
+                        : quads.compactMap { page.selection(for: $0.insetBy(dx: 0, dy: $0.height * 0.2))?.string }
+                    quoted = pieces.joined(separator: " ")
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 let uid = "\(pageIdx)-\(aIdx)-\(ObjectIdentifier(annot).hashValue)"
                 result.append(AnnotationItem(

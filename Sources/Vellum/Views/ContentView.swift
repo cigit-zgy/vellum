@@ -21,6 +21,7 @@ public struct ContentView: View {
             HStack(spacing: 0) {
                 if workspace.showSidebar && !workspace.isPureFullScreen {
                     SidebarView(state: focusedState)
+                        .id(focusedState.windowID)
                         .frame(width: ReaderSidebarMetrics.width(
                             for: sidebarDragWidth ?? workspace.sidebarWidth,
                             availableWidth: availableWidth
@@ -127,6 +128,7 @@ struct ReaderTopBar: View {
     @ObservedObject var tabs: ReaderWindowTabs
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     private var focusedState: ReaderState { workspace.focusedState }
 
@@ -166,8 +168,15 @@ struct ReaderTopBar: View {
                 }
         }
         .frame(height: 38)
-        .background(.regularMaterial)
-        .overlay(alignment: .bottom) { Divider() }
+        .background {
+            ZStack {
+                Rectangle().fill(.bar)
+                VellumPalette.sidebarBackground(colorScheme).opacity(0.55)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(VellumPalette.hairlineBorder(colorScheme)).frame(height: 0.5)
+        }
     }
 
     private var sidebarMenu: some View {
@@ -267,6 +276,7 @@ private struct ReaderTabButton: View {
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var dropTargeted = false
+    @State private var hoveredPane: WorkspacePane?
 
     private var isActive: Bool { tabs.active === tab }
     private var hasPair: Bool { tab.hasDistinctComparison }
@@ -276,7 +286,7 @@ private struct ReaderTabButton: View {
             tabSegment(.left, state: tab.primaryState)
             if hasPair, let right = tab.splitState {
                 ComparisonZipper()
-                    .stroke(.secondary, style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
+                    .stroke(VellumPalette.accentColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
                     .frame(width: 10, height: 13)
                     .padding(.horizontal, 3)
                     .accessibilityLabel(settings.t("已配对的分屏对比", "Linked comparison"))
@@ -286,11 +296,11 @@ private struct ReaderTabButton: View {
         }
         .padding(2)
         .background(
-            Color.primary.opacity(hasPair ? 0.07 : 0.035),
-            in: RoundedRectangle(cornerRadius: 8)
+            hasPair ? VellumPalette.selectionFill(colorScheme) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .overlay(alignment: .leading) {
-            if dropTargeted { Capsule().fill(Color.accentColor).frame(width: 2) }
+            if dropTargeted { Capsule().fill(VellumPalette.accentColor).frame(width: 2) }
         }
         .dropDestination(for: ReaderTabDrag.self) { items, _ in
             guard let item = items.first else { return false }
@@ -330,13 +340,28 @@ private struct ReaderTabButton: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .opacity(selected || hoveredPane == pane ? 1 : 0)
             .accessibilityLabel(settings.t("关闭标签页", "Close Tab"))
         }
+        .foregroundStyle(selected ? Color.primary : Color.secondary)
         .frame(minWidth: 102, idealWidth: 200, maxWidth: 238)
-        .background(
-            Color.primary.opacity(selected ? (colorScheme == .dark ? 0.17 : 0.10) : 0),
-            in: RoundedRectangle(cornerRadius: 6)
-        )
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(VellumPalette.floatingSurface(colorScheme).opacity(colorScheme == .dark ? 0.9 : 1))
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 1.5, y: 0.5)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.5)
+                    )
+            } else if hoveredPane == pane {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(VellumPalette.selectionFill(colorScheme))
+            }
+        }
+        .onHover { inside in
+            if inside { hoveredPane = pane } else if hoveredPane == pane { hoveredPane = nil }
+        }
         .contextMenu { tabMenu(pane, state: state) }
     }
 
@@ -457,6 +482,7 @@ private struct ReaderPaneView: View {
     let isPureFullScreen: Bool
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var searchFieldFocused: Bool
 
     let isFocusedPane: Bool
@@ -472,7 +498,11 @@ private struct ReaderPaneView: View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 if state.document != nil {
-                    VellumPDFView(state: state, isPureFullScreen: isPureFullScreen)
+                    VellumPDFView(
+                        state: state,
+                        isPureFullScreen: isPureFullScreen,
+                        onActivate: isFocusedPane ? nil : onActivatePane
+                    )
                         .ignoresSafeArea(isPureFullScreen ? .all : .container, edges: isPureFullScreen ? .all : .bottom)
                         .scaleEffect(state.showPageThumbnails ? 1.045 : 1.0)
                         .opacity(state.showPageThumbnails ? 0 : 1)
@@ -524,7 +554,7 @@ private struct ReaderPaneView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .vellumGlassRounded(5, interactive: true)
+                    .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
                     .padding(.top, 12)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(25)
@@ -541,14 +571,14 @@ private struct ReaderPaneView: View {
                     VStack {
                         Spacer()
                         HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
+                            Image(systemName: state.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(state.statusIsError ? Color.orange : VellumPalette.accentColor)
                             Text(msg)
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .vellumGlassRounded(5)
+                        .vellumGlassRounded(VellumPalette.Radius.medium)
                         .padding(.bottom, 18)
                     }
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -565,6 +595,9 @@ private struct ReaderPaneView: View {
         .onChange(of: state.showSearchBar) { _, shown in
             if shown { searchFieldFocused = true }
         }
+        .onChange(of: state.searchFocusToken) { _, _ in
+            searchFieldFocused = true
+        }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             handleDrop(providers)
         }
@@ -578,10 +611,11 @@ private struct ReaderPaneView: View {
                 .textFieldStyle(.plain)
                 .frame(width: 220)
                 .focused($searchFieldFocused)
-                .onSubmit { state.performSearch(state.searchQuery) }
+                .onSubmit { state.submitSearch() }
             if !state.searchHits.isEmpty {
                 Text("\(state.activeSearchIndex + 1) / \(state.searchHits.count)")
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                 Button { state.previousSearchHit() } label: { Image(systemName: "chevron.up") }
                     .buttonStyle(.plain)
@@ -601,41 +635,44 @@ private struct ReaderPaneView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .vellumGlassRounded(5, interactive: true)
+        .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
     }
 
     private var welcomeDropZone: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "doc.text.magnifyingglass")
-                .font(.system(size: 48, weight: .light))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 18) {
+            Image(systemName: "text.book.closed")
+                .font(.system(size: 44, weight: .ultraLight))
+                .foregroundStyle(VellumPalette.accentColor)
             Text("Vellum")
-                .font(.system(size: 26, weight: .semibold))
+                .font(.system(size: 34, weight: .regular, design: .serif))
             Text(settings.t(
-                "拖入任意文档，或按 ⌘O 打开\n划词即弹彩色标注 · 顶部菜单支持左右分屏对比 · ⌃⌘F 纯净全屏",
-                "Drop any PDF here or press ⌘O to open\nSelect text to annotate · Split View in top menu · ⌃⌘F Pure Full Screen"
+                "拖入任意文档，或按 ⌘O 打开\n划词即弹彩色标注 · 右键标签可左右分屏对比 · ⌃⌘F 纯净全屏",
+                "Drop any PDF here or press ⌘O to open\nSelect text to annotate · Right-click a tab for Split View · ⌃⌘F Pure Full Screen"
             ))
             .font(.system(size: 13))
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
-            .lineSpacing(5)
+            .lineSpacing(6)
             HStack(spacing: 12) {
                 Button(settings.t("打开文件…", "Open File…")) {
                     onOpenFilePanel()
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.large)
 
                 Button(settings.t("偏好设置", "Preferences")) {
                     openSettings()
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
                 .controlSize(.large)
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
+        .background(VellumPalette.canvasBackground(colorScheme))
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -647,6 +684,9 @@ private struct ReaderPaneView: View {
             if let first = urls.first {
                 onActivatePane()
                 state.openFile(first)
+            }
+            for extra in urls.dropFirst() {
+                WindowRouter.shared.routeExternalURL(extra)
             }
         }
         return true

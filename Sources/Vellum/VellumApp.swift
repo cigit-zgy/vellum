@@ -22,6 +22,11 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // windowShouldClose is not called on ⌘Q, so unsaved annotations must be resolved here.
+        WindowRouter.shared.confirmCloseAll() ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         WindowRouter.shared.saveAllPositionsImmediately()
     }
@@ -75,6 +80,7 @@ struct VellumApp: App {
     var body: some Scene {
         WindowGroup(id: "reader", for: UUID.self) { $requestID in
             ReaderWindowRoot(requestID: requestID)
+                .tint(VellumPalette.accentColor)
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
         }
@@ -86,6 +92,7 @@ struct VellumApp: App {
 
         Settings {
             PreferencesView()
+                .tint(VellumPalette.accentColor)
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
         }
@@ -129,9 +136,12 @@ struct VellumCommands: Commands {
             .disabled(active?.fileURL == nil)
 
             Button(settings.t("关闭当前标签页", "Close Tab")) {
-                if let workspace {
-                    WindowRouter.shared.closeTab(workspace)
+                // Settings and other non-reader windows keep their native ⌘W behavior.
+                guard WindowRouter.shared.isReaderWindow(NSApp.keyWindow), let workspace else {
+                    NSApp.keyWindow?.performClose(nil)
+                    return
                 }
+                WindowRouter.shared.closeTab(workspace)
             }
             .keyboardShortcut("w", modifiers: .command)
             .disabled(workspace == nil)
@@ -163,10 +173,19 @@ struct VellumCommands: Commands {
 
         CommandGroup(replacing: .undoRedo) {
             Button(settings.t("撤销", "Undo")) {
-                active?.undoLastEdit()
+                // Text fields (find bar, note editor) keep their own text undo.
+                if NSApp.keyWindow?.firstResponder is NSTextView {
+                    NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                } else {
+                    active?.undoLastEdit()
+                }
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(!(active?.canUndo ?? false))
+
+            Button(settings.t("重做", "Redo")) {
+                NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+            }
+            .keyboardShortcut("z", modifiers: [.command, .shift])
         }
 
         CommandGroup(replacing: .sidebar) {
@@ -278,6 +297,7 @@ struct VellumCommands: Commands {
 
             Button(settings.t("查找…", "Find…")) {
                 active?.showSearchBar = true
+                active?.searchFocusToken += 1
             }
             .keyboardShortcut("f", modifiers: .command)
             Button(settings.t("查找下一个", "Find Next")) { active?.nextSearchHit() }
@@ -336,12 +356,12 @@ struct VellumCommands: Commands {
             Button(settings.t("顺时针旋转 90°", "Rotate Clockwise 90°")) {
                 active?.rotateSelectedPages(by: 90)
             }
-            .disabled(active?.document == nil)
+            .disabled(active?.document == nil || ((active?.showPageThumbnails ?? false) && (active?.selectedPageIndices.isEmpty ?? true)))
 
-            Button(settings.t("逆时针旋转 90°", "Rotate Counter-Clockwise 90°")) {
+            Button(settings.t("逆时针旋转 90°", "Rotate Counterclockwise 90°")) {
                 active?.rotateSelectedPages(by: -90)
             }
-            .disabled(active?.document == nil)
+            .disabled(active?.document == nil || ((active?.showPageThumbnails ?? false) && (active?.selectedPageIndices.isEmpty ?? true)))
 
             Divider()
 

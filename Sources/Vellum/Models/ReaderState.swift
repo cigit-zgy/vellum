@@ -84,7 +84,8 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
 }
 
 public struct OutlineNode: Identifiable {
-    public let id = UUID()
+    /// Stable index-path id so List expansion state survives hot reloads and page edits.
+    public let id: String
     public let rawLabel: String
     public let destination: PDFDestination?
     public let children: [OutlineNode]?
@@ -97,7 +98,7 @@ public struct OutlineNode: Identifiable {
         guard let root else { return [] }
         var nodes: [OutlineNode] = (0..<root.numberOfChildren).compactMap { idx in
             guard let child = root.child(at: idx) else { return nil }
-            return makeNode(child)
+            return makeNode(child, path: "\(idx)")
         }
         // Auto-unwrap single top-level wrapper node (e.g., paper title wrapping all sections)
         while nodes.count == 1, let kids = nodes[0].children, !kids.isEmpty {
@@ -106,14 +107,15 @@ public struct OutlineNode: Identifiable {
         return nodes
     }
 
-    private static func makeNode(_ item: PDFOutline) -> OutlineNode {
+    private static func makeNode(_ item: PDFOutline, path: String) -> OutlineNode {
         let title = (item.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = item.destination ?? (item.action as? PDFActionGoTo)?.destination
         let kids: [OutlineNode] = (0..<item.numberOfChildren).compactMap { idx in
             guard let c = item.child(at: idx) else { return nil }
-            return makeNode(c)
+            return makeNode(c, path: "\(path)/\(idx)")
         }
         return OutlineNode(
+            id: path,
             rawLabel: title,
             destination: dest,
             children: kids.isEmpty ? nil : kids
@@ -216,6 +218,10 @@ public final class ReaderState: ObservableObject {
 
     // Status toast & reload counters
     @Published public var statusMessage: String?
+    @Published public var statusIsError: Bool = false
+    /// Bumped by ⌘F so an already-open find bar regains focus.
+    @Published public var searchFocusToken: Int = 0
+    private var lastSearchedQuery: String = ""
     @Published public var reloadTriggerCount: Int = 0
     @Published public var pdfViewAttachToken: Int = 0
 
@@ -295,16 +301,16 @@ public final class ReaderState: ObservableObject {
         if let current = canonicalFilePath, current == canonicalNew, document != nil {
             return
         }
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
+            let s = AppSettings.shared
+            showToast(s.t("无法打开文档", "Unable to open PDF file"), isError: true)
+            return
+        }
+        // Only ask to discard edits once the replacement is known to open.
         guard confirmDiscardOrSaveIfDirty() else { return }
 
         saveCurrentPosition(immediate: true)
         dismissAnnotationPopovers()
-
-        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
-            let s = AppSettings.shared
-            showToast(s.t("无法打开文档", "Unable to open PDF file"))
-            return
-        }
 
         let s = AppSettings.shared
         let saved: SavedPosition? = s.rememberPosition ? PositionStore.shared.position(for: url) : nil
@@ -614,6 +620,13 @@ public final class ReaderState: ObservableObject {
         case let .documentSnapshot(snapshotData):
             guard let restoredDoc = PDFDocument(data: snapshotData), restoredDoc.pageCount > 0 else { return }
             let snap = captureViewportSnapshot()
+            dismissAnnotationPopovers()
+            // Older annotation entries reference pages of the replaced document; drop them.
+            editHistory.removeAll { entry in
+                if case .documentSnapshot = entry.payload { return false }
+                return true
+            }
+            canUndo = !editHistory.isEmpty
             self.pendingRestorePosition = snap
             self.document = restoredDoc
             finishPageMutation(
@@ -678,7 +691,8 @@ public final class ReaderState: ObservableObject {
                 page: first.page,
                 kind: kind,
                 color: color,
-                anchorPoint: ctx.anchorPoint
+                anchorPoint: ctx.anchorPoint,
+                openNoteEditor: true
             )
         } else {
             dismissAnnotationPopovers()
@@ -847,7 +861,7 @@ public final class ReaderState: ObservableObject {
 
         guard let pdfData = doc.dataRepresentation() else {
             hasUnsavedAnnotations = true
-            showToast(s.t("保存失败：无法序列化文档", "Save failed: unable to serialize PDF"))
+            showToast(s.t("保存失败：无法序列化文档", "Save failed: unable to serialize PDF"), isError: true)
             return false
         }
 
@@ -874,7 +888,7 @@ public final class ReaderState: ObservableObject {
         } catch {
             watcher?.endSelfWrite(writtenSignature: nil)
             hasUnsavedAnnotations = true
-            showToast(s.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"))
+            showToast(s.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"), isError: true)
             return false
         }
     }
@@ -911,7 +925,7 @@ public final class ReaderState: ObservableObject {
                 try md.write(to: dest, atomically: true, encoding: .utf8)
                 showToast(s.t("已导出至 \(dest.lastPathComponent)", "Exported to \(dest.lastPathComponent)"))
             } catch {
-                showToast(s.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)"))
+                showToast(s.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)"), isError: true)
             }
         }
     }
@@ -1004,6 +1018,12 @@ public final class ReaderState: ObservableObject {
         reloadTriggerCount += 1
         pdfView?.layoutDocumentView()
         pdfView?.needsDisplay = true
+        if showSearchBar && !searchQuery.isEmpty {
+            performSearch(searchQuery, moveToFirstHit: false)
+        } else {
+            searchHits = []
+            pdfView?.highlightedSelections = nil
+        }
         let ok = persistMutationAndCheck()
         let s = AppSettings.shared
         if ok || !s.autoSaveAnnotations {
@@ -1102,7 +1122,7 @@ public final class ReaderState: ObservableObject {
         if PDFPageClipboard.shared.copy(pages: pages) {
             showToast(s.t("已复制 \(pages.count) 页", "Copied \(pages.count) page(s)"))
         } else {
-            showToast(s.t("复制页面失败", "Failed to copy page(s)"))
+            showToast(s.t("复制页面失败", "Failed to copy page(s)"), isError: true)
         }
     }
 
@@ -1110,7 +1130,7 @@ public final class ReaderState: ObservableObject {
         guard let doc = document else { return }
         let pages = PDFPageClipboard.shared.makePagesForPaste()
         guard !pages.isEmpty else {
-            showToast(AppSettings.shared.t("剪贴板中没有可粘贴的页面", "No copied pages in clipboard"))
+            showToast(AppSettings.shared.t("剪贴板中没有可粘贴的页面", "No copied pages in clipboard"), isError: true)
             return
         }
 
@@ -1147,7 +1167,7 @@ public final class ReaderState: ObservableObject {
             if extracted.write(to: dest) {
                 showToast(s.t("已提取 \(targets.count) 页至 \(dest.lastPathComponent)", "Extracted \(targets.count) page(s) to \(dest.lastPathComponent)"))
             } else {
-                showToast(s.t("提取失败", "Extract failed"))
+                showToast(s.t("提取失败", "Extract failed"), isError: true)
             }
         }
     }
@@ -1158,7 +1178,7 @@ public final class ReaderState: ObservableObject {
         guard !targets.isEmpty else { return }
         let s = AppSettings.shared
         if targets.count >= doc.pageCount {
-            showToast(s.t("至少需要保留 1 页，无法删除全部页面", "Cannot delete all pages — at least 1 page must remain"))
+            showToast(s.t("至少需要保留 1 页，无法删除全部页面", "Cannot delete all pages — at least 1 page must remain"), isError: true)
             return
         }
 
@@ -1196,8 +1216,9 @@ public final class ReaderState: ObservableObject {
 
     // MARK: - Search
 
-    public func performSearch(_ query: String) {
+    public func performSearch(_ query: String, moveToFirstHit: Bool = true) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastSearchedQuery = trimmed
         guard !trimmed.isEmpty, let doc = document else {
             searchHits = []
             activeSearchIndex = 0
@@ -1222,11 +1243,16 @@ public final class ReaderState: ObservableObject {
                 snippet: String(snippet.prefix(110))
             ))
         }
+        let previousIndex = activeSearchIndex
         searchHits = hits
-        activeSearchIndex = 0
         pdfView?.highlightedSelections = hits.map(\.selection)
-        if let first = hits.first {
-            selectSearchHit(at: 0, focus: first)
+        if moveToFirstHit {
+            activeSearchIndex = 0
+            if let first = hits.first {
+                selectSearchHit(at: 0, focus: first)
+            }
+        } else {
+            activeSearchIndex = hits.isEmpty ? 0 : min(previousIndex, hits.count - 1)
         }
     }
 
@@ -1242,8 +1268,19 @@ public final class ReaderState: ObservableObject {
     public func nextSearchHit() { selectSearchHit(at: activeSearchIndex + 1) }
     public func previousSearchHit() { selectSearchHit(at: activeSearchIndex - 1) }
 
-    public func showToast(_ text: String) {
+    /// Return in the find field: advance when the query is unchanged, otherwise search anew.
+    public func submitSearch() {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, trimmed == lastSearchedQuery, !searchHits.isEmpty {
+            nextSearchHit()
+        } else {
+            performSearch(searchQuery)
+        }
+    }
+
+    public func showToast(_ text: String, isError: Bool = false) {
         guard AppSettings.shared.showStatusToast else { return }
+        statusIsError = isError
         statusMessage = text
         statusDismissTask?.cancel()
         let item = DispatchWorkItem { [weak self] in

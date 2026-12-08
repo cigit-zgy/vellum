@@ -32,9 +32,15 @@ public enum SyncTeXService {
         let y = Int(max(0, pageHeight - pagePoint.y).rounded())
         let spec = "\(page1):\(x):\(y):\(pdfURL.path)"
 
-        return await Task.detached(priority: .userInitiated) {
+        let baseDir = pdfURL.deletingLastPathComponent()
+        let raw = await Task.detached(priority: .userInitiated) {
             runSyncTeXBlocking(synctexBin: synctexBin, spec: spec, timeoutSeconds: timeoutSeconds)
         }.value
+        guard let raw else { return nil }
+        // latexmk / -output-directory builds report paths like "./main.tex" relative to the PDF.
+        guard !raw.file.hasPrefix("/") else { return raw }
+        let resolved = URL(fileURLWithPath: raw.file, relativeTo: baseDir).standardizedFileURL.path
+        return SyncTeXLocation(file: resolved, line: raw.line, column: raw.column)
     }
 
     private static func runSyncTeXBlocking(

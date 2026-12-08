@@ -86,19 +86,26 @@ public final class WorkspaceController: ObservableObject {
         showSidebar = visible
     }
 
+    private var anyPaneInContactSheet: Bool {
+        primaryState.showPageThumbnails || (splitState?.showPageThumbnails ?? false)
+    }
+
     public func setContactSheetVisible(_ visible: Bool, for target: ReaderState? = nil) {
         let pane = target ?? focusedState
         guard pane.document != nil else { return }
         if visible {
             if !pane.showPageThumbnails {
-                sidebarBeforeContactSheet = showSidebar
+                // Remember the sidebar only for the first pane entering the grid, outside Pure Full Screen.
+                if !anyPaneInContactSheet && !isPureFullScreen {
+                    sidebarBeforeContactSheet = showSidebar
+                }
                 showSidebar = false
                 pane.setPageThumbnailsVisible(true)
             }
         } else {
             if pane.showPageThumbnails {
                 pane.setPageThumbnailsVisible(false)
-                if !isPureFullScreen {
+                if !isPureFullScreen && !anyPaneInContactSheet {
                     showSidebar = sidebarBeforeContactSheet
                 }
             }
@@ -112,7 +119,7 @@ public final class WorkspaceController: ObservableObject {
 
     public func togglePureFullScreen() {
         if !isPureFullScreen {
-            sidebarBeforePureFullScreen = showSidebar
+            sidebarBeforePureFullScreen = anyPaneInContactSheet ? sidebarBeforeContactSheet : showSidebar
             showSidebar = false
             focusedState.dismissAnnotationPopovers()
             isPureFullScreen = true
@@ -120,7 +127,9 @@ public final class WorkspaceController: ObservableObject {
         } else {
             isPureFullScreen = false
             showFullScreenHoverBar = false
-            if !focusedState.showPageThumbnails {
+            if anyPaneInContactSheet {
+                sidebarBeforeContactSheet = sidebarBeforePureFullScreen
+            } else {
                 showSidebar = sidebarBeforePureFullScreen
             }
         }
@@ -130,7 +139,9 @@ public final class WorkspaceController: ObservableObject {
         guard isPureFullScreen else { return }
         isPureFullScreen = false
         showFullScreenHoverBar = false
-        if !focusedState.showPageThumbnails {
+        if anyPaneInContactSheet {
+            sidebarBeforeContactSheet = sidebarBeforePureFullScreen
+        } else {
             showSidebar = sidebarBeforePureFullScreen
         }
     }

@@ -30,7 +30,7 @@ private struct SidebarThumbnailCell: View {
     @State private var image: NSImage? = nil
 
     var body: some View {
-        let taskKey = "\(ObjectIdentifier(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)"
+        let taskKey = "\(ThumbnailImageCache.docKey(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)"
         let bounds = page.bounds(for: .cropBox)
         let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
         let width = min(ReaderSidebarMetrics.thumbnailWidth, 186 * ratio)
@@ -46,12 +46,12 @@ private struct SidebarThumbnailCell: View {
                 }
             }
             .frame(width: width, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: 3))
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 3)
-                    .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.6)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(isCurrent ? VellumPalette.accentColor : Color.black.opacity(0.12), lineWidth: isCurrent ? 2 : 0.5)
             }
-            .shadow(color: .black.opacity(0.12), radius: 2.5, y: 1.5)
+            .shadow(color: .black.opacity(0.10), radius: 3, y: 1.5)
 
             Text("\(pageIndex + 1)")
                 .font(.system(size: NSFont.systemFontSize(for: .small), weight: isCurrent ? .semibold : .regular))
@@ -60,21 +60,21 @@ private struct SidebarThumbnailCell: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 1.5)
                 .background(
-                    isCurrent ? Color.accentColor : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    isCurrent ? VellumPalette.accentColor : Color.clear,
+                    in: Capsule()
                 )
         }
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity)
         .background(
-            isCurrent ? Color.accentColor.opacity(0.19) : .clear,
-            in: RoundedRectangle(cornerRadius: 9)
+            isCurrent ? VellumPalette.accentColor.opacity(0.12) : .clear,
+            in: RoundedRectangle(cornerRadius: VellumPalette.Radius.medium, style: .continuous)
         )
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .overlay(alignment: .top) {
             if dropSide == .before {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.accentColor)
+                    .fill(VellumPalette.accentColor)
                     .frame(height: 3)
                     .padding(.horizontal, 12)
             }
@@ -82,7 +82,7 @@ private struct SidebarThumbnailCell: View {
         .overlay(alignment: .bottom) {
             if dropSide == .after {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.accentColor)
+                    .fill(VellumPalette.accentColor)
                     .frame(height: 3)
                     .padding(.horizontal, 12)
             }
@@ -90,7 +90,7 @@ private struct SidebarThumbnailCell: View {
         .contentShape(Rectangle())
         .onAppear {
             if let hit = ThumbnailImageCache.shared.cachedThumbnail(
-                docID: ObjectIdentifier(doc),
+                docID: ThumbnailImageCache.docKey(doc),
                 mutationToken: mutationToken,
                 index: pageIndex,
                 rotation: page.rotation,
@@ -102,7 +102,7 @@ private struct SidebarThumbnailCell: View {
         .task(id: taskKey) {
             let loaded = await ThumbnailImageCache.shared.loadThumbnailCooperative(
                 for: page,
-                docID: ObjectIdentifier(doc),
+                docID: ThumbnailImageCache.docKey(doc),
                 mutationToken: mutationToken,
                 index: pageIndex,
                 pixelWidth: 136
@@ -176,6 +176,7 @@ struct SidebarView: View {
                                         .onDrop(of: [.plainText, .fileURL], delegate: SidebarThumbnailDropDelegate(
                                             targetIndex: idx,
                                             expectedDocToken: docToken,
+                                            cellHeight: sidebarCellHeight(for: page),
                                             state: state,
                                             dropIndicator: $sidebarDropIndicator
                                         ))
@@ -183,12 +184,12 @@ struct SidebarView: View {
                                             Button {
                                                 state.rotateSelectedPages(by: 90, explicitIndices: [idx])
                                             } label: {
-                                                Label(settings.t("顺时针旋转 90°", "Rotate Right"), systemImage: "rotate.right")
+                                                Label(settings.t("顺时针旋转 90°", "Rotate Clockwise 90°"), systemImage: "rotate.right")
                                             }
                                             Button {
                                                 state.rotateSelectedPages(by: -90, explicitIndices: [idx])
                                             } label: {
-                                                Label(settings.t("逆时针旋转 90°", "Rotate Left"), systemImage: "rotate.left")
+                                                Label(settings.t("逆时针旋转 90°", "Rotate Counterclockwise 90°"), systemImage: "rotate.left")
                                             }
                                             Divider()
                                             Button {
@@ -234,19 +235,23 @@ struct SidebarView: View {
                 } else {
                     List(state.outlineNodes, children: \.children) { node in
                         Button {
-                            if let dest = node.destination {
+                            if let dest = node.destination, dest.page?.document === state.document {
                                 state.pdfView?.go(to: dest)
                             }
                         } label: {
                             HStack(spacing: 6) {
                                 Text(node.displayLabel(english: settings.isEnglish))
                                     .lineLimit(2)
-                                    .font(.system(size: 12.5))
+                                    .font(.system(size: 13))
                                 Spacer(minLength: 4)
                                 if let page = node.destination?.page, let doc = state.document {
-                                    Text("\(doc.index(for: page) + 1)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
+                                    let index = doc.index(for: page)
+                                    if index != NSNotFound {
+                                        Text("\(index + 1)")
+                                            .font(.system(size: 11))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 }
                             }
                             .contentShape(Rectangle())
@@ -277,7 +282,7 @@ struct SidebarView: View {
                                 .frame(width: 14, height: 14)
                                 .overlay(
                                     Circle().strokeBorder(
-                                        state.annotationColorFilter == swatch ? Color.primary : Color.black.opacity(0.24),
+                                        state.annotationColorFilter == swatch ? Color.primary : Color.primary.opacity(0.22),
                                         lineWidth: state.annotationColorFilter == swatch ? 1.8 : 0.7
                                     )
                                 )
@@ -316,14 +321,16 @@ struct SidebarView: View {
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     Text(settings.t("第 \(item.pageIndex + 1) 页", "Page \(item.pageIndex + 1)"))
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 11))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.tertiary)
                                 }
 
                                 if !item.quotedText.isEmpty {
                                     Text(item.quotedText)
-                                        .font(.system(size: 12))
+                                        .font(.system(size: 13, design: .serif))
                                         .lineLimit(3)
+                                        .lineSpacing(2)
                                         .foregroundStyle(.primary)
                                 }
 
@@ -331,7 +338,7 @@ struct SidebarView: View {
                                     HStack(alignment: .top, spacing: 4) {
                                         Image(systemName: "note.text")
                                             .font(.system(size: 10))
-                                            .foregroundStyle(Color.accentColor)
+                                            .foregroundStyle(VellumPalette.accentColor)
                                             .padding(.top, 2)
                                         Text(item.noteText)
                                             .font(.system(size: 11.5))
@@ -361,6 +368,15 @@ struct SidebarView: View {
         }
     }
 
+    /// Mirrors SidebarThumbnailCell sizing (thumbnail + label + vertical padding).
+    private func sidebarCellHeight(for page: PDFPage) -> CGFloat {
+        let bounds = page.bounds(for: .cropBox)
+        let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
+        let width = min(ReaderSidebarMetrics.thumbnailWidth, 186 * ratio)
+        let height = ratio > 0 ? width / ratio : 186
+        return height + 6 + 18 + 14
+    }
+
     @ViewBuilder
     private func emptyHint(_ text: String) -> some View {
         VStack {
@@ -381,11 +397,12 @@ struct SidebarView: View {
 private struct SidebarThumbnailDropDelegate: DropDelegate {
     let targetIndex: Int
     let expectedDocToken: String
+    let cellHeight: CGFloat
     let state: ReaderState
     @Binding var dropIndicator: PageDropIndicator?
 
     private func computeSide(for info: DropInfo) -> DropInsertSide {
-        info.location.y > 95 ? .after : .before
+        info.location.y > cellHeight / 2 ? .after : .before
     }
 
     func dropEntered(info: DropInfo) {

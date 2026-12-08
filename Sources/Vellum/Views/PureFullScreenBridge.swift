@@ -54,6 +54,8 @@ struct PureFullScreenBridge: NSViewRepresentable {
         private var savedTitleVisibility: NSWindow.TitleVisibility = .visible
         private var savedTitlebarTransparent: Bool = false
         private var savedPresentationOptions: NSApplication.PresentationOptions = []
+        /// Native full screen the user entered before Pure Full Screen; kept on exit.
+        private var wasNativeFullScreenBeforePure = false
         nonisolated(unsafe) private var keyMonitor: Any?
         nonisolated(unsafe) private var mouseMonitor: Any?
         nonisolated(unsafe) private var notifTokens: [NSObjectProtocol] = []
@@ -170,7 +172,9 @@ struct PureFullScreenBridge: NSViewRepresentable {
                 }
             })
 
-            if AppSettings.shared.rememberWindowSize {
+            // AppKit allows one window per autosave name; later windows cascade instead.
+            if AppSettings.shared.rememberWindowSize,
+               !NSApp.windows.contains(where: { $0 !== window && $0.frameAutosaveName == "VellumReaderWindow" }) {
                 window.setFrameAutosaveName("VellumReaderWindow")
             }
 
@@ -195,11 +199,16 @@ struct PureFullScreenBridge: NSViewRepresentable {
 
         func syncWindowChrome() {
             guard let window else { return }
-            let title = workspace.windowTitle
+            // Title and proxy icon follow the focused pane in Split View.
+            let title = workspace.tabTitle(for: workspace.activePane)
             if window.title != title { window.title = title }
-            let url = workspace.primaryState.fileURL
+            let url = workspace.focusedState.fileURL
             if window.representedURL != url { window.representedURL = url }
             syncPureFullScreen(desired: workspace.isPureFullScreen, on: window)
+            if !appliedPureFullScreen {
+                // Traffic lights can stay hidden after tab switches out of Pure Full Screen.
+                setStandardButtonsHidden(false, on: window)
+            }
         }
 
         private func installMonitorsIfNeeded() {
@@ -219,6 +228,12 @@ struct PureFullScreenBridge: NSViewRepresentable {
                             self.tabs.advance(by: -1)
                             return nil
                         }
+                    }
+
+                    if state.document != nil, flags == .command, chars == "=" {
+                        // ⌘= zooms in on US layouts, matching Preview.
+                        state.zoomIn()
+                        return nil
                     }
 
                     if state.document != nil, chars == "f",
@@ -308,6 +323,7 @@ struct PureFullScreenBridge: NSViewRepresentable {
 
             let isNativeFullScreen = window.styleMask.contains(.fullScreen)
             if desired {
+                wasNativeFullScreenBeforePure = isNativeFullScreen
                 savedTitleVisibility = window.titleVisibility
                 savedTitlebarTransparent = window.titlebarAppearsTransparent
                 savedPresentationOptions = NSApp.presentationOptions
@@ -324,9 +340,10 @@ struct PureFullScreenBridge: NSViewRepresentable {
                 }
             } else {
                 restoreChrome(on: window)
-                if isNativeFullScreen {
+                if isNativeFullScreen && !wasNativeFullScreenBeforePure {
                     window.toggleFullScreen(nil)
                 }
+                wasNativeFullScreenBeforePure = false
             }
         }
 

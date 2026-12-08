@@ -10,17 +10,28 @@ final class ThumbnailImageCache {
     static let shared = ThumbnailImageCache()
     private let cache = NSCache<NSString, NSImage>()
 
+    /// Weak-keyed per-document identity: ObjectIdentifier can be reused after a document
+    /// deallocates, which used to serve a previous document's thumbnails.
+    private let identities = NSMapTable<PDFDocument, NSString>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+
     private init() {
         cache.countLimit = 500
     }
 
-    func cachedThumbnail(docID: ObjectIdentifier, mutationToken: Int, index: Int, rotation: Int, pixelWidth: CGFloat) -> NSImage? {
+    static func docKey(_ doc: PDFDocument) -> String {
+        if let existing = shared.identities.object(forKey: doc) { return existing as String }
+        let fresh = UUID().uuidString as NSString
+        shared.identities.setObject(fresh, forKey: doc)
+        return fresh as String
+    }
+
+    func cachedThumbnail(docID: String, mutationToken: Int, index: Int, rotation: Int, pixelWidth: CGFloat) -> NSImage? {
         let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
         let key = "\(docID)-\(mutationToken)-\(index)-\(rotation)-\(bucket)" as NSString
         return cache.object(forKey: key)
     }
 
-    func loadThumbnailCooperative(for page: PDFPage, docID: ObjectIdentifier, mutationToken: Int, index: Int, pixelWidth: CGFloat) async -> NSImage? {
+    func loadThumbnailCooperative(for page: PDFPage, docID: String, mutationToken: Int, index: Int, pixelWidth: CGFloat) async -> NSImage? {
         let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
         let rot = page.rotation
         let key = "\(docID)-\(mutationToken)-\(index)-\(rot)-\(bucket)" as NSString
@@ -74,7 +85,7 @@ private struct ContactSheetCardImage: View {
     @State private var image: NSImage? = nil
 
     var body: some View {
-        let taskKey = "\(ObjectIdentifier(doc))-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))"
+        let taskKey = "\(ThumbnailImageCache.docKey(doc))-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))"
         ZStack(alignment: .topTrailing) {
             Group {
                 if let image {
@@ -82,19 +93,19 @@ private struct ContactSheetCardImage: View {
                         .resizable()
                         .scaledToFit()
                 } else {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous)
                         .fill(Color.primary.opacity(0.06))
                         .aspectRatio(0.72, contentMode: .fit)
                 }
             }
             .frame(maxWidth: cardWidth, maxHeight: cardWidth * 1.42)
             .background(Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous))
             .shadow(color: .black.opacity(isSelected ? 0.28 : 0.16), radius: isSelected ? 10 : 5, y: 3)
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous)
                     .strokeBorder(
-                        dropSide != nil ? Color.accentColor : (isSelected ? Color.accentColor : Color.primary.opacity(0.12)),
+                        dropSide != nil ? VellumPalette.accentColor : (isSelected ? VellumPalette.accentColor : Color.primary.opacity(0.12)),
                         lineWidth: dropSide != nil ? 2.6 : (isSelected ? 2.4 : 0.7)
                     )
             )
@@ -102,7 +113,7 @@ private struct ContactSheetCardImage: View {
             if isSelected {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 18))
-                    .foregroundStyle(.white, Color.accentColor)
+                    .foregroundStyle(.white, VellumPalette.accentColor)
                     .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
                     .offset(x: 6, y: -6)
             }
@@ -110,7 +121,7 @@ private struct ContactSheetCardImage: View {
         .overlay(alignment: .leading) {
             if dropSide == .before {
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor)
+                    .fill(VellumPalette.accentColor)
                     .frame(width: 4)
                     .offset(x: -10)
             }
@@ -118,14 +129,14 @@ private struct ContactSheetCardImage: View {
         .overlay(alignment: .trailing) {
             if dropSide == .after {
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor)
+                    .fill(VellumPalette.accentColor)
                     .frame(width: 4)
                     .offset(x: 10)
             }
         }
         .onAppear {
             if let hit = ThumbnailImageCache.shared.cachedThumbnail(
-                docID: ObjectIdentifier(doc),
+                docID: ThumbnailImageCache.docKey(doc),
                 mutationToken: mutationToken,
                 index: index,
                 rotation: page.rotation,
@@ -137,7 +148,7 @@ private struct ContactSheetCardImage: View {
         .task(id: taskKey) {
             let loaded = await ThumbnailImageCache.shared.loadThumbnailCooperative(
                 for: page,
-                docID: ObjectIdentifier(doc),
+                docID: ThumbnailImageCache.docKey(doc),
                 mutationToken: mutationToken,
                 index: index,
                 pixelWidth: cardWidth
@@ -219,7 +230,7 @@ public struct PageThumbnailsView: View {
             VellumGlassGroup(spacing: 6) {
                 HStack(spacing: 4) {
                     toolbarActionButton(
-                        title: settings.t("插入空白页", "Insert Page"),
+                        title: settings.t("插入空白页", "Insert Blank Page"),
                         icon: "doc.badge.plus",
                         disabled: state.document == nil
                     ) {
@@ -239,7 +250,7 @@ public struct PageThumbnailsView: View {
                     toolbarActionButton(
                         title: settings.t("旋转", "Rotate"),
                         icon: "rotate.right",
-                        disabled: state.document == nil
+                        disabled: state.selectedPageIndices.isEmpty
                     ) {
                         state.rotateSelectedPages(by: 90)
                     }
@@ -279,7 +290,7 @@ public struct PageThumbnailsView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .vellumGlassRounded(5, interactive: true)
+                .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
             }
 
             Spacer(minLength: 8)
@@ -287,8 +298,9 @@ public struct PageThumbnailsView: View {
             HStack(spacing: 8) {
                 if !state.selectedPageIndices.isEmpty {
                     Text(settings.t("已选 \(state.selectedPageIndices.count) 页", "\(state.selectedPageIndices.count) selected"))
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(VellumPalette.accentColor)
                 }
 
                 Button(state.selectedPageIndices.count == state.pageCount
@@ -334,7 +346,7 @@ public struct PageThumbnailsView: View {
             .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -361,12 +373,12 @@ public struct PageThumbnailsView: View {
 
             Text("\(index + 1)")
                 .font(.system(size: 12, weight: isSelected || isCurrent ? .semibold : .regular, design: .monospaced))
-                .foregroundStyle(isSelected ? Color.white : (isCurrent ? Color.accentColor : .secondary))
+                .foregroundStyle(isSelected ? Color.white : (isCurrent ? VellumPalette.accentColor : .secondary))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(
-                    isSelected ? Color.accentColor : (isCurrent ? Color.accentColor.opacity(0.14) : Color.clear),
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    isSelected ? VellumPalette.accentColor : (isCurrent ? VellumPalette.accentColor.opacity(0.14) : Color.clear),
+                    in: RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous)
                 )
         }
         .padding(6)

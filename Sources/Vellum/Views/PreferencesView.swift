@@ -133,7 +133,7 @@ public struct PreferencesView: View {
                             .font(.system(size: 12, weight: .medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
-                            .vellumGlassRounded(5)
+                            .vellumGlassRounded(VellumPalette.Radius.medium)
                     }
                 }
 
@@ -202,7 +202,7 @@ public struct PreferencesView: View {
                                         .frame(width: 24, height: 24)
                                         .overlay(
                                             Circle().strokeBorder(
-                                                settings.defaultAnnotationColor == swatch ? Color.primary : Color.black.opacity(0.24),
+                                                settings.defaultAnnotationColor == swatch ? Color.primary : Color.primary.opacity(0.22),
                                                 lineWidth: settings.defaultAnnotationColor == swatch ? 2.2 : 0.8
                                             )
                                         )

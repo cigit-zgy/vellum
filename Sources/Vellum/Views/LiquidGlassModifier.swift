@@ -1,23 +1,56 @@
 import AppKit
 import SwiftUI
 
-/// 1:1 native macOS Apple Preview color & surface tokens adapting cleanly to Light and Dark modes.
+/// Design tokens: Apple Preview layout with Claude's warm palette.
+/// Warm neutrals instead of cool grays, a single terracotta accent, soft continuous corners.
 public enum VellumPalette {
+    // MARK: Accent (Claude terracotta)
+
+    /// AppKit accent: #D97757 light / #E08A6E dark.
+    public static let nsAccent = NSColor(name: "VellumAccent") { appearance in
+        isDark(appearance)
+            ? NSColor(srgbRed: 0.878, green: 0.541, blue: 0.431, alpha: 1)
+            : NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1)
+    }
+
+    public static let accentColor = Color(nsColor: nsAccent)
+
     public static func accent(_ scheme: ColorScheme) -> Color {
-        Color.accentColor
+        accentColor
+    }
+
+    // MARK: Surfaces
+
+    /// PDF canvas behind pages: warm paper gray #E9E7E0 light / warm charcoal #262624 dark.
+    public static let nsCanvas = NSColor(name: "VellumCanvas") { appearance in
+        isDark(appearance)
+            ? NSColor(srgbRed: 0.149, green: 0.149, blue: 0.141, alpha: 1)
+            : NSColor(srgbRed: 0.914, green: 0.906, blue: 0.878, alpha: 1)
+    }
+
+    public static func canvasBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.149, green: 0.149, blue: 0.141)
+            : Color(red: 0.914, green: 0.906, blue: 0.878)
     }
 
     public static func sidebarBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(nsColor: .windowBackgroundColor).opacity(0.65)
-            : Color(nsColor: .controlBackgroundColor)
+            ? Color(red: 0.165, green: 0.161, blue: 0.153).opacity(0.72)
+            : Color(red: 0.961, green: 0.953, blue: 0.929).opacity(0.72)
     }
 
-    /// Exact Apple Preview PDF canvas backdrop (#323232 dark / #E5E5E5 light).
-    public static func canvasBackground(_ scheme: ColorScheme) -> Color {
+    /// Floating panels and popovers: ivory #FAF9F5 light / #30302E dark.
+    public static func floatingSurface(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.196, green: 0.196, blue: 0.196)
-            : Color(red: 0.898, green: 0.898, blue: 0.898)
+            ? Color(red: 0.188, green: 0.188, blue: 0.180)
+            : Color(red: 0.980, green: 0.976, blue: 0.961)
+    }
+
+    public static func nsFloatingSurface(isDark: Bool, alpha: CGFloat) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.188, green: 0.188, blue: 0.180, alpha: alpha)
+            : NSColor(srgbRed: 0.980, green: 0.976, blue: 0.961, alpha: alpha)
     }
 
     public static func controlSurface(_ scheme: ColorScheme) -> Color {
@@ -25,7 +58,24 @@ public enum VellumPalette {
     }
 
     public static func hairlineBorder(_ scheme: ColorScheme) -> Color {
-        Color(nsColor: .separatorColor)
+        scheme == .dark ? Color.white.opacity(0.10) : Color(red: 0.24, green: 0.20, blue: 0.14).opacity(0.13)
+    }
+
+    /// Selected-row / selected-tab fill in warm neutral.
+    public static func selectionFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color(red: 0.24, green: 0.20, blue: 0.14).opacity(0.085)
+    }
+
+    // MARK: Shape
+
+    public enum Radius {
+        public static let small: CGFloat = 6
+        public static let medium: CGFloat = 10
+        public static let large: CGFloat = 14
+    }
+
+    private static func isDark(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight]).map { $0 == .darkAqua || $0 == .vibrantDark } ?? false
     }
 }
 
@@ -46,11 +96,7 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     private var adaptiveSurfaceColor: Color {
-        if colorScheme == .dark {
-            return Color(red: 0.175, green: 0.175, blue: 0.178).opacity(tintOpacity)
-        } else {
-            return Color(red: 0.975, green: 0.975, blue: 0.980).opacity(tintOpacity)
-        }
+        VellumPalette.floatingSurface(colorScheme).opacity(tintOpacity)
     }
 
     public func body(content: Content) -> some View {
@@ -70,7 +116,7 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
                     }
                     .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.6))
                     .glassEffect(glassBase, in: shape)
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 14, y: 5)
             } else {
                 frostedFallback(content)
             }
@@ -78,7 +124,7 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
             content
                 .background(adaptiveSurfaceColor, in: shape)
                 .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.13), radius: 10, y: 4)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 14, y: 5)
         }
     }
 
@@ -92,7 +138,7 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
                 }
             }
             .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.15), radius: 12, y: 4)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 14, y: 5)
     }
 }
 
@@ -105,7 +151,7 @@ public extension View {
         modifier(VellumGlassModifier(shape: Capsule(), interactive: interactive))
     }
 
-    func vellumGlassRounded(_ radius: CGFloat = 5, interactive: Bool = false) -> some View {
+    func vellumGlassRounded(_ radius: CGFloat = VellumPalette.Radius.medium, interactive: Bool = false) -> some View {
         modifier(VellumGlassModifier(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), interactive: interactive))
     }
 }

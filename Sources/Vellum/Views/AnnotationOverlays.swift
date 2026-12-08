@@ -26,7 +26,7 @@ public struct SelectionAnnotationBubble: View {
                                 .frame(width: 20, height: 20)
                                 .overlay(
                                     Circle().strokeBorder(
-                                        swatch == settings.defaultAnnotationColor ? Color.primary.opacity(0.85) : Color.black.opacity(0.24),
+                                        swatch == settings.defaultAnnotationColor ? Color.primary.opacity(0.85) : Color.primary.opacity(0.22),
                                         lineWidth: swatch == settings.defaultAnnotationColor ? 1.8 : 0.8
                                     )
                                 )
@@ -80,7 +80,7 @@ public struct SelectionAnnotationBubble: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .vellumGlassRounded(5, interactive: true)
+            .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
         }
         .position(x: pos.x, y: pos.y)
     }
@@ -121,10 +121,10 @@ public struct EditAnnotationBubble: View {
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .frame(width: 26, height: 24)
                                     .background(
-                                        context.kind == kind ? Color.accentColor.opacity(0.24) : Color.clear,
+                                        context.kind == kind ? VellumPalette.accentColor.opacity(0.24) : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     )
-                                    .foregroundStyle(context.kind == kind ? Color.accentColor : .primary)
+                                    .foregroundStyle(context.kind == kind ? VellumPalette.accentColor : .primary)
                             }
                             .buttonStyle(.plain)
                             .help(kind.label(english: settings.isEnglish))
@@ -143,7 +143,7 @@ public struct EditAnnotationBubble: View {
                                 .frame(width: 19, height: 19)
                                 .overlay(
                                     Circle().strokeBorder(
-                                        swatch == context.color ? Color.primary : Color.black.opacity(0.22),
+                                        swatch == context.color ? Color.primary : Color.primary.opacity(0.22),
                                         lineWidth: swatch == context.color ? 2.0 : 0.8
                                     )
                                 )
@@ -162,7 +162,7 @@ public struct EditAnnotationBubble: View {
                 } label: {
                     Image(systemName: (noteDraft.isEmpty ? "note.text" : "note.text.badge.plus"))
                         .font(.system(size: 13))
-                        .foregroundStyle(showNoteField || !noteDraft.isEmpty ? Color.accentColor : .primary)
+                        .foregroundStyle(showNoteField || !noteDraft.isEmpty ? VellumPalette.accentColor : .primary)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
@@ -213,19 +213,19 @@ public struct EditAnnotationBubble: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .vellumGlassRounded(5, interactive: true)
+        .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
         .position(x: pos.x, y: pos.y)
         .onAppear {
             let existing = (context.annotation.contents ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             noteDraft = existing
-            if !existing.isEmpty {
+            if !existing.isEmpty || context.openNoteEditor {
                 showNoteField = true
             }
         }
         .onChange(of: ObjectIdentifier(context.annotation)) { _, _ in
             let existing = (context.annotation.contents ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             noteDraft = existing
-            showNoteField = !existing.isEmpty
+            showNoteField = !existing.isEmpty || context.openNoteEditor
         }
     }
 
@@ -281,7 +281,7 @@ public struct PureFullScreenTopBar: View {
                 state.isAreaSelectionMode.toggle()
             } label: {
                 Image(systemName: "rectangle.dashed")
-                    .foregroundStyle(state.isAreaSelectionMode ? Color.accentColor : .primary)
+                    .foregroundStyle(state.isAreaSelectionMode ? VellumPalette.accentColor : .primary)
             }
             .buttonStyle(.plain)
             .help(settings.t("区域框选标注", "Area box annotation"))
@@ -308,6 +308,6 @@ public struct PureFullScreenTopBar: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .vellumGlassRounded(5, interactive: true)
+        .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
     }
 }

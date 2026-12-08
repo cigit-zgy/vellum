@@ -205,6 +205,21 @@ final class WindowRouter {
         routePendingURLs()
     }
 
+    /// Asks every reader window to resolve unsaved edits; used by ⌘Q.
+    func confirmCloseAll() -> Bool {
+        for entry in entries {
+            guard let tabs = entry.tabs else { continue }
+            if !tabs.confirmClose() { return false }
+        }
+        return true
+    }
+
+    /// True when the key window is a registered reader window (not Settings or a panel).
+    func isReaderWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        return entries.contains { $0.window === window }
+    }
+
     func saveAllPositionsImmediately() {
         let active = lastActiveWorkspace
         for entry in entries {

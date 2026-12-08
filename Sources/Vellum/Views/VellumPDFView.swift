@@ -18,7 +18,8 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         blendingMode = .withinWindow
         state = .active
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 0.8
         alphaValue = 0
@@ -68,14 +69,13 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         }
 
         let effectiveAlpha = enableGlass ? max(0.15, min(0.95, tintOpacity)) : 0.96
+        tintOverlay.layer?.backgroundColor = VellumPalette.nsFloatingSurface(isDark: isDark, alpha: effectiveAlpha).cgColor
         if isDark {
-            tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.175, green: 0.175, blue: 0.178, alpha: effectiveAlpha).cgColor
-            layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-            label.textColor = NSColor.white.withAlphaComponent(0.92)
+            layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            label.textColor = NSColor(srgbRed: 0.96, green: 0.95, blue: 0.92, alpha: 0.92)
         } else {
-            tintOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.975, green: 0.975, blue: 0.980, alpha: effectiveAlpha).cgColor
-            layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
-            label.textColor = NSColor.black.withAlphaComponent(0.86)
+            layer?.borderColor = NSColor(srgbRed: 0.24, green: 0.20, blue: 0.14, alpha: 0.13).cgColor
+            label.textColor = NSColor(srgbRed: 0.16, green: 0.15, blue: 0.13, alpha: 0.88)
         }
     }
 
@@ -116,6 +116,8 @@ final class NativeScrollPageHUD: NSVisualEffectView {
 /// and native 120Hz bottom-right scroll page HUD.
 public final class InteractivePDFView: PDFView {
     var onExplicitNavigation: (() -> Void)?
+    /// Focuses this pane in Split View; mouse events bypass SwiftUI tap gestures.
+    var onActivate: (() -> Void)?
     public var onDropPDF: ((URL) -> Void)?
     public var onSyncTeXClick: ((Int, NSPoint, CGFloat) -> Void)?
     public var onTextSelectionPopover: ((PDFSelection, CGPoint) -> Void)?
@@ -198,6 +200,7 @@ public final class InteractivePDFView: PDFView {
     // MARK: Mouse Interactions
 
     public override func mouseDown(with event: NSEvent) {
+        onActivate?()
         let locInView = convert(event.locationInWindow, from: nil)
         mouseDownPoint = locInView
 
@@ -207,7 +210,9 @@ public final class InteractivePDFView: PDFView {
                 let pageIdx = doc.index(for: page)
                 let pt = convert(locInView, to: page)
                 let pageBounds = page.bounds(for: displayBox)
-                onSyncTeXClick?(pageIdx, pt, pageBounds.height)
+                // Normalize against a non-zero crop box origin before SyncTeX's top-left flip.
+                let local = NSPoint(x: pt.x - pageBounds.minX, y: pt.y - pageBounds.minY)
+                onSyncTeXClick?(pageIdx, local, pageBounds.height)
                 return
             }
         }
@@ -342,12 +347,14 @@ private struct HUDStyleKey: Equatable {
 public struct VellumPDFView: NSViewRepresentable {
     @ObservedObject public var state: ReaderState
     public let isPureFullScreen: Bool
+    public var onActivate: (() -> Void)?
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(state: ReaderState, isPureFullScreen: Bool = false) {
+    public init(state: ReaderState, isPureFullScreen: Bool = false, onActivate: (() -> Void)? = nil) {
         self.state = state
         self.isPureFullScreen = isPureFullScreen
+        self.onActivate = onActivate
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -390,6 +397,7 @@ public struct VellumPDFView: NSViewRepresentable {
         if state.pdfView !== view {
             state.pdfView = view
         }
+        view.onActivate = onActivate
 
         if view.isAreaSelectionMode != state.isAreaSelectionMode {
             view.isAreaSelectionMode = state.isAreaSelectionMode
@@ -426,7 +434,10 @@ public struct VellumPDFView: NSViewRepresentable {
             NSAnimationContext.endGrouping()
 
             if let query = deferredSearch, !query.isEmpty {
-                state.performSearch(query)
+                // Defer out of the view update and keep the restored viewport in place.
+                DispatchQueue.main.async { [weak state] in
+                    state?.performSearch(query, moveToFirstHit: false)
+                }
             }
 
             let coordinator = context.coordinator
@@ -595,8 +606,8 @@ public struct VellumPDFView: NSViewRepresentable {
         let warmth = max(0.3, min(1.3, settings.warmthIntensity))
         let contrast = max(0.75, min(1.05, settings.darkContrast))
         let previewCanvas = isDarkChrome
-            ? NSColor(srgbRed: 0.196, green: 0.196, blue: 0.196, alpha: 1.0)
-            : NSColor(srgbRed: 0.898, green: 0.898, blue: 0.898, alpha: 1.0)
+            ? NSColor(srgbRed: 0.149, green: 0.149, blue: 0.141, alpha: 1.0)
+            : NSColor(srgbRed: 0.914, green: 0.906, blue: 0.878, alpha: 1.0)
 
         switch state.appearance {
         case .original:
@@ -622,7 +633,7 @@ public struct VellumPDFView: NSViewRepresentable {
             soften?.setValue(contrast, forKey: kCIInputContrastKey)
             soften?.setValue(0.92, forKey: kCIInputSaturationKey)
             view.contentFilters = [invert, hue, soften].compactMap { $0 }
-            view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.90, green: 0.90, blue: 0.89, alpha: 1.0), inverted: true)
+            view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.88, green: 0.88, blue: 0.89, alpha: 1.0), inverted: true)
         }
     }
 
