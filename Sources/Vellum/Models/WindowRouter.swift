@@ -29,19 +29,34 @@ final class ReaderWindowTabs: ObservableObject {
         select(tabs[(index + offset + tabs.count) % tabs.count])
     }
 
-    func insert(_ tab: WorkspaceController, before target: WorkspaceController? = nil) {
-        let index = target.flatMap { target in tabs.firstIndex { $0 === target } } ?? tabs.endIndex
+    /// Inserts `tab` at `index` (`0...count`; nil appends) and makes it the active tab.
+    func insert(_ tab: WorkspaceController, at index: Int? = nil) {
+        let index = min(max(0, index ?? tabs.count), tabs.count)
         tabs.insert(tab, at: index)
         select(tab)
     }
 
-    func move(_ tab: WorkspaceController, before target: WorkspaceController?) {
-        guard tab !== target, let source = tabs.firstIndex(where: { $0 === tab }) else { return }
-        var reordered = tabs
-        reordered.remove(at: source)
-        let index = target.flatMap { target in reordered.firstIndex { $0 === target } } ?? reordered.endIndex
-        reordered.insert(tab, at: index)
-        tabs = reordered
+    /// Insertion slot (`0...count`) a tab dropped on `side` of `target` lands in; nil = the end of the tab bar.
+    func dropSlot(relativeTo target: WorkspaceController?, side: DropInsertSide) -> Int {
+        guard let target, let index = tabs.firstIndex(where: { $0 === target }) else { return tabs.count }
+        return side == .before ? index : index + 1
+    }
+
+    /// Index `tab` ends up at when moved to insertion slot `slot`, or nil when the order would stay the same.
+    func landingIndex(of tab: WorkspaceController, forSlot slot: Int) -> Int? {
+        guard let source = tabs.firstIndex(where: { $0 === tab }) else { return nil }
+        let landing = source < slot ? slot - 1 : slot
+        return landing == source ? nil : landing
+    }
+
+    /// Moves `tab` to insertion slot `slot` (`0...count`), so any two tabs can be swapped.
+    @discardableResult
+    func move(_ tab: WorkspaceController, toSlot slot: Int) -> Bool {
+        guard let source = tabs.firstIndex(where: { $0 === tab }),
+              let landing = landingIndex(of: tab, forSlot: slot) else { return false }
+        tabs.remove(at: source)
+        tabs.insert(tab, at: landing)
+        return true
     }
 
     func remove(_ tab: WorkspaceController) {
@@ -94,6 +109,9 @@ final class WindowRouter {
     private var requests: [UUID: WindowRequest] = [:]
     private var pendingURLs: [URL] = []
     private weak var lastActiveTabs: ReaderWindowTabs?
+    /// The tab whose drag is in progress, or nil. Set when the drag starts so drop targets can
+    /// tell a real move from a no-op (dropping a tab beside itself).
+    var draggingTabID: UUID?
     var lastActiveWorkspace: WorkspaceController? { lastActiveTabs?.active }
     var openReaderScene: ((UUID) -> Void)?
 
@@ -162,25 +180,32 @@ final class WindowRouter {
         requestWindow(.detached(workspace))
     }
 
+    /// Whether a drop into `slot` (`0...count`) would change the tab order; drives the insertion indicator.
+    func dropChangesOrder(in tabs: ReaderWindowTabs, slot: Int) -> Bool {
+        guard let id = draggingTabID, let tab = tabs.tabs.first(where: { $0.tabID == id }) else { return true }
+        return tabs.landingIndex(of: tab, forSlot: slot) != nil
+    }
+
+    /// Moves the tab with `id` into insertion slot `slot` (`0...count`) of `destination`,
+    /// across windows if needed.
     @discardableResult
-    func moveTab(id: UUID, to destination: ReaderWindowTabs, before target: WorkspaceController?) -> Bool {
+    func moveTab(id: UUID, to destination: ReaderWindowTabs, slot: Int) -> Bool {
         for entry in entries {
             guard let source = entry.tabs, let tab = source.tabs.first(where: { $0.tabID == id }) else { continue }
             if source === destination {
-                source.move(tab, before: target)
-            } else {
-                guard let sourceWindow = entry.window else { return false }
-                if source.tabs.count == 1 {
-                    tab.preserveViewports()
-                    tab.syncExitedFullScreenFromSystem()
-                    // Replace the source's ownership before closing its now-empty window.
-                    source.relinquishOnlyTab()
-                    sourceWindow.close()
-                } else {
-                    source.remove(tab)
-                }
-                destination.insert(tab, before: target)
+                return source.move(tab, toSlot: slot)
             }
+            guard let sourceWindow = entry.window else { return false }
+            if source.tabs.count == 1 {
+                tab.preserveViewports()
+                tab.syncExitedFullScreenFromSystem()
+                // Replace the source's ownership before closing its now-empty window.
+                source.relinquishOnlyTab()
+                sourceWindow.close()
+            } else {
+                source.remove(tab)
+            }
+            destination.insert(tab, at: slot)
             return true
         }
         return false

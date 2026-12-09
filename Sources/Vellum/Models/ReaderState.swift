@@ -71,6 +71,7 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
     case thumbnails
     case outline
     case annotations
+    case bookmarks
 
     public var id: String { rawValue }
 
@@ -78,7 +79,8 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
         switch self {
         case .thumbnails: return english ? "Thumbnails" : "缩略图"
         case .outline: return english ? "Table of Contents" : "目录"
-        case .annotations: return english ? "Highlights and Notes" : "高亮与笔记"
+        case .annotations: return english ? "Highlights and Notes" : "高亮标记和备注"
+        case .bookmarks: return english ? "Bookmarks" : "书签"
         }
     }
 }
@@ -210,6 +212,15 @@ public final class ReaderState: ObservableObject {
     @Published public var selectedPageIndices: Set<Int> = []
     @Published public var lastSelectedPageIndex: Int? = nil
     @Published public var pageMutationToken: Int = 0
+
+    // Page bookmarks (kept by Vellum in `BookmarkStore`, never written into the PDF)
+    @Published public var selectedBookmarkID: UUID?
+    @Published public var editingBookmarkID: UUID?
+    @Published public var bookmarkTitleDraft: String = ""
+    /// Page object behind each bookmark of the loaded document, so a bookmark follows its page through edits.
+    private var bookmarkPages: [UUID: PDFPage] = [:]
+    /// Where each bookmark was before the page edit being undone (undo replaces the document object).
+    private var pendingBookmarkIndexMap: [UUID: Int]?
 
     // Unified chronological Undo (covers both annotations and page edits)
     @Published public var canUndo: Bool = false
@@ -351,6 +362,9 @@ public final class ReaderState: ObservableObject {
         self.pageMutationToken += 1
         self.hasUnsavedAnnotations = false
         self.isAreaSelectionMode = false
+        self.selectedBookmarkID = nil
+        self.editingBookmarkID = nil
+        attachBookmarks()
         refreshAnnotationsIndex()
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
 
@@ -410,6 +424,7 @@ public final class ReaderState: ObservableObject {
             self.lastKnownDiskSignature = sig
             self.watcher?.syncKnownSignature(sig)
         }
+        attachBookmarks()
         refreshAnnotationsIndex()
         if !searchQuery.isEmpty {
             self.pendingSearchAfterDocumentAttach = searchQuery
@@ -450,6 +465,7 @@ public final class ReaderState: ObservableObject {
         self.pageMutationToken += 1
         self.reloadTriggerCount += 1
         self.hasUnsavedAnnotations = false
+        attachBookmarks()
         refreshAnnotationsIndex()
 
         if !searchQuery.isEmpty {
@@ -617,7 +633,7 @@ public final class ReaderState: ObservableObject {
                 showToast(s.t("已撤销标注操作", "Annotation undone"))
             }
 
-        case let .documentSnapshot(snapshotData):
+        case let .documentSnapshot(snapshotData, bookmarkIndexMap):
             guard let restoredDoc = PDFDocument(data: snapshotData), restoredDoc.pageCount > 0 else { return }
             let snap = captureViewportSnapshot()
             dismissAnnotationPopovers()
@@ -628,6 +644,7 @@ public final class ReaderState: ObservableObject {
             }
             canUndo = !editHistory.isEmpty
             self.pendingRestorePosition = snap
+            self.pendingBookmarkIndexMap = bookmarkIndexMap
             self.document = restoredDoc
             finishPageMutation(
                 newSelection: showPageThumbnails ? [max(0, min(restoredDoc.pageCount - 1, currentPageIndex))] : [],
@@ -1027,11 +1044,114 @@ public final class ReaderState: ObservableObject {
 
     private func pushPageUndoSnapshot() {
         guard let data = document?.dataRepresentation() else { return }
-        pushUndo(.documentSnapshot(data))
+        // Undo restores the document as a new object, so bookmarks get re-attached by index.
+        let bookmarkIndexMap = Dictionary(uniqueKeysWithValues: bookmarks.map { ($0.id, $0.pageIndex) })
+        pushUndo(.documentSnapshot(data, bookmarkIndexMap: bookmarkIndexMap))
+    }
+
+    // MARK: - Page Bookmarks
+
+    /// Stored bookmarks of the loaded document that point at an existing page, ordered by page.
+    public var bookmarks: [StoredBookmark] {
+        guard let url = fileURL, let document else { return [] }
+        return BookmarkStore.shared.bookmarks(for: url).filter { $0.pageIndex < document.pageCount }
+    }
+
+    /// Bookmarks the current page under the default "Page N" title.
+    public func addBookmark() {
+        guard let url = fileURL, let doc = document, doc.pageCount > 0 else { return }
+        let index = max(0, min(doc.pageCount - 1, currentPageIndex))
+        guard let bookmark = BookmarkStore.shared.add(for: url, pageIndex: index) else {
+            showToast(AppSettings.shared.t("本页已有书签", "This page is already bookmarked"))
+            return
+        }
+        bookmarkPages[bookmark.id] = doc.page(at: index)
+    }
+
+    public func removeBookmark(id: UUID) {
+        guard let url = fileURL else { return }
+        BookmarkStore.shared.remove(id: id, for: url)
+        bookmarkPages[id] = nil
+        if selectedBookmarkID == id { selectedBookmarkID = nil }
+        if editingBookmarkID == id { editingBookmarkID = nil }
+    }
+
+    public func jumpToBookmark(_ bookmark: StoredBookmark) {
+        jumpToPage(bookmark.pageIndex + 1)
+    }
+
+    public func beginBookmarkRename(_ bookmark: StoredBookmark) {
+        bookmarkTitleDraft = bookmark.title ?? ""
+        editingBookmarkID = bookmark.id
+    }
+
+    /// Applies the title typed in the sidebar; an empty title restores the default "Page N" label.
+    public func commitBookmarkRename() {
+        guard let id = editingBookmarkID, let url = fileURL else { return }
+        editingBookmarkID = nil
+        BookmarkStore.shared.rename(id: id, to: bookmarkTitleDraft, for: url)
+    }
+
+    public func cancelBookmarkRename() {
+        editingBookmarkID = nil
+    }
+
+    /// Points every stored bookmark at the page object with its stored index (after a load or reload).
+    private func attachBookmarks() {
+        guard let url = fileURL, let doc = document, doc.pageCount > 0 else {
+            bookmarkPages = [:]
+            return
+        }
+        var pages: [UUID: PDFPage] = [:]
+        for bookmark in BookmarkStore.shared.bookmarks(for: url) where bookmark.pageIndex < doc.pageCount {
+            pages[bookmark.id] = doc.page(at: bookmark.pageIndex)
+        }
+        bookmarkPages = pages
+    }
+
+    /// Keeps bookmarks on their pages after the document gained, lost or moved pages.
+    /// - Same document object: follow the page object itself, wherever it moved; bookmarks on
+    ///   deleted pages are removed.
+    /// - Replaced document (undo of a page edit): follow the indexes recorded before that edit;
+    ///   bookmarks added afterwards keep their position.
+    private func reconcileBookmarks() {
+        guard let url = fileURL, let doc = document, doc.pageCount > 0 else { return }
+        let indexMapBeforeEdit = pendingBookmarkIndexMap
+        pendingBookmarkIndexMap = nil
+        let list = BookmarkStore.shared.bookmarks(for: url)
+        guard !list.isEmpty || !bookmarkPages.isEmpty else { return }
+
+        var pages = bookmarkPages
+        var kept: [StoredBookmark] = []
+        for var bookmark in list {
+            let page: PDFPage?
+            if let indexMapBeforeEdit {
+                page = doc.page(at: indexMapBeforeEdit[bookmark.id] ?? bookmark.pageIndex)
+            } else if let tracked = pages[bookmark.id], doc.index(for: tracked) != NSNotFound {
+                page = tracked
+            } else if pages[bookmark.id] != nil {
+                // Its page was deleted.
+                page = nil
+            } else {
+                // Added from a sibling pane since the last check.
+                page = doc.page(at: bookmark.pageIndex)
+            }
+            guard let page else {
+                pages[bookmark.id] = nil
+                continue
+            }
+            pages[bookmark.id] = page
+            bookmark.pageIndex = doc.index(for: page)
+            kept.append(bookmark)
+        }
+        let keptIDs = Set(kept.map(\.id))
+        bookmarkPages = pages.filter { keptIDs.contains($0.key) }
+        BookmarkStore.shared.replace(kept, for: url)
     }
 
     private func finishPageMutation(newSelection: Set<Int>, toastZh: String, toastEn: String) {
         guard let doc = document else { return }
+        reconcileBookmarks()
         pageCount = doc.pageCount
         currentPageIndex = max(0, min(doc.pageCount - 1, currentPageIndex))
         let keepSidebarSelection = selectedPageIndices.count > 1

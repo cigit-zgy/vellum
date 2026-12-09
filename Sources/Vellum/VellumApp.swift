@@ -29,6 +29,7 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         WindowRouter.shared.saveAllPositionsImmediately()
+        BookmarkStore.shared.saveNow()
     }
 }
 
@@ -58,12 +59,13 @@ private struct ReaderWindowBody: View {
     let requestID: UUID?
 
     var body: some View {
-        VStack(spacing: 0) {
+        // The tab bar floats over both columns; ContentView keeps the reader below it.
+        ZStack(alignment: .top) {
+            ContentView(workspace: workspace)
+                .id(workspace.tabID)
             if !workspace.isPureFullScreen {
                 ReaderTopBar(tabs: tabs, workspace: workspace)
             }
-            ContentView(workspace: workspace)
-                .id(workspace.tabID)
         }
         .frame(minWidth: 780, minHeight: 540)
         .ignoresSafeArea(.container, edges: .top)
@@ -80,7 +82,6 @@ struct VellumApp: App {
     var body: some Scene {
         WindowGroup(id: "reader", for: UUID.self) { $requestID in
             ReaderWindowRoot(requestID: requestID)
-                .tint(VellumPalette.accentColor)
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
         }
@@ -92,7 +93,6 @@ struct VellumApp: App {
 
         Settings {
             PreferencesView()
-                .tint(VellumPalette.accentColor)
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
         }
@@ -201,6 +201,7 @@ struct VellumCommands: Commands {
         }
 
         CommandGroup(replacing: .sidebar) {
+            // Same order and wording as the sidebar button menu.
             Button(settings.t("隐藏边栏", "Hide Sidebar")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     workspace?.setSidebarMode(visible: false)
@@ -222,14 +223,21 @@ struct VellumCommands: Commands {
             }
             .keyboardShortcut("3", modifiers: [.command, .option])
 
-            Button(settings.t("高亮与笔记", "Highlights and Notes")) {
+            Button(settings.t("高亮标记和备注", "Highlights and Notes")) {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     workspace?.setSidebarMode(visible: true, tab: .annotations)
                 }
             }
             .keyboardShortcut("4", modifiers: [.command, .option])
 
-            Button(settings.t("缩略图网格", "Contact Sheet")) {
+            Button(settings.t("书签", "Bookmarks")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    workspace?.setSidebarMode(visible: true, tab: .bookmarks)
+                }
+            }
+            .keyboardShortcut("5", modifiers: [.command, .option])
+
+            Button(settings.t("缩图清单", "Contact Sheet")) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
                     workspace?.toggleContactSheet()
                 }
@@ -241,15 +249,15 @@ struct VellumCommands: Commands {
 
             Button(
                 (workspace?.isSplitViewActive ?? false)
-                    ? settings.t("关闭左右分屏对比", "Close Split View")
-                    : settings.t("左右分屏对比当前文档", "Split View (Compare Same PDF)")
+                    ? settings.t("关闭分屏", "Close Split View")
+                    : settings.t("在分屏视图中对比 PDF", "Compare PDF in Split View")
             ) {
                 workspace?.toggleSplitView()
             }
             .keyboardShortcut("\\", modifiers: .command)
             .disabled(active?.document == nil)
 
-            Button(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…")) {
+            Button(settings.t("在分屏视图中打开 PDF…", "Open PDF in Split View…")) {
                 workspace?.promptOpenFileInSplitView()
             }
 
@@ -344,7 +352,7 @@ struct VellumCommands: Commands {
         }
 
         CommandMenu(settings.t("页面", "Pages")) {
-            Button(settings.t("打开或关闭页面缩略图", "Toggle Page Thumbnails")) {
+            Button(settings.t("缩图清单", "Contact Sheet")) {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
                     workspace?.toggleContactSheet()
                 }

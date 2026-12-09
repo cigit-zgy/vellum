@@ -373,7 +373,7 @@ public struct PageThumbnailsView: View {
 
             Text("\(index + 1)")
                 .font(.system(size: 12, weight: isSelected || isCurrent ? .semibold : .regular, design: .monospaced))
-                .foregroundStyle(isSelected ? Color.white : (isCurrent ? VellumPalette.accentColor : .secondary))
+                .foregroundStyle(isSelected ? VellumPalette.onAccentColor : (isCurrent ? VellumPalette.accentColor : .secondary))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(

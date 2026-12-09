@@ -97,7 +97,9 @@ public struct DocumentUndoEntry {
             oldType: String?,
             oldContents: String?
         )
-        case documentSnapshot(Data)
+        /// Whole-document snapshot taken before a page edit. `bookmarkIndexMap` records where each
+        /// bookmark was before the edit, so bookmarks can follow their pages when the edit is undone.
+        case documentSnapshot(Data, bookmarkIndexMap: [UUID: Int])
     }
 }
 

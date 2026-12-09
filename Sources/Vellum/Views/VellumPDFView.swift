@@ -69,14 +69,10 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         }
 
         let effectiveAlpha = enableGlass ? max(0.15, min(0.95, tintOpacity)) : 0.96
-        tintOverlay.layer?.backgroundColor = VellumPalette.nsFloatingSurface(isDark: isDark, alpha: effectiveAlpha).cgColor
-        if isDark {
-            layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            label.textColor = NSColor(srgbRed: 0.96, green: 0.95, blue: 0.92, alpha: 0.92)
-        } else {
-            layer?.borderColor = NSColor(srgbRed: 0.24, green: 0.20, blue: 0.14, alpha: 0.13).cgColor
-            label.textColor = NSColor(srgbRed: 0.16, green: 0.15, blue: 0.13, alpha: 0.88)
-        }
+        tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: effectiveAlpha)
+        // System separator and label colours, in step with the appearance.
+        layer?.borderColor = VellumPalette.layerColor(.separatorColor, isDark: isDark)
+        label.textColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.92 : 0.88)
     }
 
     func show(page: Int, total: Int) {
@@ -605,9 +601,8 @@ public struct VellumPDFView: NSViewRepresentable {
 
         let warmth = max(0.3, min(1.3, settings.warmthIntensity))
         let contrast = max(0.75, min(1.05, settings.darkContrast))
-        let previewCanvas = isDarkChrome
-            ? NSColor(srgbRed: 0.149, green: 0.149, blue: 0.141, alpha: 1.0)
-            : NSColor(srgbRed: 0.914, green: 0.906, blue: 0.878, alpha: 1.0)
+        // Preview's own canvas colour, in step with the light/dark appearance.
+        let previewCanvas = VellumPalette.nsCanvas
 
         switch state.appearance {
         case .original:

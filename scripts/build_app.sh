@@ -18,7 +18,13 @@ if ! security find-identity -v -p codesigning | grep -qF "\"$SIGN_IDENTITY\""; t
 fi
 
 echo "==> [1/4] Compiling Release binary (SwiftPM)..."
-swift build -c release
+# SwiftPM stamps the binary as built against the deployment target instead of the real SDK
+# (LC_BUILD_VERSION "sdk 14.0"), which makes AppKit keep its pre-macOS-26 palette rather than the
+# system colours Preview uses. Giving the linker the real SDK version opts the app into the
+# current system design. "14.0" mirrors the package platform in Package.swift.
+VELLUM_SDK_VERSION="$(xcrun --show-sdk-version)"
+swift build -c release \
+    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$VELLUM_SDK_VERSION"
 
 BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
 if [[ ! -x "$BIN_PATH" ]]; then
@@ -146,9 +152,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.9.0</string>
+    <string>2.10.0</string>
     <key>CFBundleVersion</key>
-    <string>14</string>
+    <string>15</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -189,9 +195,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-xattr -cr "$APP_BUNDLE"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
-codesign --verify --deep --strict "$APP_BUNDLE"
+# The bundle is signed once, in the staging copy below. This project lives in an iCloud-synced
+# folder, where FileProvider attaches Finder attributes to a new .app within about a second and
+# codesign rejects them ("resource fork, Finder information, or similar detritus not allowed").
 
 echo "==> [4/4] Staging & atomically installing to $INSTALL_PATH..."
 STAGE_PATH="/Applications/.${APP_NAME}.app.staging.$$"

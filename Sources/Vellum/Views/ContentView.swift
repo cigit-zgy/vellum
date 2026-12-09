@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 public struct ContentView: View {
     @ObservedObject public var workspace: WorkspaceController
     @State private var sidebarDragWidth: CGFloat?
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(workspace: WorkspaceController) {
         self.workspace = workspace
@@ -18,10 +19,17 @@ public struct ContentView: View {
         GeometryReader { geometry in
             let readerMinimum: CGFloat = workspace.isSplitViewActive ? 560 : 480
             let availableWidth = geometry.size.width - readerMinimum - 5
+            // The tab bar floats above the sidebar and the reader, which each draw their own material.
+            let chromeHeight = workspace.isPureFullScreen ? 0 : ReaderTopBar.height
             HStack(spacing: 0) {
                 if workspace.showSidebar && !workspace.isPureFullScreen {
                     SidebarView(state: focusedState)
                         .id(focusedState.windowID)
+                        // The sidebar material runs up to the top edge; only its content sits below the tab bar.
+                        // The inset is flexible in width, so the fixed width has to wrap it, not the other way round.
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            Color.clear.frame(height: chromeHeight)
+                        }
                         .frame(width: ReaderSidebarMetrics.width(
                             for: sidebarDragWidth ?? workspace.sidebarWidth,
                             availableWidth: availableWidth
@@ -47,12 +55,34 @@ public struct ContentView: View {
                             sidebarDragWidth = requestedWidth
                         }
                     }
-                    .overlay { Divider().frame(width: 1).allowsHitTesting(false) }
+                    // No separator line: as in Preview, the sidebar material meets the canvas directly.
                     .frame(width: 5)
                     .frame(maxHeight: .infinity)
+                    .background {
+                        ZStack(alignment: .top) {
+                            VellumPalette.canvasBackground(colorScheme)
+                            if chromeHeight > 0 {
+                                ReaderMaterialSurface(material: .titlebar)
+                                    .frame(height: chromeHeight)
+                            }
+                        }
+                    }
                 }
 
                 readerBody
+                    .padding(.top, chromeHeight)
+                    .background {
+                        // Opaque reader surface with the translucent title strip on top,
+                        // so nothing behind the window shows through except where Preview shows it too.
+                        ZStack(alignment: .top) {
+                            VellumPalette.canvasBackground(colorScheme)
+                            if chromeHeight > 0 {
+                                ReaderMaterialSurface(material: .titlebar)
+                                    .frame(height: chromeHeight)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    }
             }
         }
     }
@@ -127,13 +157,17 @@ public struct ContentView: View {
 }
 
 struct ReaderTopBar: View {
+    /// Height of the tab strip; `ContentView` reserves the same room above the reader.
+    static let height: CGFloat = 38
+
     @ObservedObject var tabs: ReaderWindowTabs
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject private var settings = AppSettings.shared
-    @Environment(\.colorScheme) private var colorScheme
 
     private var focusedState: ReaderState { workspace.focusedState }
 
+    /// Chrome only: the sidebar and the reader column draw their own translucent material underneath,
+    /// so the strip is transparent wherever Preview's title bar is.
     var body: some View {
         HStack(spacing: 5) {
             WindowDragHandle()
@@ -143,7 +177,6 @@ struct ReaderTopBar: View {
                 .fixedSize()
                 .frame(height: 30)
                 .padding(.horizontal, 4)
-                .modifier(ReaderChromeSurface())
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -162,23 +195,19 @@ struct ReaderTopBar: View {
                 .layoutPriority(1)
             }
 
+            // Empty strip after the last tab: dropping here moves the tab to the end.
             WindowDragHandle()
                 .frame(width: 18)
-                .dropDestination(for: ReaderTabDrag.self) { items, _ in
-                    guard let item = items.first else { return false }
-                    return WindowRouter.shared.moveTab(id: item.id, to: tabs, before: nil)
+                .onDrop(of: [ReaderTabDrag.contentType], isTargeted: nil) { providers in
+                    guard let provider = providers.first else { return false }
+                    let count = tabs.tabs.count
+                    Task { @MainActor in
+                        await ReaderTabDrag.move(provider, toSlot: count, in: tabs)
+                    }
+                    return true
                 }
         }
-        .frame(height: 38)
-        .background {
-            ZStack {
-                Rectangle().fill(.bar)
-                VellumPalette.sidebarBackground(colorScheme).opacity(0.55)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(VellumPalette.hairlineBorder(colorScheme)).frame(height: 0.5)
-        }
+        .frame(height: Self.height)
     }
 
     private var sidebarMenu: some View {
@@ -188,51 +217,16 @@ struct ReaderTopBar: View {
                     workspace.setSidebarMode(visible: false)
                 }
             } label: {
-                previewMenuItem(
-                    title: settings.t("隐藏边栏", "Hide Sidebar"),
-                    icon: "sidebar.leading",
-                    selected: !workspace.showSidebar && !focusedState.showPageThumbnails
-                )
+                Text(settings.t("隐藏边栏", "Hide Sidebar"))
             }
 
             Divider()
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    workspace.setSidebarMode(visible: true, tab: .thumbnails)
-                }
-            } label: {
-                previewMenuItem(
-                    title: settings.t("缩略图", "Thumbnails"),
-                    icon: "rectangle.grid.1x2",
-                    selected: workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .thumbnails
-                )
-            }
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    workspace.setSidebarMode(visible: true, tab: .outline)
-                }
-            } label: {
-                previewMenuItem(
-                    title: settings.t("目录", "Table of Contents"),
-                    icon: "list.bullet.indent",
-                    selected: workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .outline
-                )
-            }
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    workspace.setSidebarMode(visible: true, tab: .annotations)
-                }
-            } label: {
-                previewMenuItem(
-                    title: settings.t("高亮与笔记", "Highlights and Notes"),
-                    icon: "highlighter",
-                    selected: workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == .annotations
-                )
-            }
-
+            // Preview's order, text only; the current mode carries the system checkmark.
+            sidebarModeButton(.thumbnails)
+            sidebarModeButton(.outline)
+            sidebarModeButton(.annotations)
+            sidebarModeButton(.bookmarks)
         } label: {
             Image(systemName: "sidebar.leading")
         }
@@ -241,34 +235,54 @@ struct ReaderTopBar: View {
     }
 
     @ViewBuilder
-    private func previewMenuItem(title: String, icon: String, selected: Bool) -> some View {
-        if selected {
-            Label(title, systemImage: "checkmark")
-        } else {
-            Label(title, systemImage: icon)
+    private func sidebarModeButton(_ tab: SidebarTab) -> some View {
+        let selected = workspace.showSidebar && !focusedState.showPageThumbnails && focusedState.sidebarTab == tab
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                workspace.setSidebarMode(visible: true, tab: tab)
+            }
+        } label: {
+            if selected {
+                Label(tab.label(english: settings.isEnglish), systemImage: "checkmark")
+            } else {
+                Text(tab.label(english: settings.isEnglish))
+            }
         }
     }
 }
 
-private struct ReaderChromeSurface: ViewModifier {
-    @ObservedObject private var settings = AppSettings.shared
+/// Tab-bar drag payload: the tab id under an app-private type, so it can only be dropped on Vellum's own tabs.
+enum ReaderTabDrag {
+    static let contentType = UTType(exportedAs: "local.vellum.reader-tab")
 
-    func body(content: Content) -> some View {
-        if settings.enableLiquidGlass, #available(macOS 26.0, *) {
-            content.glassEffect(.regular, in: Capsule())
-        } else if settings.enableLiquidGlass {
-            content.background(.regularMaterial, in: Capsule())
-        } else {
-            content.background(Color.primary.opacity(0.06), in: Capsule())
+    /// Provider handed to the drag session when the drag starts.
+    static func provider(for id: UUID) -> NSItemProvider {
+        let provider = NSItemProvider()
+        let data = Data(id.uuidString.utf8)
+        provider.registerDataRepresentation(forTypeIdentifier: contentType.identifier, visibility: .all) { completion in
+            completion(data, nil)
+            return nil
         }
+        return provider
     }
-}
 
-private struct ReaderTabDrag: Codable, Transferable {
-    let id: UUID
+    @MainActor
+    static func id(from provider: NSItemProvider) async -> UUID? {
+        let data: Data? = await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: contentType.identifier) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+        guard let data else { return nil }
+        return UUID(uuidString: String(decoding: data, as: UTF8.self))
+    }
 
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: UTType(exportedAs: "local.vellum.reader-tab"))
+    /// Moves the dragged tab into insertion slot `slot` (`0...count`) of `tabs` once its id has loaded.
+    @MainActor
+    static func move(_ provider: NSItemProvider, toSlot slot: Int, in tabs: ReaderWindowTabs) async {
+        guard let id = await id(from: provider) else { return }
+        WindowRouter.shared.moveTab(id: id, to: tabs, slot: slot)
+        WindowRouter.shared.draggingTabID = nil
     }
 }
 
@@ -277,8 +291,9 @@ private struct ReaderTabButton: View {
     @ObservedObject var tabs: ReaderWindowTabs
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
-    @State private var dropTargeted = false
+    @State private var dropSide: DropInsertSide?
     @State private var hoveredPane: WorkspacePane?
+    @State private var width: CGFloat = 0
 
     private var isActive: Bool { tabs.active === tab }
     private var hasPair: Bool { tab.hasDistinctComparison }
@@ -303,13 +318,24 @@ private struct ReaderTabButton: View {
             hasPair ? VellumPalette.selectionFill(colorScheme) : Color.clear,
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
+        // Insertion marker in the gap before / after this tab.
         .overlay(alignment: .leading) {
-            if dropTargeted { Capsule().fill(VellumPalette.accentColor).frame(width: 2) }
+            if dropSide == .before {
+                ReaderTabDropIndicator().offset(x: -4)
+            }
         }
-        .dropDestination(for: ReaderTabDrag.self) { items, _ in
-            guard let item = items.first else { return false }
-            return WindowRouter.shared.moveTab(id: item.id, to: tabs, before: tab)
-        } isTargeted: { dropTargeted = $0 }
+        .overlay(alignment: .trailing) {
+            if dropSide == .after {
+                ReaderTabDropIndicator().offset(x: 4)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onDrop(of: [ReaderTabDrag.contentType], delegate: ReaderTabDropDelegate(
+            tabs: tabs,
+            target: tab,
+            width: width,
+            indicatorSide: $dropSide
+        ))
     }
 
     private func tabSegment(_ pane: WorkspacePane, state: ReaderState) -> some View {
@@ -332,7 +358,11 @@ private struct ReaderTabButton: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .help(state.fileURL?.path ?? title)
-            .draggable(ReaderTabDrag(id: tab.tabID))
+            .onDrag {
+                // Recorded when the drag starts so every drop target can skip no-op slots.
+                WindowRouter.shared.draggingTabID = tab.tabID
+                return ReaderTabDrag.provider(for: tab.tabID)
+            }
 
             Button {
                 WindowRouter.shared.closeTab(tab, pane: hasPair ? pane : nil)
@@ -343,21 +373,17 @@ private struct ReaderTabButton: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(selected ? VellumPalette.onAccentColor : Color.secondary)
             .opacity(selected || hoveredPane == pane ? 1 : 0)
             .accessibilityLabel(settings.t("关闭标签页", "Close Tab"))
         }
-        .foregroundStyle(selected ? Color.primary : Color.secondary)
+        .foregroundStyle(selected ? VellumPalette.onAccentColor : Color.primary)
         .frame(minWidth: 102, idealWidth: 200, maxWidth: 238)
         .background {
             if selected {
+                // The system accent, as for a selected control: no border, no shadow.
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(VellumPalette.floatingSurface(colorScheme).opacity(colorScheme == .dark ? 0.9 : 1))
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 1.5, y: 0.5)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.5)
-                    )
+                    .fill(VellumPalette.accentColor)
             } else if hoveredPane == pane {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(VellumPalette.selectionFill(colorScheme))
@@ -369,33 +395,29 @@ private struct ReaderTabButton: View {
         .contextMenu { tabMenu(pane, state: state) }
     }
 
+    /// The tab menu: Preview's Finder / export / split-view / contact-sheet / close items in that fixed order.
+    /// No separators, so the list reads as one; the split-view extras only appear while they apply.
     @ViewBuilder
     private func tabMenu(_ pane: WorkspacePane, state: ReaderState) -> some View {
-        Button(settings.t("新建标签页", "New Tab")) {
-            WindowRouter.shared.openNewTab(from: tab)
-        }
-        Button(settings.t("打开文件…", "Open File…")) {
-            WindowRouter.shared.promptOpenFiles(from: tab)
-        }
         Button(settings.t("在访达中显示", "Show File in Finder")) {
             tab.showFileInFinder(state.fileURL)
         }
         .disabled(state.fileURL == nil)
+        Button(settings.t("打开文件…", "Open File…")) {
+            WindowRouter.shared.promptOpenFiles(from: tab)
+        }
         Button(settings.t("导出…", "Export…")) {
             tabs.select(tab)
             if hasPair { tab.activePane = pane }
             state.exportDocument()
         }
         .disabled(state.document == nil)
-
-        Divider()
-
-        Button(settings.t("在右侧对比同一份 PDF", "Compare Same PDF in Split View")) {
+        Button(settings.t("在分屏视图中对比 PDF", "Compare PDF in Split View")) {
             tabs.select(tab)
             tab.compareSamePDF()
         }
         .disabled(tab.primaryState.document == nil || (tab.isSplitViewActive && !hasPair))
-        Button(settings.t("在右侧分屏打开其他文档…", "Open Another PDF in Split View…")) {
+        Button(settings.t("在分屏视图中打开 PDF…", "Open PDF in Split View…")) {
             tabs.select(tab)
             tab.promptOpenFileInSplitView()
         }
@@ -407,21 +429,88 @@ private struct ReaderTabButton: View {
                 tab.closeSplitView()
             }
         }
-        Button(settings.t("页面缩略图管理", "Page Thumbnails")) {
-            tabs.select(tab)
-            if hasPair { tab.activePane = pane }
-            tab.toggleContactSheet()
-        }
-        .disabled(state.document == nil)
-
-        Divider()
         if tabs.tabs.count > 1 {
             Button(settings.t("移到新窗口", "Move to New Window")) {
                 WindowRouter.shared.detachTab(tab)
             }
         }
+        Button(settings.t("缩图清单", "Contact Sheet")) {
+            tabs.select(tab)
+            if hasPair { tab.activePane = pane }
+            tab.toggleContactSheet()
+        }
+        .disabled(state.document == nil)
         Button(settings.t("关闭标签页", "Close Tab")) {
             WindowRouter.shared.closeTab(tab, pane: pane)
+        }
+    }
+}
+
+/// Accent insertion marker drawn in the gap between two tabs.
+private struct ReaderTabDropIndicator: View {
+    var body: some View {
+        Capsule()
+            .fill(VellumPalette.accentColor)
+            .frame(width: 3, height: 18)
+    }
+}
+
+/// Side-aware tab drop target: the left half of a tab drops before it, the right half after it,
+/// so two neighbouring tabs can be swapped. A drop that would not change the order shows no marker.
+@MainActor
+private struct ReaderTabDropDelegate: DropDelegate {
+    let tabs: ReaderWindowTabs
+    let target: WorkspaceController
+    let width: CGFloat
+    @Binding var indicatorSide: DropInsertSide?
+
+    private func side(atX x: CGFloat) -> DropInsertSide {
+        x < max(1, width) / 2 ? .before : .after
+    }
+
+    private func slot(at location: CGPoint) -> Int {
+        tabs.dropSlot(relativeTo: target, side: side(atX: location.x))
+    }
+
+    private func showMarker(at location: CGPoint) {
+        let side = side(atX: location.x)
+        indicatorSide = WindowRouter.shared.dropChangesOrder(in: tabs, slot: slot(at: location)) ? side : nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        rememberDraggedTab(info)
+        showMarker(at: info.location)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        rememberDraggedTab(info)
+        showMarker(at: info.location)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        indicatorSide = nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let slot = slot(at: info.location)
+        indicatorSide = nil
+        guard let provider = info.itemProviders(for: [ReaderTabDrag.contentType]).first else { return false }
+        let tabs = self.tabs
+        Task { @MainActor in
+            await ReaderTabDrag.move(provider, toSlot: slot, in: tabs)
+        }
+        return true
+    }
+
+    /// The drag source normally records the id when the drag starts; load it if that has not happened yet.
+    private func rememberDraggedTab(_ info: DropInfo) {
+        guard WindowRouter.shared.draggingTabID == nil,
+              let provider = info.itemProviders(for: [ReaderTabDrag.contentType]).first else { return }
+        Task { @MainActor in
+            if let id = await ReaderTabDrag.id(from: provider) {
+                WindowRouter.shared.draggingTabID = id
+            }
         }
     }
 }

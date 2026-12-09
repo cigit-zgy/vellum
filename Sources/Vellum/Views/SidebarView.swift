@@ -29,6 +29,20 @@ private struct SidebarThumbnailCell: View {
     let dropSide: DropInsertSide?
 
     @State private var image: NSImage? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    private var isHighlighted: Bool { isCurrent || isSelected }
+
+    /// Preview fills the card with the accent while the window is key, and with the neutral
+    /// system selection grey otherwise.
+    private var cardFill: Color {
+        controlActiveState == .key ? VellumPalette.emphasizedSelection : VellumPalette.selectionFill(colorScheme)
+    }
+
+    private var cardTextColor: Color {
+        controlActiveState == .key ? .white : .primary
+    }
 
     var body: some View {
         let taskKey = "\(ThumbnailImageCache.docKey(doc))-\(mutationToken)-\(pageIndex)-\(page.rotation)"
@@ -49,26 +63,26 @@ private struct SidebarThumbnailCell: View {
             .frame(width: width, height: height)
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay {
+                // Preview outlines the highlighted thumbnail in white, on the selection card.
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(isCurrent || isSelected ? VellumPalette.accentColor : Color.black.opacity(0.12), lineWidth: isCurrent || isSelected ? 2 : 0.5)
+                    .strokeBorder(
+                        isHighlighted ? Color.white : Color.primary.opacity(0.12),
+                        lineWidth: isHighlighted ? 2 : 0.5
+                    )
             }
             .shadow(color: .black.opacity(0.10), radius: 3, y: 1.5)
 
             Text("\(pageIndex + 1)")
                 .font(.system(size: NSFont.systemFontSize(for: .small), weight: isCurrent ? .semibold : .regular))
                 .monospacedDigit()
-                .foregroundStyle(isCurrent || isSelected ? Color.white : .secondary)
+                .foregroundStyle(isHighlighted ? cardTextColor : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 1.5)
-                .background(
-                    isCurrent || isSelected ? VellumPalette.accentColor : Color.clear,
-                    in: Capsule()
-                )
         }
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity)
         .background(
-            isCurrent || isSelected ? VellumPalette.accentColor.opacity(0.12) : .clear,
+            isHighlighted ? cardFill : Color.clear,
             in: RoundedRectangle(cornerRadius: VellumPalette.Radius.medium, style: .continuous)
         )
         .accessibilityAddTraits(isCurrent || isSelected ? .isSelected : [])
@@ -110,6 +124,52 @@ private struct SidebarThumbnailCell: View {
             )
             if !Task.isCancelled, let loaded {
                 image = loaded
+            }
+        }
+    }
+}
+
+/// One row of the Bookmarks sidebar: the title with the page number, or an inline rename field.
+private struct BookmarkRow: View {
+    let bookmark: StoredBookmark
+    let pageLabel: String
+    let pageNumber: String
+    let isEditing: Bool
+    @Binding var draft: String
+    let onBeginRename: () -> Void
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        Group {
+            if isEditing {
+                TextField("", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .focused($isFocused)
+                    .onAppear { isFocused = true }
+                    .onSubmit { onCommit() }
+                    .onExitCommand { onCancel() }
+                    .onChange(of: isFocused) { _, focused in
+                        if !focused { onCommit() }
+                    }
+            } else {
+                HStack(spacing: 6) {
+                    Text(bookmark.displayTitle(defaultLabel: pageLabel))
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if bookmark.title != nil {
+                        Text(pageNumber)
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { onBeginRename() }
             }
         }
     }
@@ -277,10 +337,67 @@ struct SidebarView: View {
 
             case .annotations:
                 annotationsTab
+
+            case .bookmarks:
+                bookmarksTab
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SidebarVibrancyBackground().ignoresSafeArea())
+    }
+
+    // MARK: Bookmarks
+
+    /// Page bookmarks kept by Vellum itself: click to jump, double-click to rename, `+` to add one.
+    private var bookmarksTab: some View {
+        let bookmarks = state.bookmarks
+        return VStack(spacing: 0) {
+            if bookmarks.isEmpty {
+                emptyHint(settings.t("暂无书签", "No Bookmarks"))
+            } else {
+                List(bookmarks, selection: $state.selectedBookmarkID) { bookmark in
+                    BookmarkRow(
+                        bookmark: bookmark,
+                        pageLabel: settings.t("第 \(bookmark.pageIndex + 1) 页", "Page \(bookmark.pageIndex + 1)"),
+                        pageNumber: "\(bookmark.pageIndex + 1)",
+                        isEditing: state.editingBookmarkID == bookmark.id,
+                        draft: $state.bookmarkTitleDraft,
+                        onBeginRename: { state.beginBookmarkRename(bookmark) },
+                        onCommit: { state.commitBookmarkRename() },
+                        onCancel: { state.cancelBookmarkRename() }
+                    )
+                    .contextMenu {
+                        Button(settings.t("重命名…", "Rename…")) {
+                            state.beginBookmarkRename(bookmark)
+                        }
+                        Button(role: .destructive) {
+                            state.removeBookmark(id: bookmark.id)
+                        } label: {
+                            Label(settings.t("删除书签", "Delete Bookmark"), systemImage: "trash")
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .onChange(of: state.selectedBookmarkID) { _, id in
+                    if let bookmark = bookmarks.first(where: { $0.id == id }) {
+                        state.jumpToBookmark(bookmark)
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button {
+                state.addBookmark()
+            } label: {
+                Image(systemName: "plus")
+                    .frame(width: 18, height: 16)
+            }
+            .buttonStyle(.borderless)
+            .disabled(state.document == nil)
+            .help(settings.t("为当前页添加书签", "Add Bookmark"))
+            .padding(10)
+        }
     }
 
     private var annotationsTab: some View {

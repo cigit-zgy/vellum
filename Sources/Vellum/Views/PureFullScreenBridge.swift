@@ -115,6 +115,9 @@ struct PureFullScreenBridge: NSViewRepresentable {
             window.collectionBehavior.insert(.fullScreenPrimary)
             window.tabbingMode = .disallowed
             window.titleVisibility = .hidden
+            // Let the title strip and the sidebar blur what is behind the window, like Preview.
+            window.isOpaque = false
+            window.backgroundColor = .clear
             installWindowDelegate(on: window)
 
             DispatchQueue.main.async { [weak self, weak window] in
@@ -273,6 +276,14 @@ struct PureFullScreenBridge: NSViewRepresentable {
                             state.syncSidebarSelectionToCurrentPageForcing()
                             return nil
                         }
+                    }
+
+                    // Bookmarks sidebar: Delete or ⌘⌫ removes the selected bookmark.
+                    if !state.showPageThumbnails, self.workspace.showSidebar, state.sidebarTab == .bookmarks,
+                       !(window.firstResponder is NSTextView), event.keyCode == 51 || event.keyCode == 117,
+                       let id = state.selectedBookmarkID {
+                        state.removeBookmark(id: id)
+                        return nil
                     }
 
                     // Escape key (53)
