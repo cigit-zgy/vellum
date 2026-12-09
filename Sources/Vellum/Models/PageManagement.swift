@@ -54,6 +54,25 @@ public enum PDFPageOperations {
         return tempDoc.page(at: 0)
     }
 
+    /// Returns `true` iff moving `selectedIndices` to `destinationSlot` (`0...pageCount`) actually alters page order.
+    public static func moveChangesOrder(
+        pageCount: Int,
+        selectedIndices: [Int],
+        to destinationSlot: Int
+    ) -> Bool {
+        let valid = Array(Set(selectedIndices.filter { $0 >= 0 && $0 < pageCount })).sorted()
+        guard !valid.isEmpty, pageCount > 1 else { return false }
+        let targetClamped = max(0, min(pageCount, destinationSlot))
+        let removedBeforeTarget = valid.filter { $0 < targetClamped }.count
+        let insertAt = max(0, min(pageCount - valid.count, targetClamped - removedBeforeTarget))
+        var order = Array(0..<pageCount)
+        for idx in valid.reversed() {
+            order.remove(at: idx)
+        }
+        order.insert(contentsOf: valid, at: insertAt)
+        return order != Array(0..<pageCount)
+    }
+
     /// Reorders `selectedIndices` (sorted ascending) to land at `destinationSlot` (`0...doc.pageCount`).
     /// Pass `destinationSlot == doc.pageCount` to move pages to the very end of the document.
     @discardableResult

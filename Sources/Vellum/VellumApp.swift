@@ -238,7 +238,7 @@ struct VellumCommands: Commands {
             .keyboardShortcut("5", modifiers: [.command, .option])
 
             Button(settings.t("缩图清单", "Contact Sheet")) {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                withAnimation(ContentView.previewContactSheetCurve) {
                     workspace?.toggleContactSheet()
                 }
             }
@@ -353,7 +353,7 @@ struct VellumCommands: Commands {
 
         CommandMenu(settings.t("页面", "Pages")) {
             Button(settings.t("缩图清单", "Contact Sheet")) {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.87)) {
+                withAnimation(ContentView.previewContactSheetCurve) {
                     workspace?.toggleContactSheet()
                 }
             }

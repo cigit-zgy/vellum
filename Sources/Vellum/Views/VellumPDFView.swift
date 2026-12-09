@@ -21,7 +21,7 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.borderWidth = 0.8
+        layer?.borderWidth = 0
         alphaValue = 0
 
         tintOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -70,8 +70,8 @@ final class NativeScrollPageHUD: NSVisualEffectView {
 
         let effectiveAlpha = enableGlass ? max(0.15, min(0.95, tintOpacity)) : 0.96
         tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: effectiveAlpha)
-        // System separator and label colours, in step with the appearance.
-        layer?.borderColor = VellumPalette.layerColor(.separatorColor, isDark: isDark)
+        layer?.borderWidth = 0
+        layer?.borderColor = nil
         label.textColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.92 : 0.88)
     }
 

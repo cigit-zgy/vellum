@@ -80,7 +80,7 @@ private struct ContactSheetCardImage: View {
     let mutationToken: Int
     let cardWidth: CGFloat
     let isSelected: Bool
-    let dropSide: DropInsertSide?
+    let isBeingDragged: Bool
 
     @State private var image: NSImage? = nil
 
@@ -105,8 +105,8 @@ private struct ContactSheetCardImage: View {
             .overlay(
                 RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous)
                     .strokeBorder(
-                        dropSide != nil ? VellumPalette.accentColor : (isSelected ? VellumPalette.accentColor : Color.primary.opacity(0.12)),
-                        lineWidth: dropSide != nil ? 2.6 : (isSelected ? 2.4 : 0.7)
+                        isSelected ? VellumPalette.accentColor : Color.primary.opacity(0.12),
+                        lineWidth: isSelected ? 2.4 : 0.7
                     )
             )
 
@@ -118,22 +118,7 @@ private struct ContactSheetCardImage: View {
                     .offset(x: 6, y: -6)
             }
         }
-        .overlay(alignment: .leading) {
-            if dropSide == .before {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(VellumPalette.accentColor)
-                    .frame(width: 4)
-                    .offset(x: -10)
-            }
-        }
-        .overlay(alignment: .trailing) {
-            if dropSide == .after {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(VellumPalette.accentColor)
-                    .frame(width: 4)
-                    .offset(x: 10)
-            }
-        }
+        .opacity(isBeingDragged ? 0.28 : 1.0)
         .onAppear {
             if let hit = ThumbnailImageCache.shared.cachedThumbnail(
                 docID: ThumbnailImageCache.docKey(doc),
@@ -172,19 +157,35 @@ struct PageDropIndicator: Equatable {
 
 /// PDF Expert-style Contact Sheet / Page Thumbnails manager grid:
 /// - Click / Cmd+Click multi-select / Shift+Click range select / Cmd+A select all
-/// - Verified payload drag-reorder with before/after drop slots (supports moving to the very end!)
+/// - Direct pointer drag-reorder with lifted stacked-card preview, live vertical insertion bar & edge auto-scroll
 /// - Ordered batch Finder PDF drop
-/// - Live observable PDFPageClipboard for Paste button
+/// - Reports card frames in pane coordinate space for Apple Preview-style hero zoom transitions
 public struct PageThumbnailsView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var clipboard = PDFPageClipboard.shared
     @Environment(\.colorScheme) private var colorScheme
 
-    let onCloseContactSheet: () -> Void
+    let onCloseContactSheet: (Int?) -> Void
+    var paneCoordSpaceName: String = "vellumReaderPaneSpace"
+    var onCardFrameChanged: ((Int, CGRect) -> Void)? = nil
+    var hiddenHeroIndex: Int? = nil
 
     @State private var cardWidth: Double = 164
-    @State private var dropIndicator: PageDropIndicator? = nil
+
+    // PDF Expert direct pointer drag state
+    @State private var cardFrames: [Int: CGRect] = [:]
+    @State private var gridViewportSize: CGSize = .zero
+    @State private var draggedIndices: [Int] = []
+    @State private var dragLocation: CGPoint = .zero
+    @State private var dragPreviewImage: NSImage? = nil
+    @State private var dragPreviewSize: CGSize = CGSize(width: 120, height: 168)
+    @State private var gridDropTarget: GridDropTarget? = nil
+    @State private var autoScroller = DragEdgeAutoScroller()
+
+    private let gridCoordSpace = "vellumContactSheetGridSpace"
+
+    private var isDraggingPages: Bool { !draggedIndices.isEmpty }
 
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: cardWidth, maximum: cardWidth + 32), spacing: 20, alignment: .top)]
@@ -200,25 +201,73 @@ public struct PageThumbnailsView: View {
                 .fill(VellumPalette.hairlineBorder(colorScheme))
                 .frame(height: 0.5)
 
-            ScrollView {
-                if let doc = state.document, doc.pageCount > 0 {
-                    LazyVGrid(columns: columns, spacing: 24) {
-                        ForEach(0..<doc.pageCount, id: \.self) { idx in
-                            if let page = doc.page(at: idx) {
-                                thumbnailCard(doc: doc, page: page, index: idx)
+            ZStack(alignment: .topLeading) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        if let doc = state.document, doc.pageCount > 0 {
+                            LazyVGrid(columns: columns, spacing: 24) {
+                                ForEach(0..<doc.pageCount, id: \.self) { idx in
+                                    if let page = doc.page(at: idx) {
+                                        thumbnailCard(doc: doc, page: page, index: idx)
+                                            .id(idx)
+                                    }
+                                }
+                            }
+                            .padding(24)
+                            .background(EnclosingScrollViewFinder { sv in
+                                autoScroller.scrollView = sv
+                            })
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !isDraggingPages {
+                                    state.clearThumbnailSelection()
+                                }
                             }
                         }
                     }
-                    .padding(24)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        state.clearThumbnailSelection()
+                    .onAppear {
+                        if state.currentPageIndex > 0 {
+                            proxy.scrollTo(state.currentPageIndex, anchor: .center)
+                        }
+                    }
+                    .onChange(of: state.pageMutationToken) { _, _ in
+                        cancelActiveDrag()
+                        cardFrames = [:]
                     }
                 }
+                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                    handleExternalPDFDrop(providers, at: state.pageCount)
+                }
+
+                if isDraggingPages,
+                   let doc = state.document,
+                   let target = gridDropTarget,
+                   PDFPageOperations.moveChangesOrder(
+                       pageCount: doc.pageCount,
+                       selectedIndices: draggedIndices,
+                       to: target.slot
+                   ) {
+                    VerticalInsertionBar(
+                        x: target.indicatorX,
+                        minY: target.indicatorMinY,
+                        maxY: target.indicatorMaxY
+                    )
+                    .zIndex(10)
+                }
+
+                if isDraggingPages {
+                    FloatingPageDragDeck(
+                        image: dragPreviewImage,
+                        pageCount: draggedIndices.count,
+                        cardSize: dragPreviewSize,
+                        location: dragLocation
+                    )
+                    .zIndex(20)
+                }
             }
-            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                handleExternalPDFDrop(providers, at: state.pageCount)
-            }
+            .coordinateSpace(name: gridCoordSpace)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { gridViewportSize = $0 }
+            .onDisappear { cancelActiveDrag() }
         }
         .background(VellumPalette.canvasBackground(colorScheme))
     }
@@ -320,7 +369,7 @@ public struct PageThumbnailsView: View {
                     .help(settings.t("调整缩略图大小", "Resize thumbnails"))
 
                 Button(settings.t("完成", "Done")) {
-                    onCloseContactSheet()
+                    onCloseContactSheet(state.selectedPageIndices.sorted().first ?? state.currentPageIndex)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -357,8 +406,7 @@ public struct PageThumbnailsView: View {
     private func thumbnailCard(doc: PDFDocument, page: PDFPage, index: Int) -> some View {
         let isSelected = state.selectedPageIndices.contains(index)
         let isCurrent = state.currentPageIndex == index
-        let side = (dropIndicator?.index == index) ? dropIndicator?.side : nil
-        let docToken = "\(ObjectIdentifier(doc).hashValue)-\(state.pageMutationToken)"
+        let isBeingDragged = draggedIndices.contains(index)
 
         return VStack(spacing: 8) {
             ContactSheetCardImage(
@@ -368,8 +416,14 @@ public struct PageThumbnailsView: View {
                 mutationToken: state.pageMutationToken,
                 cardWidth: cardWidth,
                 isSelected: isSelected,
-                dropSide: side
+                isBeingDragged: isBeingDragged
             )
+            .opacity(hiddenHeroIndex == index ? 0 : 1)
+            .onGeometryChange(for: CGRect.self) { geometry in
+                geometry.frame(in: .named(paneCoordSpaceName))
+            } action: { paneFrame in
+                onCardFrameChanged?(index, paneFrame)
+            }
 
             Text("\(index + 1)")
                 .font(.system(size: 12, weight: isSelected || isCurrent ? .semibold : .regular, design: .monospaced))
@@ -383,32 +437,15 @@ public struct PageThumbnailsView: View {
         }
         .padding(6)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            state.jumpToPage(index + 1)
-            onCloseContactSheet()
+        .onGeometryChange(for: CGRect.self) { geometry in
+            geometry.frame(in: .named(gridCoordSpace))
+        } action: { gridFrame in
+            cardFrames[index] = gridFrame
         }
-        .onTapGesture {
-            let flags = NSEvent.modifierFlags
-            state.selectThumbnail(
-                index: index,
-                commandPressed: flags.contains(.command),
-                shiftPressed: flags.contains(.shift)
-            )
+        .onDisappear {
+            cardFrames.removeValue(forKey: index)
         }
-        .onDrag {
-            if !state.selectedPageIndices.contains(index) {
-                state.selectThumbnail(index: index, commandPressed: false, shiftPressed: false)
-            }
-            let payload = "vellum-page|\(docToken)|\(index)"
-            return NSItemProvider(object: payload as NSString)
-        }
-        .onDrop(of: [.plainText, .fileURL], delegate: PageCardDropDelegate(
-            targetIndex: index,
-            cardWidth: cardWidth,
-            expectedDocToken: docToken,
-            state: state,
-            dropIndicator: $dropIndicator
-        ))
+        .gesture(contactSheetDragOrClickGesture(doc: doc, page: page, index: index))
         .contextMenu {
             Button {
                 state.insertBlankPage(at: index)
@@ -479,6 +516,79 @@ public struct PageThumbnailsView: View {
         }
     }
 
+    private func contactSheetDragOrClickGesture(doc: PDFDocument, page: PDFPage, index: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(gridCoordSpace))
+            .onChanged { value in
+                let dist = hypot(value.translation.width, value.translation.height)
+                if draggedIndices.isEmpty {
+                    guard dist >= 6 else { return }
+                    let moving: [Int]
+                    if state.selectedPageIndices.contains(index) {
+                        moving = state.selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
+                    } else {
+                        state.selectThumbnail(index: index, commandPressed: false, shiftPressed: false)
+                        moving = [index]
+                    }
+                    let bounds = page.bounds(for: .cropBox)
+                    let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
+                    let maxW = min(CGFloat(cardWidth) * 0.78, 136)
+                    let maxH = maxW * 1.42
+                    let previewW: CGFloat = min(maxW, maxH * ratio)
+                    let previewH: CGFloat = ratio > 0 ? previewW / ratio : maxH
+                    dragPreviewSize = CGSize(width: previewW, height: previewH)
+                    dragPreviewImage = ThumbnailImageCache.shared.cachedThumbnail(
+                        docID: ThumbnailImageCache.docKey(doc),
+                        mutationToken: state.pageMutationToken,
+                        index: index,
+                        rotation: page.rotation,
+                        pixelWidth: cardWidth
+                    ) ?? page.thumbnail(of: CGSize(width: previewW * 2, height: previewH * 2), for: .cropBox)
+                    draggedIndices = moving
+                }
+                dragLocation = value.location
+                updateGridDropTarget(doc: doc, at: value.location)
+                autoScroller.update(pointerY: value.location.y, viewportHeight: gridViewportSize.height) {
+                    updateGridDropTarget(doc: doc, at: dragLocation)
+                }
+            }
+            .onEnded { value in
+                autoScroller.stop()
+                if !draggedIndices.isEmpty {
+                    let moving = draggedIndices
+                    let slot = PageDragHitTest.gridSlot(at: value.location, frames: cardFrames, pageCount: doc.pageCount)?.slot
+                        ?? gridDropTarget?.slot
+                    cancelActiveDrag()
+                    if let slot, PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: moving, to: slot) {
+                        state.movePages(indices: moving, to: slot)
+                    }
+                } else {
+                    let clickCount = NSApp.currentEvent?.clickCount ?? 1
+                    let flags = NSEvent.modifierFlags
+                    if clickCount >= 2 && !flags.contains(.command) && !flags.contains(.shift) {
+                        state.jumpToPage(index + 1)
+                        onCloseContactSheet(index)
+                    } else {
+                        state.selectThumbnail(
+                            index: index,
+                            commandPressed: flags.contains(.command),
+                            shiftPressed: flags.contains(.shift)
+                        )
+                    }
+                }
+            }
+    }
+
+    private func updateGridDropTarget(doc: PDFDocument, at point: CGPoint) {
+        gridDropTarget = PageDragHitTest.gridSlot(at: point, frames: cardFrames, pageCount: doc.pageCount)
+    }
+
+    private func cancelActiveDrag() {
+        autoScroller.stop()
+        draggedIndices = []
+        gridDropTarget = nil
+        dragPreviewImage = nil
+    }
+
     private func ensureTargetSelected(_ index: Int) {
         if !state.selectedPageIndices.contains(index) {
             state.selectThumbnail(index: index, commandPressed: false, shiftPressed: false)
@@ -493,79 +603,6 @@ public struct PageThumbnailsView: View {
             let urls = await loadOrderedPDFURLs(from: providers)
             if !urls.isEmpty {
                 state.appendPDFFiles(urls, at: index)
-            }
-        }
-        return true
-    }
-}
-
-/// Payload-verified drop delegate: never relies on stale `@State` after an Esc-cancelled drag,
-/// distinguishes left-half (`before`) vs right-half (`after`, allowing drop to the very end!),
-/// and loads multi-file Finder drops in exact order.
-@MainActor
-private struct PageCardDropDelegate: DropDelegate {
-    let targetIndex: Int
-    let cardWidth: CGFloat
-    let expectedDocToken: String
-    let state: ReaderState
-    @Binding var dropIndicator: PageDropIndicator?
-
-    private func computeSide(for info: DropInfo) -> DropInsertSide {
-        info.location.x > (cardWidth * 0.55) ? .after : .before
-    }
-
-    func dropEntered(info: DropInfo) {
-        dropIndicator = PageDropIndicator(index: targetIndex, side: computeSide(for: info))
-    }
-
-    func dropExited(info: DropInfo) {
-        if dropIndicator?.index == targetIndex {
-            dropIndicator = nil
-        }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        let side = computeSide(for: info)
-        if dropIndicator?.index != targetIndex || dropIndicator?.side != side {
-            dropIndicator = PageDropIndicator(index: targetIndex, side: side)
-        }
-        if info.hasItemsConforming(to: [.plainText]) && !info.hasItemsConforming(to: [.fileURL]) {
-            return DropProposal(operation: .move)
-        }
-        return DropProposal(operation: .copy)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        let side = computeSide(for: info)
-        let insertionSlot = (side == .after) ? (targetIndex + 1) : targetIndex
-        dropIndicator = nil
-
-        // 1. External Finder PDF file drop
-        let fileProviders = info.itemProviders(for: [.fileURL])
-        if !fileProviders.isEmpty {
-            Task { @MainActor in
-                let urls = await loadOrderedPDFURLs(from: fileProviders)
-                if !urls.isEmpty {
-                    state.appendPDFFiles(urls, at: insertionSlot)
-                }
-            }
-            return true
-        }
-
-        // 2. Internal page reorder drop — verify actual dragged payload token matches this document & revision!
-        let textProviders = info.itemProviders(for: [.plainText])
-        guard let provider = textProviders.first else { return false }
-        let expected = expectedDocToken
-        let targetState = state
-        provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let raw = object as? String else { return }
-            let parts = raw.split(separator: "|")
-            guard parts.count == 3,
-                  parts[0] == "vellum-page",
-                  String(parts[1]) == expected,
-                  let srcIdx = Int(parts[2]) else { return }
-            Task { @MainActor in
-                targetState.movePages(draggedSourceIndex: srcIdx, to: insertionSlot)
             }
         }
         return true

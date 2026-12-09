@@ -12,6 +12,7 @@ card_format: 2
 | `native-reader-tabs` | 原生阅读标签 | 阅读窗口、PDF 路由与原生标签验证 | 已结束 | [261206](261206.md) |
 | `claude-ui` | Claude 风格界面 | 以 Preview 布局套用 Claude 色彩并修复阅读器缺陷 | 已结束 | [261208](261208.md) |
 | `preview-alignment` | 预览原生对齐 | 跟随系统预览的语义色、侧栏材质与菜单顺序，核对拖动排序 | 已结束 | [261209](261209.md) |
+| `vellum-ux-fixes` | Vellum 交互与视觉精修 | 搜索精确匹配、PDF Expert 级缩略图与缩图清单拖拽重排、Preview 缩放动画、侧栏满宽半间距高亮、页码去边框 | 已结束 | [261209](261209.md) |
 
 ## 术语表
 

@@ -1,0 +1,345 @@
+import AppKit
+import PDFKit
+import SwiftUI
+
+// MARK: - Pure Hit-Test Math (Shared by Sidebar & Contact Sheet)
+
+public struct VerticalDropTarget: Equatable {
+    public let slot: Int
+    public let indicatorY: CGFloat
+}
+
+public struct GridDropTarget: Equatable {
+    public let slot: Int
+    public let indicatorX: CGFloat
+    public let indicatorMinY: CGFloat
+    public let indicatorMaxY: CGFloat
+}
+
+public enum PageDragHitTest {
+    /// Computes the exact insertion slot (`0...pageCount`) and horizontal guide Y for a 1D vertical thumbnail list.
+    public static func verticalSlot(
+        at point: CGPoint,
+        frames: [Int: CGRect],
+        pageCount: Int
+    ) -> VerticalDropTarget? {
+        guard pageCount > 0, !frames.isEmpty else { return nil }
+        let sorted = frames
+            .filter { $0.key >= 0 && $0.key < pageCount && $0.value.height > 1 }
+            .sorted { $0.key < $1.key }
+        guard let first = sorted.first, let last = sorted.last else { return nil }
+
+        if point.y < first.value.midY {
+            return VerticalDropTarget(slot: first.key, indicatorY: first.value.minY)
+        }
+        for i in 0..<(sorted.count - 1) {
+            let cur = sorted[i]
+            let next = sorted[i + 1]
+            if point.y < next.value.midY {
+                let y = (cur.value.maxY + next.value.minY) * 0.5
+                return VerticalDropTarget(slot: cur.key + 1, indicatorY: y)
+            }
+        }
+        return VerticalDropTarget(slot: min(pageCount, last.key + 1), indicatorY: last.value.maxY)
+    }
+
+    /// Computes the exact insertion slot (`0...pageCount`) and vertical guide segment for a 2D Contact Sheet grid.
+    public static func gridSlot(
+        at point: CGPoint,
+        frames: [Int: CGRect],
+        pageCount: Int
+    ) -> GridDropTarget? {
+        guard pageCount > 0, !frames.isEmpty else { return nil }
+        let items: [(index: Int, rect: CGRect)] = frames
+            .filter { $0.key >= 0 && $0.key < pageCount && $0.value.width > 1 && $0.value.height > 1 }
+            .map { ($0.key, $0.value) }
+            .sorted { $0.index < $1.index }
+        guard !items.isEmpty else { return nil }
+
+        // Group items into visual rows by midY proximity.
+        var rows: [[(index: Int, rect: CGRect)]] = []
+        for item in items {
+            if var lastRow = rows.last,
+               let ref = lastRow.first,
+               abs(item.rect.midY - ref.rect.midY) < max(28, ref.rect.height * 0.45) {
+                lastRow.append(item)
+                rows[rows.count - 1] = lastRow
+            } else {
+                rows.append([item])
+            }
+        }
+        for r in rows.indices {
+            rows[r].sort { $0.rect.minX < $1.rect.minX }
+        }
+        rows.sort {
+            ($0.first?.rect.midY ?? 0) < ($1.first?.rect.midY ?? 0)
+        }
+
+        // Select the row closest to point.y.
+        let selectedRow: [(index: Int, rect: CGRect)] = rows.min { a, b in
+            let ay = a.reduce(CGFloat(0)) { $0 + $1.rect.midY } / CGFloat(a.count)
+            let by = b.reduce(CGFloat(0)) { $0 + $1.rect.midY } / CGFloat(b.count)
+            return abs(point.y - ay) < abs(point.y - by)
+        } ?? rows[0]
+
+        guard let rowFirst = selectedRow.first, let rowLast = selectedRow.last else { return nil }
+        let barTop = (selectedRow.map(\.rect.minY).min() ?? rowFirst.rect.minY) + 6
+        let barBottom = max(barTop + 24, (selectedRow.map(\.rect.maxY).max() ?? rowFirst.rect.maxY) - 28)
+
+        for (i, item) in selectedRow.enumerated() {
+            if point.x < item.rect.midX {
+                let x: CGFloat
+                if i > 0 {
+                    x = (selectedRow[i - 1].rect.maxX + item.rect.minX) * 0.5
+                } else {
+                    x = item.rect.minX - 10
+                }
+                return GridDropTarget(
+                    slot: item.index,
+                    indicatorX: x,
+                    indicatorMinY: barTop,
+                    indicatorMaxY: barBottom
+                )
+            }
+        }
+
+        return GridDropTarget(
+            slot: min(pageCount, rowLast.index + 1),
+            indicatorX: rowLast.rect.maxX + 10,
+            indicatorMinY: barTop,
+            indicatorMaxY: barBottom
+        )
+    }
+}
+
+// MARK: - Smooth Edge Auto-Scroller for Drag Operations
+
+/// Captures the enclosing `NSScrollView` of a SwiftUI `ScrollView` so active page drags can smoothly auto-scroll
+/// near the top and bottom viewport edges just like PDF Expert.
+struct EnclosingScrollViewFinder: NSViewRepresentable {
+    let onResolve: (NSScrollView?) -> Void
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.onResolve = onResolve
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.onResolve = onResolve
+        nsView.resolveIfNeeded()
+    }
+
+    final class ProbeView: NSView {
+        var onResolve: ((NSScrollView?) -> Void)?
+        private weak var lastResolved: NSScrollView?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            resolveIfNeeded()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            resolveIfNeeded()
+        }
+
+        func resolveIfNeeded() {
+            let found = enclosingScrollView
+            if found !== lastResolved {
+                lastResolved = found
+                DispatchQueue.main.async { [weak self, weak found] in
+                    self?.onResolve?(found)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+final class DragEdgeAutoScroller {
+    weak var scrollView: NSScrollView?
+    private var timer: Timer?
+    private var deltaPerTick: CGFloat = 0
+    private var onScrolled: (() -> Void)?
+
+    func update(pointerY: CGFloat, viewportHeight: CGFloat, onScrolled: @escaping () -> Void) {
+        self.onScrolled = onScrolled
+        let edgeZone: CGFloat = 52
+        guard viewportHeight > edgeZone * 2 else {
+            stop()
+            return
+        }
+
+        let speed: CGFloat
+        if pointerY < edgeZone {
+            let intensity = min(1, max(0, (edgeZone - pointerY) / edgeZone))
+            speed = -(3.5 + 15.0 * intensity * intensity)
+        } else if pointerY > viewportHeight - edgeZone {
+            let intensity = min(1, max(0, (pointerY - (viewportHeight - edgeZone)) / edgeZone))
+            speed = 3.5 + 15.0 * intensity * intensity
+        } else {
+            speed = 0
+        }
+
+        deltaPerTick = speed
+        if abs(speed) > 0.1 {
+            startIfNeeded()
+        } else {
+            stop()
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        deltaPerTick = 0
+        onScrolled = nil
+    }
+
+    private func startIfNeeded() {
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.step()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func step() {
+        guard let sv = scrollView, let docView = sv.documentView else { return }
+        let clip = sv.contentView
+        let visible = clip.bounds
+        let docHeight = docView.bounds.height
+        let maxY = max(0, docHeight - visible.height)
+        guard maxY > 0.5 else { return }
+
+        let nextY = max(0, min(maxY, visible.origin.y + deltaPerTick))
+        guard abs(nextY - visible.origin.y) > 0.1 else { return }
+        clip.scroll(to: NSPoint(x: visible.origin.x, y: nextY))
+        sv.reflectScrolledClipView(clip)
+        onScrolled?()
+    }
+}
+
+// MARK: - PDF Expert Visual Drag Deck & Insertion Guides
+
+/// Lifted floating drag preview matching PDF Expert:
+/// - Single page: crisp elevated thumbnail card with subtle lift
+/// - Multi-page selection: stacked back-card deck + accent page count badge
+struct FloatingPageDragDeck: View {
+    let image: NSImage?
+    let pageCount: Int
+    let cardSize: CGSize
+    let location: CGPoint
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            if pageCount > 2 {
+                cardBackdrop
+                    .rotationEffect(.degrees(5.5))
+                    .offset(x: 6, y: 5)
+                    .opacity(0.72)
+            }
+            if pageCount > 1 {
+                cardBackdrop
+                    .rotationEffect(.degrees(-4.0))
+                    .offset(x: -5, y: 4)
+                    .opacity(0.86)
+            }
+
+            ZStack {
+                Color.white
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                }
+            }
+            .frame(width: cardSize.width, height: cardSize.height)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(VellumPalette.accentColor, lineWidth: 2)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 14, y: 8)
+
+            if pageCount > 1 {
+                Text("\(pageCount)")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(VellumPalette.onAccentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(VellumPalette.accentColor, in: Capsule())
+                    .shadow(color: .black.opacity(0.28), radius: 4, y: 2)
+                    .offset(x: 8, y: -8)
+            }
+        }
+        .scaleEffect(1.04)
+        .position(location)
+        .allowsHitTesting(false)
+    }
+
+    private var cardBackdrop: some View {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(Color.white)
+            .frame(width: cardSize.width, height: cardSize.height)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.8)
+            )
+            .shadow(color: .black.opacity(0.16), radius: 6, y: 3)
+    }
+}
+
+/// PDF Expert-style horizontal insertion bar with circular end caps for the vertical sidebar thumbnail strip.
+struct HorizontalInsertionBar: View {
+    let y: CGFloat
+    let width: CGFloat
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Circle()
+                .fill(VellumPalette.accentColor)
+                .frame(width: 7, height: 7)
+            Rectangle()
+                .fill(VellumPalette.accentColor)
+                .frame(height: 2.5)
+            Circle()
+                .fill(VellumPalette.accentColor)
+                .frame(width: 7, height: 7)
+        }
+        .frame(width: max(24, width - 16))
+        .position(x: width * 0.5, y: y)
+        .shadow(color: VellumPalette.accentColor.opacity(0.35), radius: 3)
+        .allowsHitTesting(false)
+    }
+}
+
+/// PDF Expert-style vertical insertion bar with circular end caps for the 2D Contact Sheet grid.
+struct VerticalInsertionBar: View {
+    let x: CGFloat
+    let minY: CGFloat
+    let maxY: CGFloat
+
+    var body: some View {
+        let h = max(24, maxY - minY)
+        VStack(spacing: 0) {
+            Circle()
+                .fill(VellumPalette.accentColor)
+                .frame(width: 8, height: 8)
+            Rectangle()
+                .fill(VellumPalette.accentColor)
+                .frame(width: 3, height: max(8, h - 16))
+            Circle()
+                .fill(VellumPalette.accentColor)
+                .frame(width: 8, height: 8)
+        }
+        .position(x: x, y: (minY + maxY) * 0.5)
+        .shadow(color: VellumPalette.accentColor.opacity(0.38), radius: 4)
+        .allowsHitTesting(false)
+    }
+}

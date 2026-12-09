@@ -18,7 +18,7 @@ enum ReaderSidebarMetrics {
 }
 
 /// Async thumbnail card matching Apple Preview's sidebar thumbnail style,
-/// displaying physical 1-based page numbers (1, 2, 3...) and supporting drag-to-reorder.
+/// with full-bleed width and half-inter-page vertical highlight so adjacent pages share the boundary 50/50.
 private struct SidebarThumbnailCell: View {
     let doc: PDFDocument
     let page: PDFPage
@@ -26,7 +26,7 @@ private struct SidebarThumbnailCell: View {
     let mutationToken: Int
     let isCurrent: Bool
     let isSelected: Bool
-    let dropSide: DropInsertSide?
+    let isBeingDragged: Bool
 
     @State private var image: NSImage? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -79,29 +79,14 @@ private struct SidebarThumbnailCell: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 1.5)
         }
-        .padding(.vertical, 7)
+        // Symmetric vertical inset = exact half of the inter-page gap; LazyVStack(spacing: 0) joins adjacent cells seamlessly.
+        .padding(.vertical, 11)
+        .padding(.horizontal, ReaderSidebarMetrics.horizontalPadding)
         .frame(maxWidth: .infinity)
-        .background(
-            isHighlighted ? cardFill : Color.clear,
-            in: RoundedRectangle(cornerRadius: VellumPalette.Radius.medium, style: .continuous)
-        )
+        .background(isHighlighted ? cardFill : Color.clear)
+        .opacity(isBeingDragged ? 0.28 : 1.0)
+        .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isCurrent || isSelected ? .isSelected : [])
-        .overlay(alignment: .top) {
-            if dropSide == .before {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(VellumPalette.accentColor)
-                    .frame(height: 3)
-                    .padding(.horizontal, 12)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if dropSide == .after {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(VellumPalette.accentColor)
-                    .frame(height: 3)
-                    .padding(.horizontal, 12)
-            }
-        }
         .contentShape(Rectangle())
         .onAppear {
             if let hit = ThumbnailImageCache.shared.cachedThumbnail(
@@ -189,27 +174,37 @@ struct SidebarVibrancyBackground: NSViewRepresentable {
 }
 
 /// 1:1 Apple Preview native translucent sidebar — no redundant in-sidebar tab bar;
-/// supports physical page thumbnails with Preview drag-reorder, dynamically localized Outline, and Notes.
+/// supports physical page thumbnails with PDF Expert pointer drag-reorder, dynamically localized Outline, and Notes.
 struct SidebarView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
-    @State private var sidebarDropIndicator: PageDropIndicator? = nil
     @State private var visibleThumbnailIndices: Set<Int> = []
+
+    // PDF Expert-style direct pointer drag state
+    @State private var cellFrames: [Int: CGRect] = [:]
+    @State private var viewportSize: CGSize = .zero
+    @State private var draggedIndices: [Int] = []
+    @State private var dragLocation: CGPoint = .zero
+    @State private var dragPreviewImage: NSImage? = nil
+    @State private var dragPreviewSize: CGSize = CGSize(width: 96, height: 132)
+    @State private var verticalDropTarget: VerticalDropTarget? = nil
+    @State private var autoScroller = DragEdgeAutoScroller()
+
+    private let dragCoordSpace = "vellumSidebarThumbnailsSpace"
+
+    private var isDraggingPages: Bool { !draggedIndices.isEmpty }
 
     var body: some View {
         Group {
             switch state.sidebarTab {
             case .thumbnails:
                 if let doc = state.document, doc.pageCount > 0 {
-                    let docToken = "\(ObjectIdentifier(doc).hashValue)-\(state.pageMutationToken)"
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 12) {
-                                ForEach(0..<doc.pageCount, id: \.self) { idx in
-                                    if let page = doc.page(at: idx) {
-                                        Button {
-                                            handleThumbnailClick(idx)
-                                        } label: {
+                    ZStack(alignment: .topLeading) {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(0..<doc.pageCount, id: \.self) { idx in
+                                        if let page = doc.page(at: idx) {
                                             SidebarThumbnailCell(
                                                 doc: doc,
                                                 page: page,
@@ -217,88 +212,118 @@ struct SidebarView: View {
                                                 mutationToken: state.pageMutationToken,
                                                 isCurrent: state.currentPageIndex == idx,
                                                 isSelected: state.selectedPageIndices.count > 1 && state.selectedPageIndices.contains(idx),
-                                                dropSide: sidebarDropIndicator?.index == idx ? sidebarDropIndicator?.side : nil
+                                                isBeingDragged: draggedIndices.contains(idx)
                                             )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .id(idx)
-                                        .onGeometryChange(for: Bool.self) { geometry in
-                                            guard let viewport = geometry.bounds(of: .scrollView) else { return false }
-                                            let row = geometry.frame(in: .scrollView)
-                                            return row.maxY > 0 && row.minY < viewport.height
-                                        } action: { visible in
-                                            if visible { visibleThumbnailIndices.insert(idx) }
-                                            else { visibleThumbnailIndices.remove(idx) }
-                                        }
-                                        .onDisappear { visibleThumbnailIndices.remove(idx) }
-                                        .onDrag {
-                                            let payload = "vellum-page|\(docToken)|\(idx)"
-                                            return NSItemProvider(object: payload as NSString)
-                                        }
-                                        .onDrop(of: [.plainText, .fileURL], delegate: SidebarThumbnailDropDelegate(
-                                            targetIndex: idx,
-                                            expectedDocToken: docToken,
-                                            cellHeight: sidebarCellHeight(for: page),
-                                            state: state,
-                                            dropIndicator: $sidebarDropIndicator
-                                        ))
-                                        .contextMenu {
-                                            let targets = state.sidebarTargets(for: idx)
-                                            let count = targets?.count ?? state.selectedPageIndices.count
-                                            if count > 1 {
-                                                Text(settings.t("已选 \(count) 页", "\(count) pages selected"))
+                                            .id(idx)
+                                            .onGeometryChange(for: CGRect.self) { geometry in
+                                                geometry.frame(in: .named(dragCoordSpace))
+                                            } action: { frame in
+                                                cellFrames[idx] = frame
+                                            }
+                                            .onGeometryChange(for: Bool.self) { geometry in
+                                                guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                                                let row = geometry.frame(in: .scrollView)
+                                                return row.maxY > 0 && row.minY < viewport.height
+                                            } action: { visible in
+                                                if visible { visibleThumbnailIndices.insert(idx) }
+                                                else { visibleThumbnailIndices.remove(idx) }
+                                            }
+                                            .onDisappear {
+                                                visibleThumbnailIndices.remove(idx)
+                                                cellFrames.removeValue(forKey: idx)
+                                            }
+                                            .gesture(sidebarCellDragOrClickGesture(doc: doc, page: page, index: idx))
+                                            .contextMenu {
+                                                let targets = state.sidebarTargets(for: idx)
+                                                let count = targets?.count ?? state.selectedPageIndices.count
+                                                if count > 1 {
+                                                    Text(settings.t("已选 \(count) 页", "\(count) pages selected"))
+                                                    Divider()
+                                                }
+                                                Button {
+                                                    state.rotateSelectedPages(by: 90, explicitIndices: targets)
+                                                } label: {
+                                                    Label(settings.t("顺时针旋转 90°", "Rotate Clockwise 90°"), systemImage: "rotate.right")
+                                                }
+                                                Button {
+                                                    state.rotateSelectedPages(by: -90, explicitIndices: targets)
+                                                } label: {
+                                                    Label(settings.t("逆时针旋转 90°", "Rotate Counterclockwise 90°"), systemImage: "rotate.left")
+                                                }
                                                 Divider()
+                                                Button {
+                                                    state.insertBlankPage(at: idx + 1)
+                                                } label: {
+                                                    Label(settings.t("插入空白页", "Insert Blank Page"), systemImage: "doc.badge.plus")
+                                                }
+                                                Button {
+                                                    state.copySelectedPages(explicitIndices: targets)
+                                                } label: {
+                                                    Label(settings.t("复制页面", "Copy Pages"), systemImage: "doc.on.doc")
+                                                }
+                                                Button {
+                                                    state.extractSelectedPages(explicitIndices: targets)
+                                                } label: {
+                                                    Label(settings.t("提取页面…", "Extract Pages…"), systemImage: "arrow.up.doc")
+                                                }
+                                                Divider()
+                                                Button(role: .destructive) {
+                                                    state.deleteSelectedPages(explicitIndices: targets)
+                                                } label: {
+                                                    Label(count > 1 ? settings.t("删除 \(count) 页", "Delete \(count) Pages") : settings.t("删除页面", "Delete Page"), systemImage: "trash")
+                                                }
+                                                .disabled(state.pageCount <= 1 || count >= state.pageCount)
                                             }
-                                            Button {
-                                                state.rotateSelectedPages(by: 90, explicitIndices: targets)
-                                            } label: {
-                                                Label(settings.t("顺时针旋转 90°", "Rotate Clockwise 90°"), systemImage: "rotate.right")
-                                            }
-                                            Button {
-                                                state.rotateSelectedPages(by: -90, explicitIndices: targets)
-                                            } label: {
-                                                Label(settings.t("逆时针旋转 90°", "Rotate Counterclockwise 90°"), systemImage: "rotate.left")
-                                            }
-                                            Divider()
-                                            Button {
-                                                state.insertBlankPage(at: idx + 1)
-                                            } label: {
-                                                Label(settings.t("插入空白页", "Insert Blank Page"), systemImage: "doc.badge.plus")
-                                            }
-                                            Button {
-                                                state.copySelectedPages(explicitIndices: targets)
-                                            } label: {
-                                                Label(settings.t("复制页面", "Copy Pages"), systemImage: "doc.on.doc")
-                                            }
-                                            Button {
-                                                state.extractSelectedPages(explicitIndices: targets)
-                                            } label: {
-                                                Label(settings.t("提取页面…", "Extract Pages…"), systemImage: "arrow.up.doc")
-                                            }
-                                            Divider()
-                                            Button(role: .destructive) {
-                                                state.deleteSelectedPages(explicitIndices: targets)
-                                            } label: {
-                                                Label(count > 1 ? settings.t("删除 \(count) 页", "Delete \(count) Pages") : settings.t("删除页面", "Delete Page"), systemImage: "trash")
-                                            }
-                                            .disabled(state.pageCount <= 1 || count >= state.pageCount)
                                         }
                                     }
                                 }
+                                .background(EnclosingScrollViewFinder { sv in
+                                    autoScroller.scrollView = sv
+                                })
+                                .padding(.vertical, 6)
                             }
-                            .padding(.vertical, 12)
-                            .padding(.horizontal, ReaderSidebarMetrics.horizontalPadding)
-                        }
-                        .onAppear {
-                            if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex) }
-                        }
-                        .onChange(of: state.currentPageIndex) { _, newIdx in
-                            state.syncSidebarSelectionToCurrentPage()
-                            if !visibleThumbnailIndices.contains(newIdx) {
-                                proxy.scrollTo(newIdx)
+                            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                                handleExternalPDFDrop(providers)
                             }
+                            .onAppear {
+                                if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex) }
+                            }
+                            .onChange(of: state.currentPageIndex) { _, newIdx in
+                                state.syncSidebarSelectionToCurrentPage()
+                                if !isDraggingPages && !visibleThumbnailIndices.contains(newIdx) {
+                                    proxy.scrollTo(newIdx)
+                                }
+                            }
+                            .onChange(of: state.pageMutationToken) { _, _ in
+                                cancelActiveDrag()
+                                cellFrames = [:]
+                            }
+                        }
+
+                        if isDraggingPages,
+                           let target = verticalDropTarget,
+                           PDFPageOperations.moveChangesOrder(
+                               pageCount: doc.pageCount,
+                               selectedIndices: draggedIndices,
+                               to: target.slot
+                           ) {
+                            HorizontalInsertionBar(y: target.indicatorY, width: viewportSize.width)
+                                .zIndex(10)
+                        }
+
+                        if isDraggingPages {
+                            FloatingPageDragDeck(
+                                image: dragPreviewImage,
+                                pageCount: draggedIndices.count,
+                                cardSize: dragPreviewSize,
+                                location: dragLocation
+                            )
+                            .zIndex(20)
                         }
                     }
+                    .coordinateSpace(name: dragCoordSpace)
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
+                    .onDisappear { cancelActiveDrag() }
                 } else {
                     emptyHint(settings.t("打开文档后显示页面缩略图", "Open a PDF to browse thumbnails"))
                 }
@@ -499,6 +524,81 @@ struct SidebarView: View {
         }
     }
 
+    /// Unified pointer gesture matching PDF Expert: click selects/jumps immediately, drag (>= 6pt) lifts
+    /// page(s) into a floating deck with live insertion guide and smooth edge auto-scroll.
+    private func sidebarCellDragOrClickGesture(doc: PDFDocument, page: PDFPage, index: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(dragCoordSpace))
+            .onChanged { value in
+                let dist = hypot(value.translation.width, value.translation.height)
+                if draggedIndices.isEmpty {
+                    guard dist >= 6 else { return }
+                    let moving: [Int]
+                    if state.selectedPageIndices.count > 1 && state.selectedPageIndices.contains(index) {
+                        moving = state.selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
+                    } else {
+                        state.selectThumbnail(index: index, commandPressed: false, shiftPressed: false)
+                        moving = [index]
+                    }
+                    let bounds = page.bounds(for: .cropBox)
+                    let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
+                    let previewW: CGFloat = min(96, 134 * ratio)
+                    let previewH: CGFloat = ratio > 0 ? previewW / ratio : 134
+                    dragPreviewSize = CGSize(width: previewW, height: previewH)
+                    dragPreviewImage = ThumbnailImageCache.shared.cachedThumbnail(
+                        docID: ThumbnailImageCache.docKey(doc),
+                        mutationToken: state.pageMutationToken,
+                        index: index,
+                        rotation: page.rotation,
+                        pixelWidth: 136
+                    ) ?? page.thumbnail(of: CGSize(width: previewW * 2, height: previewH * 2), for: .cropBox)
+                    draggedIndices = moving
+                }
+                dragLocation = value.location
+                updateVerticalDropTarget(doc: doc, at: value.location)
+                autoScroller.update(pointerY: value.location.y, viewportHeight: viewportSize.height) {
+                    updateVerticalDropTarget(doc: doc, at: dragLocation)
+                }
+            }
+            .onEnded { value in
+                autoScroller.stop()
+                if !draggedIndices.isEmpty {
+                    let moving = draggedIndices
+                    let slot = PageDragHitTest.verticalSlot(at: value.location, frames: cellFrames, pageCount: doc.pageCount)?.slot
+                        ?? verticalDropTarget?.slot
+                    cancelActiveDrag()
+                    if let slot, PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: moving, to: slot) {
+                        state.movePages(indices: moving, to: slot)
+                    }
+                } else {
+                    handleThumbnailClick(index)
+                }
+            }
+    }
+
+    private func updateVerticalDropTarget(doc: PDFDocument, at point: CGPoint) {
+        verticalDropTarget = PageDragHitTest.verticalSlot(at: point, frames: cellFrames, pageCount: doc.pageCount)
+    }
+
+    private func cancelActiveDrag() {
+        autoScroller.stop()
+        draggedIndices = []
+        verticalDropTarget = nil
+        dragPreviewImage = nil
+    }
+
+    private func handleExternalPDFDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        Task { @MainActor in
+            let urls = await loadOrderedPDFURLs(from: providers)
+            if !urls.isEmpty {
+                state.appendPDFFiles(urls, at: state.pageCount)
+            }
+        }
+        return true
+    }
+
     /// Preview-style selection: click selects and jumps, ⌘-click toggles, ⇧-click extends.
     private func handleThumbnailClick(_ idx: Int) {
         let flags = NSEvent.modifierFlags.intersection([.command, .shift])
@@ -511,15 +611,6 @@ struct SidebarView: View {
             }
             state.selectThumbnail(index: idx, commandPressed: flags.contains(.command), shiftPressed: flags.contains(.shift))
         }
-    }
-
-    /// Mirrors SidebarThumbnailCell sizing (thumbnail + label + vertical padding).
-    private func sidebarCellHeight(for page: PDFPage) -> CGFloat {
-        let bounds = page.bounds(for: .cropBox)
-        let ratio = bounds.height > 0 ? bounds.width / bounds.height : 0.72
-        let width = min(ReaderSidebarMetrics.thumbnailWidth, 186 * ratio)
-        let height = ratio > 0 ? width / ratio : 186
-        return height + 6 + 18 + 14
     }
 
     @ViewBuilder
@@ -535,69 +626,5 @@ struct SidebarView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-@MainActor
-private struct SidebarThumbnailDropDelegate: DropDelegate {
-    let targetIndex: Int
-    let expectedDocToken: String
-    let cellHeight: CGFloat
-    let state: ReaderState
-    @Binding var dropIndicator: PageDropIndicator?
-
-    private func computeSide(for info: DropInfo) -> DropInsertSide {
-        info.location.y > cellHeight / 2 ? .after : .before
-    }
-
-    func dropEntered(info: DropInfo) {
-        dropIndicator = PageDropIndicator(index: targetIndex, side: computeSide(for: info))
-    }
-
-    func dropExited(info: DropInfo) {
-        if dropIndicator?.index == targetIndex {
-            dropIndicator = nil
-        }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        let side = computeSide(for: info)
-        if dropIndicator?.index != targetIndex || dropIndicator?.side != side {
-            dropIndicator = PageDropIndicator(index: targetIndex, side: side)
-        }
-        return DropProposal(operation: info.hasItemsConforming(to: [.fileURL]) ? .copy : .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        let side = computeSide(for: info)
-        let insertionSlot = (side == .after) ? (targetIndex + 1) : targetIndex
-        dropIndicator = nil
-
-        let fileProviders = info.itemProviders(for: [.fileURL])
-        if !fileProviders.isEmpty {
-            Task { @MainActor in
-                let urls = await loadOrderedPDFURLs(from: fileProviders)
-                if !urls.isEmpty {
-                    state.appendPDFFiles(urls, at: insertionSlot)
-                }
-            }
-            return true
-        }
-
-        guard let provider = info.itemProviders(for: [.plainText]).first else { return false }
-        let expected = expectedDocToken
-        let targetState = state
-        provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let raw = object as? String else { return }
-            let parts = raw.split(separator: "|")
-            guard parts.count == 3,
-                  parts[0] == "vellum-page",
-                  String(parts[1]) == expected,
-                  let srcIdx = Int(parts[2]) else { return }
-            Task { @MainActor in
-                targetState.movePages(draggedSourceIndex: srcIdx, to: insertionSlot)
-            }
-        }
-        return true
     }
 }

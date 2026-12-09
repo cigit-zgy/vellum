@@ -194,9 +194,11 @@ public final class ReaderState: ObservableObject {
 
     // Search
     @Published public var searchQuery: String = ""
+    @Published public var searchExactMatch: Bool = false
     @Published public var searchHits: [SearchHit] = []
     @Published public var activeSearchIndex: Int = 0
     @Published public var showSearchBar: Bool = false
+    @Published public private(set) var hasSearchedCurrentQuery: Bool = false
 
     // Annotations
     @Published public var annotations: [AnnotationItem] = []
@@ -233,6 +235,7 @@ public final class ReaderState: ObservableObject {
     /// Bumped by ⌘F so an already-open find bar regains focus.
     @Published public var searchFocusToken: Int = 0
     private var lastSearchedQuery: String = ""
+    private var lastSearchedExactMatch: Bool = false
     @Published public var reloadTriggerCount: Int = 0
     @Published public var pdfViewAttachToken: Int = 0
 
@@ -353,6 +356,9 @@ public final class ReaderState: ObservableObject {
         self.outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
         self.searchHits = []
         self.searchQuery = ""
+        self.hasSearchedCurrentQuery = false
+        self.lastSearchedQuery = ""
+        self.lastSearchedExactMatch = false
         self.pendingSearchAfterDocumentAttach = nil
         self.editHistory = []
         self.canUndo = false
@@ -1342,38 +1348,124 @@ public final class ReaderState: ObservableObject {
     }
 
     /// Reorders dragged page(s) to insertion slot `destinationSlot` (`0...pageCount`, supporting moving to very end).
-    public func movePages(draggedSourceIndex: Int, to destinationSlot: Int) {
-        guard let doc = document, draggedSourceIndex >= 0, draggedSourceIndex < doc.pageCount else { return }
+    /// Returns `true` when the order actually changed, `false` for a no-op drop.
+    @discardableResult
+    public func movePages(draggedSourceIndex: Int, to destinationSlot: Int) -> Bool {
+        guard let doc = document, draggedSourceIndex >= 0, draggedSourceIndex < doc.pageCount else { return false }
         let moving: [Int]
         if selectedPageIndices.contains(draggedSourceIndex) && (showPageThumbnails || selectedPageIndices.count > 1) {
             moving = selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
         } else {
             moving = [draggedSourceIndex]
         }
-        guard !moving.isEmpty else { return }
+        return movePages(indices: moving, to: destinationSlot)
+    }
+
+    /// Reorders an explicit set of page indices to `destinationSlot` (`0...pageCount`).
+    /// Skips creating a redundant undo entry if the move would leave page order unchanged.
+    @discardableResult
+    public func movePages(indices: [Int], to destinationSlot: Int) -> Bool {
+        guard let doc = document else { return false }
+        let valid = Array(Set(indices.filter { $0 >= 0 && $0 < doc.pageCount })).sorted()
+        guard !valid.isEmpty else { return false }
+        guard PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: valid, to: destinationSlot) else {
+            return false
+        }
 
         pushPageUndoSnapshot()
-        let landed = PDFPageOperations.reorderPages(in: doc, selectedIndices: moving, to: destinationSlot)
+        let landed = PDFPageOperations.reorderPages(in: doc, selectedIndices: valid, to: destinationSlot)
         finishPageMutation(
             newSelection: Set(landed),
-            toastZh: "已调整 \(moving.count) 页顺序",
-            toastEn: "Reordered \(moving.count) page(s)"
+            toastZh: "已调整 \(valid.count) 页顺序",
+            toastEn: "Reordered \(valid.count) page(s)"
         )
+        return true
     }
 
     // MARK: - Search
 
+    public static func isASCIIWordUnit(_ unit: UInt16) -> Bool {
+        (unit >= 48 && unit <= 57)     // 0-9
+            || (unit >= 65 && unit <= 90) // A-Z
+            || (unit >= 97 && unit <= 122) // a-z
+            || unit == 95              // _
+    }
+
+    /// Checks whole-word boundaries for ASCII word edges while keeping CJK / symbol literal phrases working.
+    public static func matchesExactBoundaries(
+        leadingText: String,
+        leadingRange: NSRange,
+        trailingText: String,
+        trailingRange: NSRange,
+        query: String
+    ) -> Bool {
+        guard let firstUnit = query.utf16.first, let lastUnit = query.utf16.last else { return false }
+        let nsLead = leadingText as NSString
+        if isASCIIWordUnit(firstUnit), leadingRange.location != NSNotFound, leadingRange.location > 0, leadingRange.location <= nsLead.length {
+            let prev = nsLead.character(at: leadingRange.location - 1)
+            if isASCIIWordUnit(prev) { return false }
+        }
+        let nsTrail = trailingText as NSString
+        if isASCIIWordUnit(lastUnit), trailingRange.location != NSNotFound {
+            let endPos = trailingRange.location + trailingRange.length
+            if endPos >= 0, endPos < nsTrail.length {
+                let next = nsTrail.character(at: endPos)
+                if isASCIIWordUnit(next) { return false }
+            }
+        }
+        return true
+    }
+
+    private static func selectionMatchesExact(_ sel: PDFSelection, query: String) -> Bool {
+        if let raw = sel.string {
+            let normalized = raw
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+            if raw != query && normalized != query {
+                return false
+            }
+        }
+        guard let firstPage = sel.pages.first, let lastPage = sel.pages.last else { return true }
+        let firstCount = sel.numberOfTextRanges(on: firstPage)
+        let lastCount = sel.numberOfTextRanges(on: lastPage)
+        guard firstCount > 0, lastCount > 0 else { return true }
+        let firstRange = sel.range(at: 0, on: firstPage)
+        let lastRange = sel.range(at: lastCount - 1, on: lastPage)
+        return matchesExactBoundaries(
+            leadingText: firstPage.string ?? "",
+            leadingRange: firstRange,
+            trailingText: lastPage.string ?? "",
+            trailingRange: lastRange,
+            query: query
+        )
+    }
+
+    public func toggleSearchExactMatch() {
+        searchExactMatch.toggle()
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performSearch(searchQuery)
+        }
+    }
+
     public func performSearch(_ query: String, moveToFirstHit: Bool = true) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         lastSearchedQuery = trimmed
+        lastSearchedExactMatch = searchExactMatch
         guard !trimmed.isEmpty, let doc = document else {
             searchHits = []
             activeSearchIndex = 0
+            hasSearchedCurrentQuery = false
             pdfView?.highlightedSelections = nil
             return
         }
 
-        let selections = doc.findString(trimmed, withOptions: [.caseInsensitive])
+        hasSearchedCurrentQuery = true
+        let options: NSString.CompareOptions = searchExactMatch ? [] : [.caseInsensitive]
+        var selections = doc.findString(trimmed, withOptions: options)
+        if searchExactMatch {
+            selections = selections.filter { Self.selectionMatchesExact($0, query: trimmed) }
+        }
         var hits: [SearchHit] = []
         for sel in selections.prefix(250) {
             guard let page = sel.pages.first else { continue }
@@ -1392,11 +1484,13 @@ public final class ReaderState: ObservableObject {
         }
         let previousIndex = activeSearchIndex
         searchHits = hits
-        pdfView?.highlightedSelections = hits.map(\.selection)
+        pdfView?.highlightedSelections = hits.isEmpty ? nil : hits.map(\.selection)
         if moveToFirstHit {
             activeSearchIndex = 0
             if let first = hits.first {
                 selectSearchHit(at: 0, focus: first)
+            } else {
+                pdfView?.clearSelection()
             }
         } else {
             activeSearchIndex = hits.isEmpty ? 0 : min(previousIndex, hits.count - 1)
@@ -1415,10 +1509,13 @@ public final class ReaderState: ObservableObject {
     public func nextSearchHit() { selectSearchHit(at: activeSearchIndex + 1) }
     public func previousSearchHit() { selectSearchHit(at: activeSearchIndex - 1) }
 
-    /// Return in the find field: advance when the query is unchanged, otherwise search anew.
+    /// Return in the find field: advance when the query and exact-match mode are unchanged, otherwise search anew.
     public func submitSearch() {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, trimmed == lastSearchedQuery, !searchHits.isEmpty {
+        if !trimmed.isEmpty,
+           trimmed == lastSearchedQuery,
+           searchExactMatch == lastSearchedExactMatch,
+           !searchHits.isEmpty {
             nextSearchHit()
         } else {
             performSearch(searchQuery)

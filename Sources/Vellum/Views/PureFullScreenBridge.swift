@@ -292,7 +292,7 @@ struct PureFullScreenBridge: NSViewRepresentable {
                             if !state.selectedPageIndices.isEmpty {
                                 state.clearThumbnailSelection()
                             } else {
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                withAnimation(ContentView.previewContactSheetCurve) {
                                     self.workspace.setContactSheetVisible(false, for: state)
                                 }
                             }
