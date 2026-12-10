@@ -37,9 +37,10 @@ public final class WorkspaceController: ObservableObject {
     private var primaryObserver: AnyCancellable?
     private var splitObserver: AnyCancellable?
 
-    public init() {
+    public init(primaryState: ReaderState = ReaderState()) {
         Self.nextMountOrder += 1
         self.mountOrder = Self.nextMountOrder
+        self.primaryState = primaryState
         observePrimaryState()
     }
 
@@ -239,6 +240,43 @@ public final class WorkspaceController: ObservableObject {
         primaryState = right
         observePrimaryState()
         splitState = left
+    }
+
+    /// Merges another open tab's live `ReaderState` directly into Split View without reloading the PDF,
+    /// preserving annotations, undo stack, bookmarks, and exact viewport position.
+    func mergeSplitPane(with otherState: ReaderState, placingOtherOn side: WorkspacePane) {
+        guard splitState == nil else { return }
+        if let mySnap = primaryState.captureViewportSnapshot() {
+            primaryState.pendingRestorePosition = mySnap
+        }
+        if let otherSnap = otherState.captureViewportSnapshot() {
+            otherState.pendingRestorePosition = otherSnap
+        }
+        if side == .right {
+            splitState = otherState
+            activePane = .right
+        } else {
+            let existingPrimary = primaryState
+            primaryState = otherState
+            observePrimaryState()
+            splitState = existingPrimary
+            activePane = .left
+        }
+        isTopChromeHidden = false
+    }
+
+    /// Detaches the right split pane's `ReaderState` without destroying it, so it can become its own tab.
+    func detachSplitStatePreservingViewports() -> ReaderState? {
+        guard let right = splitState else { return nil }
+        if let leftSnap = primaryState.captureViewportSnapshot() {
+            primaryState.pendingRestorePosition = leftSnap
+        }
+        if let rightSnap = right.captureViewportSnapshot() {
+            right.pendingRestorePosition = rightSnap
+        }
+        splitState = nil
+        activePane = .left
+        return right
     }
 
     public func showFileInFinder(_ url: URL?) {

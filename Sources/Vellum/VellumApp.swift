@@ -57,6 +57,7 @@ private struct ReaderWindowBody: View {
     @ObservedObject var tabs: ReaderWindowTabs
     @ObservedObject var workspace: WorkspaceController
     let requestID: UUID?
+    @StateObject private var splitDrag = TabSplitDragController()
 
     var body: some View {
         // Keep every tab in this window persistently mounted in stable creation order so switching
@@ -73,10 +74,16 @@ private struct ReaderWindowBody: View {
                     .accessibilityHidden(!isActiveTab)
                     .zIndex(isActiveTab ? 1 : 0)
             }
+
+            if splitDrag.isActive {
+                TabSplitDropOverlay(workspace: workspace, splitDrag: splitDrag)
+                    .zIndex(60)
+            }
+
             if !workspace.isPureFullScreen {
                 ZStack {
                     VellumTopBarSurface()
-                    ReaderTopBar(tabs: tabs, workspace: workspace)
+                    ReaderTopBar(tabs: tabs, workspace: workspace, splitDrag: splitDrag)
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: ReaderTopBar.height)
@@ -87,6 +94,8 @@ private struct ReaderWindowBody: View {
                 .zIndex(50)
             }
         }
+        .coordinateSpace(name: ReaderWindowCoords.space)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { splitDrag.windowSize = $0 }
         .frame(minWidth: 780, minHeight: 540)
         .ignoresSafeArea(.container, edges: .top)
         .background(PureFullScreenBridge(tabs: tabs, workspace: workspace, windowRequestID: requestID))

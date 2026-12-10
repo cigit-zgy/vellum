@@ -247,7 +247,7 @@ struct SidebarView: View {
 
                     ZStack(alignment: .topLeading) {
                         ScrollViewReader { proxy in
-                            ScrollView {
+                            ScrollView(.vertical, showsIndicators: false) {
                                 LazyVStack(spacing: 0) {
                                     ForEach(0..<doc.pageCount, id: \.self) { idx in
                                         if let page = doc.page(at: idx) {
@@ -346,7 +346,7 @@ struct SidebarView: View {
                                         }
                                     }
                                 }
-                                .background(EnclosingScrollViewFinder { sv in
+                                .background(EnclosingScrollViewFinder(hideScrollers: true) { sv in
                                     autoScroller.scrollView = sv
                                 })
                                 .padding(.top, topContentInset + 6)

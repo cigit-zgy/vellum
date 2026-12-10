@@ -127,6 +127,131 @@ public struct ContentView: View {
     }
 }
 
+enum ReaderWindowCoords {
+    static let space = "vellumReaderWindowSpace"
+}
+
+@MainActor
+final class TabSplitDragController: ObservableObject {
+    @Published var isActive: Bool = false
+    @Published var draggedTitle: String = ""
+    @Published var targetSide: WorkspacePane = .right
+    @Published var pointerLocation: CGPoint = .zero
+    @Published var windowSize: CGSize = .zero
+
+    func update(title: String, pointer: CGPoint, sidebarWidth: CGFloat) {
+        draggedTitle = title
+        pointerLocation = pointer
+        let readerWidth = max(1, windowSize.width - sidebarWidth)
+        let readerMidX = sidebarWidth + readerWidth * 0.5
+        let nextSide: WorkspacePane = pointer.x < readerMidX ? .left : .right
+        if targetSide != nextSide {
+            targetSide = nextSide
+        }
+        if !isActive {
+            isActive = true
+        }
+    }
+
+    func reset() {
+        guard isActive || !draggedTitle.isEmpty else { return }
+        isActive = false
+        draggedTitle = ""
+    }
+}
+
+/// Full-window translucent Liquid Glass drop preview shown when a tab is dragged downward
+/// into the left or right half of the reading area to compare two open PDFs side-by-side.
+struct TabSplitDropOverlay: View {
+    @ObservedObject var workspace: WorkspaceController
+    @ObservedObject var splitDrag: TabSplitDragController
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        GeometryReader { geo in
+            let sidebarW: CGFloat = (workspace.showSidebar && !workspace.isPureFullScreen)
+                ? ReaderSidebarMetrics.width(
+                    for: workspace.sidebarWidth,
+                    availableWidth: max(0, geo.size.width - 480)
+                )
+                : 0
+            let topInset: CGFloat = workspace.isPureFullScreen ? 0 : ReaderTopBar.height
+            let readerW = max(120, geo.size.width - sidebarW)
+            let readerH = max(120, geo.size.height - topInset)
+            let halfW = readerW * 0.5
+            let pad: CGFloat = 14
+            let zoneW = max(80, halfW - pad * 1.5)
+            let zoneH = max(80, readerH - pad * 2)
+            let zoneX = splitDrag.targetSide == .left
+                ? (sidebarW + pad + zoneW * 0.5)
+                : (sidebarW + halfW + pad * 0.5 + zoneW * 0.5)
+            let zoneY = topInset + pad + zoneH * 0.5
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(VellumPalette.accentColor.opacity(0.11))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(VellumPalette.accentColor.opacity(0.65), lineWidth: 2)
+                    )
+                    .overlay {
+                        VStack(spacing: 8) {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(VellumPalette.accentColor)
+                            Text(
+                                splitDrag.targetSide == .left
+                                    ? settings.t("松手放到左侧分屏对比", "Drop to Compare on Left")
+                                    : settings.t("松手放到右侧分屏对比", "Drop to Compare on Right")
+                            )
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            if !splitDrag.draggedTitle.isEmpty {
+                                Text(splitDrag.draggedTitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: max(120, zoneW - 48))
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                        .vellumGlassRounded(14, interactive: false)
+                    }
+                    .frame(width: zoneW, height: zoneH)
+                    .position(x: zoneX, y: zoneY)
+                    .shadow(color: VellumPalette.accentColor.opacity(0.18), radius: 18, y: 6)
+                    .animation(.spring(response: 0.24, dampingFraction: 0.84), value: splitDrag.targetSide)
+
+                // Lifted floating tab pill tracking the cursor outside the 38pt clipped tab bar.
+                HStack(spacing: 6) {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(-45))
+                    Text(splitDrag.draggedTitle)
+                        .font(.system(size: NSFont.systemFontSize(for: .regular), weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(VellumPalette.onAccentColor)
+                .padding(.horizontal, 12)
+                .frame(height: 27)
+                .frame(maxWidth: 230)
+                .background(VellumPalette.accentColor.opacity(0.92), in: Capsule())
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+                .scaleEffect(1.04)
+                .position(splitDrag.pointerLocation)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 struct ReaderTopBar: View {
     /// Height of the tab strip; `ContentView` reserves the same room above the reader.
     static let height: CGFloat = 38
@@ -134,10 +259,12 @@ struct ReaderTopBar: View {
 
     @ObservedObject var tabs: ReaderWindowTabs
     @ObservedObject var workspace: WorkspaceController
+    @ObservedObject var splitDrag: TabSplitDragController
     @ObservedObject private var settings = AppSettings.shared
 
     // Live-reflow horizontal tab drag state (mirrors SidebarView thumbnail drag-reorder)
     @State private var tabFrames: [Int: CGRect] = [:]
+    @State private var tabStripFrameInWindow: CGRect = .zero
     @State private var dragBaseFrames: [Int: CGRect] = [:]
     @State private var draggedTabIndex: Int? = nil
     @State private var draggedTabID: UUID? = nil
@@ -156,7 +283,7 @@ struct ReaderTopBar: View {
     /// so the strip is transparent wherever Preview's title bar is.
     var body: some View {
         let liveOffsets: [Int: CGFloat] = {
-            guard let dragIdx = draggedTabIndex, let slot = activeDropSlot else { return [:] }
+            guard !splitDrag.isActive, let dragIdx = draggedTabIndex, let slot = activeDropSlot else { return [:] }
             return TabDragReflow.liveOffsets(
                 count: tabs.tabs.count,
                 movingIndex: dragIdx,
@@ -181,7 +308,8 @@ struct ReaderTopBar: View {
                 ScrollView(.horizontal) {
                     ZStack(alignment: .leading) {
                         // Subtle opened-gap landing outline matching SidebarView thumbnail drag
-                        if let dragIdx = draggedTabIndex,
+                        if !splitDrag.isActive,
+                           let dragIdx = draggedTabIndex,
                            let slot = activeDropSlot,
                            let gapRect = TabDragReflow.landingGapRect(
                                count: tabs.tabs.count,
@@ -209,8 +337,10 @@ struct ReaderTopBar: View {
                         HStack(spacing: Self.tabSpacing) {
                             ForEach(Array(tabs.tabs.enumerated()), id: \.element.tabID) { idx, tab in
                                 let isBeingDragged = (draggedTabID == tab.tabID)
+                                let isDetachedToSplit = isBeingDragged && splitDrag.isActive
                                 let isSettling = (settlingTabID == tab.tabID)
                                 let xOffset: CGFloat = {
+                                    if isDetachedToSplit { return 0 }
                                     if isBeingDragged { return dragTranslationX }
                                     if isSettling { return settlingOffsetX }
                                     return liveOffsets[idx] ?? 0
@@ -219,12 +349,12 @@ struct ReaderTopBar: View {
                                 ReaderTabButton(
                                     tab: tab,
                                     tabs: tabs,
-                                    dragCoordSpace: tabStripCoordSpace,
+                                    dragCoordSpace: ReaderWindowCoords.space,
                                     onDragChanged: { value in
                                         handleTabDragChanged(index: idx, tab: tab, value: value)
                                     },
-                                    onDragEnded: { pane, value in
-                                        handleTabDragEnded(index: idx, tab: tab, pane: pane, value: value)
+                                    onDragEnded: { target, value in
+                                        handleTabDragEnded(index: idx, tab: tab, target: target, value: value)
                                     }
                                 )
                                 .id(tab.tabID)
@@ -236,11 +366,12 @@ struct ReaderTopBar: View {
                                         tabFrames[idx] = frame
                                     }
                                 }
-                                .scaleEffect(isBeingDragged ? 1.03 : 1.0)
+                                .opacity(isDetachedToSplit ? 0.28 : 1.0)
+                                .scaleEffect(isBeingDragged && !isDetachedToSplit ? 1.03 : 1.0)
                                 .shadow(
-                                    color: isBeingDragged ? .black.opacity(0.24) : .clear,
-                                    radius: isBeingDragged ? 10 : 0,
-                                    y: isBeingDragged ? 4 : 0
+                                    color: (isBeingDragged && !isDetachedToSplit) ? .black.opacity(0.24) : .clear,
+                                    radius: (isBeingDragged && !isDetachedToSplit) ? 10 : 0,
+                                    y: (isBeingDragged && !isDetachedToSplit) ? 4 : 0
                                 )
                                 .offset(x: xOffset)
                                 .zIndex(isBeingDragged ? 30 : (isSettling ? 20 : 10))
@@ -249,11 +380,17 @@ struct ReaderTopBar: View {
                                     value: activeDropSlot
                                 )
                                 .animation(.spring(response: 0.22, dampingFraction: 0.84), value: isBeingDragged)
+                                .animation(.easeOut(duration: 0.14), value: isDetachedToSplit)
                             }
                         }
                         .padding(.vertical, 4)
                     }
                     .coordinateSpace(name: tabStripCoordSpace)
+                    .onGeometryChange(for: CGRect.self) { geometry in
+                        geometry.frame(in: .named(ReaderWindowCoords.space))
+                    } action: { frame in
+                        tabStripFrameInWindow = frame
+                    }
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: tabs.active.tabID) { _, id in
@@ -274,6 +411,25 @@ struct ReaderTopBar: View {
         .frame(height: Self.height)
     }
 
+    /// Partner tab for downward Split-Compare drop:
+    /// - Dragging any inactive single-PDF tab pairs with the currently active single-PDF tab.
+    /// - When exactly 2 tabs are open, dragging the active tab itself also pairs with the other tab.
+    private func splitPartner(for tab: WorkspaceController) -> WorkspaceController? {
+        guard !tab.isSplitViewActive, tab.primaryState.document != nil else { return nil }
+        let candidate: WorkspaceController?
+        if tab !== tabs.active {
+            candidate = tabs.active
+        } else if tabs.tabs.count == 2 {
+            candidate = tabs.tabs.first { $0 !== tab }
+        } else {
+            candidate = nil
+        }
+        guard let partner = candidate,
+              !partner.isSplitViewActive,
+              partner.primaryState.document != nil else { return nil }
+        return partner
+    }
+
     private func handleTabDragChanged(index: Int, tab: WorkspaceController, value: DragGesture.Value) {
         let dist = hypot(value.translation.width, value.translation.height)
         if draggedTabID == nil {
@@ -288,12 +444,39 @@ struct ReaderTopBar: View {
             WindowRouter.shared.draggingTabID = tab.tabID
         }
         guard draggedTabID == tab.tabID, let dragIdx = draggedTabIndex, let baseRect = dragBaseFrames[dragIdx] else { return }
+
+        // Pull downward into the reader canvas -> Split-Compare Drop Mode (with 10pt hysteresis).
+        let canSplit = splitPartner(for: tab) != nil
+        let splitThreshold: CGFloat = splitDrag.isActive ? 26 : 36
+        if canSplit && value.translation.height >= splitThreshold {
+            if activeDropSlot != nil {
+                activeDropSlot = nil
+            }
+            let sidebarW: CGFloat = (workspace.showSidebar && !workspace.isPureFullScreen)
+                ? ReaderSidebarMetrics.width(
+                    for: workspace.sidebarWidth,
+                    availableWidth: max(0, splitDrag.windowSize.width - 480)
+                )
+                : 0
+            splitDrag.update(
+                title: tab.tabTitle(for: .left),
+                pointer: value.location,
+                sidebarWidth: sidebarW
+            )
+            return
+        }
+
+        if splitDrag.isActive {
+            splitDrag.reset()
+        }
+
         let minAllowed = -baseRect.minX
         let maxRight = (dragBaseFrames.values.map(\.maxX).max() ?? baseRect.maxX) + 12
         let maxAllowed = max(0, maxRight - baseRect.maxX)
         dragTranslationX = min(max(value.translation.width, minAllowed), maxAllowed)
+        let pointerInStripX = value.location.x - tabStripFrameInWindow.minX
         if let slot = TabDragReflow.horizontalSlot(
-            atX: value.location.x,
+            atX: pointerInStripX,
             frames: dragBaseFrames,
             count: tabs.tabs.count
         ), activeDropSlot != slot {
@@ -301,10 +484,22 @@ struct ReaderTopBar: View {
         }
     }
 
-    private func handleTabDragEnded(index: Int, tab: WorkspaceController, pane: WorkspacePane, value: DragGesture.Value) {
+    private func handleTabDragEnded(index: Int, tab: WorkspaceController, target: ReaderTabTapTarget, value: DragGesture.Value) {
         if draggedTabID == tab.tabID, let dragIdx = draggedTabIndex {
+            if splitDrag.isActive, let partner = splitPartner(for: tab) {
+                let side = splitDrag.targetSide
+                var noAnim = Transaction()
+                noAnim.disablesAnimations = true
+                withTransaction(noAnim) {
+                    cancelTabDrag()
+                    tabs.mergeTabsForSplitView(dragged: tab, into: partner, placingDraggedOn: side)
+                }
+                return
+            }
+
+            let pointerInStripX = value.location.x - tabStripFrameInWindow.minX
             let slot = TabDragReflow.horizontalSlot(
-                atX: value.location.x,
+                atX: pointerInStripX,
                 frames: dragBaseFrames,
                 count: tabs.tabs.count
             ) ?? activeDropSlot ?? dragIdx
@@ -347,12 +542,18 @@ struct ReaderTopBar: View {
                 }
             }
         } else {
-            tabs.select(tab)
-            if tab.hasDistinctComparison { tab.activePane = pane }
+            switch target {
+            case let .pane(pane):
+                tabs.select(tab)
+                if tab.hasDistinctComparison { tab.activePane = pane }
+            case .unlinkPair:
+                tabs.separateSplitViewIntoTabs(tab)
+            }
         }
     }
 
     private func cancelTabDrag() {
+        splitDrag.reset()
         draggedTabIndex = nil
         draggedTabID = nil
         dragTranslationX = 0
@@ -402,12 +603,17 @@ struct ReaderTopBar: View {
     }
 }
 
+private enum ReaderTabTapTarget {
+    case pane(WorkspacePane)
+    case unlinkPair
+}
+
 private struct ReaderTabButton: View {
     @ObservedObject var tab: WorkspaceController
     @ObservedObject var tabs: ReaderWindowTabs
     let dragCoordSpace: String
     let onDragChanged: (DragGesture.Value) -> Void
-    let onDragEnded: (WorkspacePane, DragGesture.Value) -> Void
+    let onDragEnded: (ReaderTabTapTarget, DragGesture.Value) -> Void
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredPane: WorkspacePane?
@@ -426,9 +632,9 @@ private struct ReaderTabButton: View {
                     .frame(width: 14, height: 14)
                     .padding(.horizontal, 2)
                     .contentShape(Rectangle())
-                    .gesture(tabDragOrTapGesture(for: tab.activePane))
-                    .accessibilityLabel(settings.t("已配对的分屏对比", "Linked comparison"))
-                    .help(settings.t("拖动任一标签可一起移动", "Drag either tab to move the pair"))
+                    .gesture(tabDragOrTapGesture(for: .unlinkPair))
+                    .accessibilityLabel(settings.t("已配对的分屏对比（点击拆分）", "Linked comparison (click to unlink)"))
+                    .help(settings.t("点击拆分为两个独立标签 · 拖动可一起移动", "Click to unlink into separate tabs · Drag to move pair"))
                 tabSegment(.right, state: right)
             }
         }
@@ -441,13 +647,13 @@ private struct ReaderTabButton: View {
         }
     }
 
-    private func tabDragOrTapGesture(for pane: WorkspacePane) -> some Gesture {
+    private func tabDragOrTapGesture(for target: ReaderTabTapTarget) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named(dragCoordSpace))
             .onChanged { value in
                 onDragChanged(value)
             }
             .onEnded { value in
-                onDragEnded(pane, value)
+                onDragEnded(target, value)
             }
     }
 
@@ -463,7 +669,7 @@ private struct ReaderTabButton: View {
                 .padding(.leading, 9)
                 .frame(height: 25)
                 .contentShape(Rectangle())
-                .gesture(tabDragOrTapGesture(for: pane))
+                .gesture(tabDragOrTapGesture(for: .pane(pane)))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .help(state.fileURL?.path ?? title)
@@ -523,6 +729,11 @@ private struct ReaderTabButton: View {
         if tab.isSplitViewActive {
             Button(settings.t("交换左右视图", "Swap Left & Right")) {
                 tab.swapSplitPanes()
+            }
+            if hasPair {
+                Button(settings.t("拆分为两个标签页", "Separate into Two Tabs")) {
+                    tabs.separateSplitViewIntoTabs(tab)
+                }
             }
             Button(settings.t("关闭分屏", "Close Split View")) {
                 tab.closeSplitView()

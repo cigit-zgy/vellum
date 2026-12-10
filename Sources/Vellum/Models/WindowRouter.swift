@@ -70,6 +70,39 @@ final class ReaderWindowTabs: ObservableObject {
         tabs.remove(at: index)
     }
 
+    /// Merges two open single-document tabs in this window into one paired Split View tab
+    /// without reloading either PDF.
+    @discardableResult
+    func mergeTabsForSplitView(
+        dragged: WorkspaceController,
+        into partner: WorkspaceController,
+        placingDraggedOn side: WorkspacePane
+    ) -> Bool {
+        guard dragged !== partner,
+              !dragged.isSplitViewActive,
+              !partner.isSplitViewActive,
+              dragged.primaryState.document != nil,
+              partner.primaryState.document != nil,
+              let draggedIdx = tabs.firstIndex(where: { $0 === dragged }),
+              tabs.contains(where: { $0 === partner }) else { return false }
+        let otherState = dragged.primaryState
+        tabs.remove(at: draggedIdx)
+        partner.mergeSplitPane(with: otherState, placingOtherOn: side)
+        active = partner
+        return true
+    }
+
+    /// Unlinks a paired Split View tab back into two separate independent tabs without closing either PDF.
+    func separateSplitViewIntoTabs(_ tab: WorkspaceController) {
+        guard tab.hasDistinctComparison,
+              let idx = tabs.firstIndex(where: { $0 === tab }),
+              let rightState = tab.detachSplitStatePreservingViewports() else { return }
+        let detachedTab = WorkspaceController(primaryState: rightState)
+        detachedTab.showSidebar = tab.showSidebar
+        detachedTab.sidebarWidth = tab.sidebarWidth
+        tabs.insert(detachedTab, at: idx + 1)
+    }
+
     func adoptDetachedTab(_ tab: WorkspaceController) {
         active.cleanupAll()
         tabs = [tab]

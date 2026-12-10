@@ -293,25 +293,53 @@ public enum TabDragReflow {
 
 // MARK: - Smooth Edge Auto-Scroller for Drag Operations
 
+/// Zero-width, non-drawing overlay scroller so `NSScrollView` keeps native mouse-wheel and
+/// trackpad scrolling while never showing a legacy scrollbar pillar even with an external mouse.
+private final class InvisibleOverlayScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        0
+    }
+
+    override func draw(_ dirtyRect: NSRect) {}
+    override func drawKnob() {}
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Captures the enclosing `NSScrollView` of a SwiftUI `ScrollView` so active page drags can smoothly auto-scroll
-/// near the top and bottom viewport edges just like PDF Expert.
+/// near the top and bottom viewport edges just like PDF Expert, and optionally suppresses the AppKit scroller track.
 struct EnclosingScrollViewFinder: NSViewRepresentable {
+    var hideScrollers: Bool = false
     let onResolve: (NSScrollView?) -> Void
 
     func makeNSView(context: Context) -> ProbeView {
         let view = ProbeView()
+        view.hideScrollers = hideScrollers
         view.onResolve = onResolve
         return view
     }
 
     func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.hideScrollers = hideScrollers
         nsView.onResolve = onResolve
         nsView.resolveIfNeeded()
     }
 
     final class ProbeView: NSView {
+        var hideScrollers: Bool = false
         var onResolve: ((NSScrollView?) -> Void)?
         private weak var lastResolved: NSScrollView?
+        nonisolated(unsafe) private var styleObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var kvoScrollerStyle: NSKeyValueObservation?
+
+        deinit {
+            if let styleObserver {
+                NotificationCenter.default.removeObserver(styleObserver)
+            }
+            kvoScrollerStyle?.invalidate()
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -327,10 +355,64 @@ struct EnclosingScrollViewFinder: NSViewRepresentable {
             let found = enclosingScrollView
             if found !== lastResolved {
                 lastResolved = found
+                installScrollerSuppression(on: found)
                 DispatchQueue.main.async { [weak self, weak found] in
+                    self?.applyScrollerSuppression(on: found)
                     self?.onResolve?(found)
                 }
+            } else {
+                applyScrollerSuppression(on: found)
             }
+        }
+
+        private func installScrollerSuppression(on scrollView: NSScrollView?) {
+            kvoScrollerStyle?.invalidate()
+            kvoScrollerStyle = nil
+            if let styleObserver {
+                NotificationCenter.default.removeObserver(styleObserver)
+                self.styleObserver = nil
+            }
+            guard hideScrollers, let scrollView else { return }
+            applyScrollerSuppression(on: scrollView)
+            kvoScrollerStyle = scrollView.observe(\.scrollerStyle, options: [.new]) { [weak self, weak scrollView] _, _ in
+                Task { @MainActor in
+                    self?.applyScrollerSuppression(on: scrollView)
+                }
+            }
+            styleObserver = NotificationCenter.default.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self, weak scrollView] _ in
+                MainActor.assumeIsolated {
+                    self?.applyScrollerSuppression(on: scrollView)
+                }
+            }
+        }
+
+        private func applyScrollerSuppression(on scrollView: NSScrollView?) {
+            guard hideScrollers, let scrollView else { return }
+            if scrollView.scrollerStyle != .overlay {
+                scrollView.scrollerStyle = .overlay
+            }
+            scrollView.autohidesScrollers = true
+            if !(scrollView.verticalScroller is InvisibleOverlayScroller) {
+                let invisibleV = InvisibleOverlayScroller()
+                invisibleV.isHidden = true
+                invisibleV.alphaValue = 0
+                scrollView.verticalScroller = invisibleV
+            }
+            if !(scrollView.horizontalScroller is InvisibleOverlayScroller) {
+                let invisibleH = InvisibleOverlayScroller()
+                invisibleH.isHidden = true
+                invisibleH.alphaValue = 0
+                scrollView.horizontalScroller = invisibleH
+            }
+            scrollView.verticalScroller?.isHidden = true
+            scrollView.verticalScroller?.alphaValue = 0
+            scrollView.horizontalScroller?.isHidden = true
+            scrollView.horizontalScroller?.alphaValue = 0
+            scrollView.tile()
         }
     }
 }
