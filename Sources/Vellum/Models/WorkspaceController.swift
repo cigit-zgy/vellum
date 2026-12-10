@@ -109,19 +109,12 @@ public final class WorkspaceController: ObservableObject {
         if visible {
             isTopChromeHidden = false
             if !pane.showPageThumbnails {
-                // Remember the sidebar only for the first pane entering the grid, outside Pure Full Screen.
-                if !anyPaneInContactSheet && !isPureFullScreen {
-                    sidebarBeforeContactSheet = showSidebar
-                }
-                showSidebar = false
+                // Keep SidebarView mounted in place so opening Contact Sheet never resizes PDFView mid-animation!
                 pane.setPageThumbnailsVisible(true)
             }
         } else {
             if pane.showPageThumbnails {
                 pane.setPageThumbnailsVisible(false)
-                if !isPureFullScreen && !anyPaneInContactSheet {
-                    showSidebar = sidebarBeforeContactSheet
-                }
             }
         }
     }

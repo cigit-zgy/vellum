@@ -25,16 +25,40 @@ final class ThumbnailImageCache {
         return fresh as String
     }
 
+    private var bucketKeysByPage: [String: Set<Int>] = [:]
+
     func cachedThumbnail(docID: String, mutationToken: Int, index: Int, rotation: Int, pixelWidth: CGFloat) -> NSImage? {
         let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
         let key = "\(docID)-\(mutationToken)-\(index)-\(rotation)-\(bucket)" as NSString
         return cache.object(forKey: key)
     }
 
+    /// Returns the highest-resolution already-cached thumbnail for this page (0ms, zero rendering),
+    /// so Contact Sheet cards & hero transitions display instantly without stalling animations.
+    func anyCachedThumbnail(docID: String, mutationToken: Int, index: Int, rotation: Int) -> NSImage? {
+        let pageKey = "\(docID)-\(mutationToken)-\(index)-\(rotation)"
+        if let buckets = bucketKeysByPage[pageKey] {
+            for bucket in buckets.sorted(by: >) {
+                let key = "\(pageKey)-\(bucket)" as NSString
+                if let hit = cache.object(forKey: key) {
+                    return hit
+                }
+            }
+        }
+        for bucket in [240, 200, 160, 120, 80] {
+            let key = "\(pageKey)-\(bucket)" as NSString
+            if let hit = cache.object(forKey: key) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     func loadThumbnailCooperative(for page: PDFPage, docID: String, mutationToken: Int, index: Int, pixelWidth: CGFloat) async -> NSImage? {
         let bucket = max(80, Int((pixelWidth / 40.0).rounded()) * 40)
         let rot = page.rotation
-        let key = "\(docID)-\(mutationToken)-\(index)-\(rot)-\(bucket)" as NSString
+        let pageKey = "\(docID)-\(mutationToken)-\(index)-\(rot)"
+        let key = "\(pageKey)-\(bucket)" as NSString
         if let hit = cache.object(forKey: key) {
             return hit
         }
@@ -44,6 +68,7 @@ final class ThumbnailImageCache {
         let rendered = page.thumbnail(of: targetSize, for: .cropBox)
         guard !Task.isCancelled else { return nil }
         cache.setObject(rendered, forKey: key)
+        bucketKeysByPage[pageKey, default: []].insert(bucket)
         return rendered
     }
 }
@@ -81,15 +106,23 @@ private struct ContactSheetCardImage: View {
     let cardWidth: CGFloat
     let isSelected: Bool
     let isBeingDragged: Bool
+    let deferThumbnailRendering: Bool
 
     @State private var image: NSImage? = nil
 
     var body: some View {
-        let taskKey = "\(ThumbnailImageCache.docKey(doc))-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))"
+        let docID = ThumbnailImageCache.docKey(doc)
+        let taskKey = "\(docID)-\(mutationToken)-\(index)-\(page.rotation)-\(Int(cardWidth))-\(deferThumbnailRendering)"
+        let resolvedImage = image ?? ThumbnailImageCache.shared.anyCachedThumbnail(
+            docID: docID,
+            mutationToken: mutationToken,
+            index: index,
+            rotation: page.rotation
+        )
         ZStack(alignment: .topTrailing) {
             Group {
-                if let image {
-                    Image(nsImage: image)
+                if let resolvedImage {
+                    Image(nsImage: resolvedImage)
                         .resizable()
                         .scaledToFit()
                 } else {
@@ -120,20 +153,21 @@ private struct ContactSheetCardImage: View {
         }
         .opacity(isBeingDragged ? 0.0 : 1.0)
         .onAppear {
-            if let hit = ThumbnailImageCache.shared.cachedThumbnail(
-                docID: ThumbnailImageCache.docKey(doc),
+            if let hit = ThumbnailImageCache.shared.anyCachedThumbnail(
+                docID: docID,
                 mutationToken: mutationToken,
                 index: index,
-                rotation: page.rotation,
-                pixelWidth: cardWidth
+                rotation: page.rotation
             ) {
                 image = hit
             }
         }
         .task(id: taskKey) {
+            // Never stall the 120fps Contact Sheet open/close animation with main-thread PDF rasterization.
+            guard !deferThumbnailRendering else { return }
             let loaded = await ThumbnailImageCache.shared.loadThumbnailCooperative(
                 for: page,
-                docID: ThumbnailImageCache.docKey(doc),
+                docID: docID,
                 mutationToken: mutationToken,
                 index: index,
                 pixelWidth: cardWidth
@@ -170,6 +204,7 @@ public struct PageThumbnailsView: View {
     var paneCoordSpaceName: String = "vellumReaderPaneSpace"
     var onCardFrameChanged: ((Int, CGRect) -> Void)? = nil
     var hiddenHeroIndex: Int? = nil
+    var deferThumbnailRendering: Bool = false
 
     @State private var cardWidth: Double = 164
 
@@ -444,7 +479,8 @@ public struct PageThumbnailsView: View {
                 mutationToken: state.pageMutationToken,
                 cardWidth: cardWidth,
                 isSelected: isSelected,
-                isBeingDragged: isBeingDragged
+                isBeingDragged: isBeingDragged,
+                deferThumbnailRendering: deferThumbnailRendering
             )
             .opacity(hiddenHeroIndex == index ? 0 : 1)
             .onGeometryChange(for: CGRect.self) { geometry in

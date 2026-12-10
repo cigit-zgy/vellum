@@ -82,9 +82,7 @@ public struct ContentView: View {
                             onActivatePane: { workspace.activePane = .left },
                             onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
                             onCloseContactSheet: {
-                                withAnimation(Self.previewContactSheetCurve) {
-                                    workspace.setContactSheetVisible(false, for: workspace.primaryState)
-                                }
+                                workspace.setContactSheetVisible(false, for: workspace.primaryState)
                             },
                             onClosePane: { workspace.closePane(.left) },
                             onScrollChromeHiddenChanged: { hidden in
@@ -103,9 +101,7 @@ public struct ContentView: View {
                             onActivatePane: { workspace.activePane = .right },
                             onOpenFilePanel: { workspace.promptOpenFileInSplitView() },
                             onCloseContactSheet: {
-                                withAnimation(Self.previewContactSheetCurve) {
-                                    workspace.setContactSheetVisible(false, for: rightState)
-                                }
+                                workspace.setContactSheetVisible(false, for: rightState)
                             },
                             onClosePane: { workspace.closePane(.right) },
                             onScrollChromeHiddenChanged: { hidden in
@@ -178,15 +174,13 @@ struct ReaderTopBar: View {
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
-                    VellumGlassGroup(spacing: 5) {
-                        HStack(spacing: 5) {
-                            ForEach(tabs.tabs, id: \.tabID) { tab in
-                                ReaderTabButton(tab: tab, tabs: tabs)
-                                    .id(tab.tabID)
-                            }
+                    HStack(spacing: 5) {
+                        ForEach(tabs.tabs, id: \.tabID) { tab in
+                            ReaderTabButton(tab: tab, tabs: tabs)
+                                .id(tab.tabID)
                         }
-                        .padding(.vertical, 3)
                     }
+                    .padding(.vertical, 3)
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: tabs.active.tabID) { _, id in
@@ -381,31 +375,11 @@ private struct ReaderTabButton: View {
         }
         .foregroundStyle(selected ? VellumPalette.onAccentColor : Color.primary)
         .frame(minWidth: 102, idealWidth: 200, maxWidth: 238)
-        .background {
-            if selected {
-                if settings.enableLiquidGlass, #available(macOS 26.0, *) {
-                    Capsule()
-                        .fill(Color.clear)
-                        .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.82)).interactive(), in: Capsule())
-                } else {
-                    Capsule()
-                        .fill(VellumPalette.accentColor)
-                }
-            } else if hoveredPane == pane {
-                if settings.enableLiquidGlass, #available(macOS 26.0, *) {
-                    Capsule()
-                        .fill(Color.clear)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                } else {
-                    Capsule()
-                        .fill(VellumPalette.selectionFill(colorScheme))
-                }
-            } else if settings.enableLiquidGlass, #available(macOS 26.0, *) {
-                Capsule()
-                    .fill(Color.clear)
-                    .glassEffect(.clear.interactive(), in: Capsule())
-            }
-        }
+        .modifier(ReaderTabPillSurface(
+            selected: selected,
+            hovered: hoveredPane == pane,
+            enableLiquidGlass: settings.enableLiquidGlass
+        ))
         .onHover { inside in
             if inside { hoveredPane = pane } else if hoveredPane == pane { hoveredPane = nil }
         }
@@ -454,13 +428,44 @@ private struct ReaderTabButton: View {
         Button(settings.t("缩图清单", "Contact Sheet")) {
             tabs.select(tab)
             if hasPair { tab.activePane = pane }
-            withAnimation(ContentView.previewContactSheetCurve) {
-                tab.toggleContactSheet()
-            }
+            tab.toggleContactSheet()
         }
         .disabled(state.document == nil)
         Button(settings.t("关闭标签页", "Close Tab")) {
             WindowRouter.shared.closeTab(tab, pane: pane)
+        }
+    }
+}
+
+/// Applies Liquid Glass directly on the tab content view (not inside `.background`) so macOS 26's
+/// `NSGlassEffectView` places the filename text inside `contentView` rather than covering it.
+private struct ReaderTabPillSurface: ViewModifier {
+    let selected: Bool
+    let hovered: Bool
+    let enableLiquidGlass: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        if enableLiquidGlass, #available(macOS 26.0, *) {
+            if selected {
+                content
+                    .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.86)).interactive(), in: Capsule())
+            } else if hovered {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                content
+                    .glassEffect(.clear.interactive(), in: Capsule())
+            }
+        } else {
+            content
+                .background {
+                    if selected {
+                        Capsule().fill(VellumPalette.accentColor)
+                    } else if hovered {
+                        Capsule().fill(VellumPalette.selectionFill(colorScheme))
+                    }
+                }
         }
     }
 }
@@ -608,6 +613,7 @@ private struct ReaderPaneView: View {
     @State private var heroShadowOpacity: Double = 0.12
     @State private var pendingCloseTargetIndex: Int? = nil
     @State private var transitionGeneration: Int = 0
+    @State private var isTransitioningContactSheet: Bool = false
 
     private let paneCoordSpace = "vellumReaderPaneSpace"
 
@@ -647,9 +653,11 @@ private struct ReaderPaneView: View {
                             onCardFrameChanged: { idx, frame in
                                 contactSheetCardFrames[idx] = frame
                             },
-                            hiddenHeroIndex: heroPageIndex
+                            hiddenHeroIndex: heroPageIndex,
+                            deferThumbnailRendering: isTransitioningContactSheet
                         )
                         .padding(.top, topChromeHeight)
+                        .compositingGroup()
                         .scaleEffect(gridScale, anchor: heroAnchor)
                         .opacity(Double(gridProgress))
                         .allowsHitTesting(state.showPageThumbnails)
@@ -912,8 +920,17 @@ private struct ReaderPaneView: View {
     private func renderHeroSnapshot(for pageIndex: Int, targetRect: CGRect) -> NSImage? {
         guard let doc = state.document, pageIndex >= 0, pageIndex < doc.pageCount,
               let page = doc.page(at: pageIndex) else { return nil }
-        let scale: CGFloat = 1.6
-        let sz = CGSize(width: max(360, targetRect.width * scale), height: max(480, targetRect.height * scale))
+        // Prefer an already-cached thumbnail (0ms, zero main-thread PDF rasterization during animation).
+        if let cached = ThumbnailImageCache.shared.anyCachedThumbnail(
+            docID: ThumbnailImageCache.docKey(doc),
+            mutationToken: state.pageMutationToken,
+            index: pageIndex,
+            rotation: page.rotation
+        ) {
+            return cached
+        }
+        // Lightweight fallback if page was never cached yet.
+        let sz = CGSize(width: 280, height: 392)
         return page.thumbnail(of: sz, for: .cropBox)
     }
 
@@ -923,6 +940,7 @@ private struct ReaderPaneView: View {
         let idx = max(0, min(max(0, state.pageCount - 1), state.currentPageIndex))
         let srcRect = readerPageRect(for: idx, paneSize: size)
 
+        isTransitioningContactSheet = true
         heroPageIndex = idx
         heroImage = renderHeroSnapshot(for: idx, targetRect: srcRect)
         heroRect = srcRect
@@ -931,7 +949,7 @@ private struct ReaderPaneView: View {
         gridProgress = 0
         contactSheetMounted = true
 
-        // Allow one layout pass so PageThumbnailsView scrolls to `idx` and reports its exact card frame.
+        // Allow one layout pass so PageThumbnailsView reports its exact card frame before GPU zoom starts.
         DispatchQueue.main.async {
             guard transitionGeneration == gen, state.showPageThumbnails else { return }
             let liveSize = paneSize.width > 1 ? paneSize : size
@@ -947,6 +965,7 @@ private struct ReaderPaneView: View {
                 guard transitionGeneration == gen else { return }
                 heroPageIndex = nil
                 heroImage = nil
+                isTransitioningContactSheet = false
             }
         }
     }
@@ -957,6 +976,7 @@ private struct ReaderPaneView: View {
         let idx = max(0, min(max(0, state.pageCount - 1), pendingCloseTargetIndex ?? state.currentPageIndex))
         pendingCloseTargetIndex = nil
 
+        isTransitioningContactSheet = true
         let cardRect = contactSheetCardFrames[idx] ?? fallbackCardRect(for: idx, paneSize: size)
         let dstRect = readerPageRect(for: idx, paneSize: size)
         heroAnchor = unitAnchor(for: cardRect, in: size)
@@ -979,6 +999,7 @@ private struct ReaderPaneView: View {
             contactSheetMounted = false
             heroPageIndex = nil
             heroImage = nil
+            isTransitioningContactSheet = false
         }
     }
 
