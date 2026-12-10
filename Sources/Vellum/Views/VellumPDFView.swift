@@ -440,7 +440,8 @@ public struct VellumPDFView: NSViewRepresentable {
         view.maxScaleFactor = 8.0
         view.displaysPageBreaks = true
         view.pageShadowsEnabled = true
-        view.pageBreakMargins = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        // Zero horizontal margins so fit-width maximizes PDF display flush on both left & right edges.
+        view.pageBreakMargins = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
         view.displayMode = state.displayLayout.pdfDisplayMode
         view.interpolationQuality = .high
         view.wantsLayer = true
@@ -660,6 +661,12 @@ public struct VellumPDFView: NSViewRepresentable {
         guard let scrollView = view.enclosingScrollView ?? view.subviews.compactMap({ $0 as? NSScrollView }).first else {
             return
         }
+        // Keep overlay scroller style even with an external mouse so no 15pt right gutter is reserved.
+        if scrollView.scrollerStyle != .overlay {
+            scrollView.scrollerStyle = .overlay
+            scrollView.autohidesScrollers = true
+            scrollView.tile()
+        }
         if scrollView.automaticallyAdjustsContentInsets {
             scrollView.automaticallyAdjustsContentInsets = false
         }
@@ -842,6 +849,18 @@ public struct VellumPDFView: NSViewRepresentable {
                 }
             })
             if let scrollView = view.enclosingScrollView ?? view.subviews.compactMap({ $0 as? NSScrollView }).first {
+                scrollView.scrollerStyle = .overlay
+                scrollView.autohidesScrollers = true
+                tokens.append(center.addObserver(forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main) { [weak scrollView] _ in
+                    MainActor.assumeIsolated {
+                        guard let scrollView else { return }
+                        if scrollView.scrollerStyle != .overlay {
+                            scrollView.scrollerStyle = .overlay
+                            scrollView.autohidesScrollers = true
+                            scrollView.tile()
+                        }
+                    }
+                })
                 scrollView.contentView.postsBoundsChangedNotifications = true
                 tokens.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
