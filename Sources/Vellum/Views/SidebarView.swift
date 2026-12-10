@@ -26,6 +26,8 @@ private struct SidebarThumbnailCell: View {
     let mutationToken: Int
     let isCurrent: Bool
     let isSelected: Bool
+    let isAboveHighlighted: Bool
+    let isBelowHighlighted: Bool
     let isBeingDragged: Bool
 
     @State private var image: NSImage? = nil
@@ -33,6 +35,20 @@ private struct SidebarThumbnailCell: View {
     @Environment(\.controlActiveState) private var controlActiveState
 
     private var isHighlighted: Bool { isCurrent || isSelected }
+
+    /// Standard macOS sidebar selection radius (8pt continuous): single pages get all 4 corners
+    /// rounded; adjacent multi-selected pages merge seamlessly into one continuous rounded block.
+    private var selectionShape: UnevenRoundedRectangle {
+        let topRadius: CGFloat = isAboveHighlighted ? 0 : 8
+        let bottomRadius: CGFloat = isBelowHighlighted ? 0 : 8
+        return UnevenRoundedRectangle(
+            topLeadingRadius: topRadius,
+            bottomLeadingRadius: bottomRadius,
+            bottomTrailingRadius: bottomRadius,
+            topTrailingRadius: topRadius,
+            style: .continuous
+        )
+    }
 
     /// Preview fills the card with the accent while the window is key, and with the neutral
     /// system selection grey otherwise.
@@ -83,7 +99,7 @@ private struct SidebarThumbnailCell: View {
         .padding(.vertical, 11)
         .padding(.horizontal, ReaderSidebarMetrics.horizontalPadding)
         .frame(maxWidth: .infinity)
-        .background(isHighlighted ? cardFill : Color.clear)
+        .background(isHighlighted ? cardFill : Color.clear, in: selectionShape)
         // While lifted in Preview-style live reflow, the original slot opens as a clean empty gap.
         .opacity(isBeingDragged ? 0.0 : 1.0)
         .accessibilityAddTraits(.isButton)
@@ -229,6 +245,11 @@ struct SidebarView: View {
                                     ForEach(0..<doc.pageCount, id: \.self) { idx in
                                         if let page = doc.page(at: idx) {
                                             let cellOffset = liveOffsets[idx] ?? .zero
+                                            let isIdxHighlighted: (Int) -> Bool = { i in
+                                                guard i >= 0, i < doc.pageCount else { return false }
+                                                return state.currentPageIndex == i
+                                                    || (state.selectedPageIndices.count > 1 && state.selectedPageIndices.contains(i))
+                                            }
                                             SidebarThumbnailCell(
                                                 doc: doc,
                                                 page: page,
@@ -236,6 +257,8 @@ struct SidebarView: View {
                                                 mutationToken: state.pageMutationToken,
                                                 isCurrent: state.currentPageIndex == idx,
                                                 isSelected: state.selectedPageIndices.count > 1 && state.selectedPageIndices.contains(idx),
+                                                isAboveHighlighted: isIdxHighlighted(idx - 1),
+                                                isBelowHighlighted: isIdxHighlighted(idx + 1),
                                                 isBeingDragged: draggedIndices.contains(idx)
                                             )
                                             .id(idx)

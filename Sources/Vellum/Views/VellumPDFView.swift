@@ -102,40 +102,36 @@ final class NativeScrollPageHUD: NSView {
 
     func applyStyle(enableGlass: Bool, tintOpacity: Double, isDark: Bool) {
         let clamped = max(0.15, min(0.95, tintOpacity))
-        let normalized = (clamped - 0.15) / 0.80
+        let accentTintAlpha = max(0.72, min(0.94, 0.72 + (clamped - 0.15) * 0.25))
 
+        // Match the active tab's system accent background & foreground 1:1 (borderless).
         if #available(macOS 26.0, *), let glass = glassHost as? NSGlassEffectView {
             if enableGlass {
                 fallbackBackdrop.isHidden = true
-                glass.style = clamped < 0.40 ? .clear : .regular
-                let tintAlpha = normalized * 0.50
-                glass.tintColor = tintAlpha > 0.03
-                    ? NSColor.windowBackgroundColor.withAlphaComponent(tintAlpha)
-                    : nil
+                glass.style = .regular
+                glass.tintColor = VellumPalette.nsAccent.withAlphaComponent(accentTintAlpha)
             } else {
                 fallbackBackdrop.isHidden = false
                 fallbackBackdrop.state = .inactive
                 fallbackBackdrop.material = .windowBackground
-                tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: 0.96)
+                tintOverlay.layer?.backgroundColor = VellumPalette.layerColor(VellumPalette.nsAccent, isDark: isDark)
                 glass.style = .regular
-                glass.tintColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96)
+                glass.tintColor = VellumPalette.nsAccent
             }
         } else {
             fallbackBackdrop.isHidden = false
-            if enableGlass {
-                fallbackBackdrop.state = .active
-                fallbackBackdrop.material = clamped < 0.45 ? .popover : .hudWindow
-            } else {
-                fallbackBackdrop.state = .inactive
-                fallbackBackdrop.material = .windowBackground
-            }
-            let effectiveAlpha = enableGlass ? clamped * 0.68 : 0.96
-            tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: effectiveAlpha)
+            fallbackBackdrop.state = enableGlass ? .active : .inactive
+            fallbackBackdrop.material = enableGlass ? .hudWindow : .windowBackground
+            let effectiveAlpha = enableGlass ? accentTintAlpha : 0.96
+            tintOverlay.layer?.backgroundColor = VellumPalette.layerColor(
+                VellumPalette.nsAccent.withAlphaComponent(effectiveAlpha),
+                isDark: isDark
+            )
         }
 
         layer?.borderWidth = 0
         layer?.borderColor = nil
-        label.textColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.92 : 0.88)
+        label.textColor = VellumPalette.nsOnAccent
     }
 
     func show(page: Int, total: Int) {

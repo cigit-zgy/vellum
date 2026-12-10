@@ -310,7 +310,7 @@ private struct ReaderTabButton: View {
         .padding(2)
         .background {
             if hasPair {
-                Capsule()
+                Rectangle()
                     .fill(VellumPalette.selectionFill(colorScheme).opacity(settings.enableLiquidGlass ? 0.45 : 1.0))
             }
         }
@@ -437,8 +437,8 @@ private struct ReaderTabButton: View {
     }
 }
 
-/// Applies Liquid Glass directly on the tab content view (not inside `.background`) so macOS 26's
-/// `NSGlassEffectView` places the filename text inside `contentView` rather than covering it.
+/// Applies Liquid Glass directly on the tab content view (not inside `.background`) with sharp
+/// square corners (`Rectangle()`, 0pt radius) so macOS 26 keeps the filename crisp inside `contentView`.
 private struct ReaderTabPillSurface: ViewModifier {
     let selected: Bool
     let hovered: Bool
@@ -449,21 +449,21 @@ private struct ReaderTabPillSurface: ViewModifier {
         if enableLiquidGlass, #available(macOS 26.0, *) {
             if selected {
                 content
-                    .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.86)).interactive(), in: Capsule())
+                    .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.86)).interactive(), in: Rectangle())
             } else if hovered {
                 content
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .glassEffect(.regular.interactive(), in: Rectangle())
             } else {
                 content
-                    .glassEffect(.clear.interactive(), in: Capsule())
+                    .glassEffect(.clear.interactive(), in: Rectangle())
             }
         } else {
             content
                 .background {
                     if selected {
-                        Capsule().fill(VellumPalette.accentColor)
+                        Rectangle().fill(VellumPalette.accentColor)
                     } else if hovered {
-                        Capsule().fill(VellumPalette.selectionFill(colorScheme))
+                        Rectangle().fill(VellumPalette.selectionFill(colorScheme))
                     }
                 }
         }
