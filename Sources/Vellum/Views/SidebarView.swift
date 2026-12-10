@@ -36,11 +36,11 @@ private struct SidebarThumbnailCell: View {
 
     private var isHighlighted: Bool { isCurrent || isSelected }
 
-    /// Standard macOS sidebar selection radius (8pt continuous): single pages get all 4 corners
-    /// rounded; adjacent multi-selected pages merge seamlessly into one continuous rounded block.
+    /// 12pt continuous sidebar selection corners: single pages get all 4 corners rounded;
+    /// adjacent multi-selected pages merge seamlessly into one continuous rounded block.
     private var selectionShape: UnevenRoundedRectangle {
-        let topRadius: CGFloat = isAboveHighlighted ? 0 : 8
-        let bottomRadius: CGFloat = isBelowHighlighted ? 0 : 8
+        let topRadius: CGFloat = isAboveHighlighted ? 0 : 12
+        let bottomRadius: CGFloat = isBelowHighlighted ? 0 : 12
         return UnevenRoundedRectangle(
             topLeadingRadius: topRadius,
             bottomLeadingRadius: bottomRadius,

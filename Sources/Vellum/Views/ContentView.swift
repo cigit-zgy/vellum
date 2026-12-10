@@ -310,7 +310,7 @@ private struct ReaderTabButton: View {
         .padding(2)
         .background {
             if hasPair {
-                Rectangle()
+                Capsule()
                     .fill(VellumPalette.selectionFill(colorScheme).opacity(settings.enableLiquidGlass ? 0.45 : 1.0))
             }
         }
@@ -437,8 +437,8 @@ private struct ReaderTabButton: View {
     }
 }
 
-/// Applies Liquid Glass directly on the tab content view (not inside `.background`) with sharp
-/// square corners (`Rectangle()`, 0pt radius) so macOS 26 keeps the filename crisp inside `contentView`.
+/// Applies Liquid Glass directly on the tab content view (not inside `.background`) so macOS 26's
+/// `NSGlassEffectView` places the filename text inside `contentView` rather than covering it.
 private struct ReaderTabPillSurface: ViewModifier {
     let selected: Bool
     let hovered: Bool
@@ -449,21 +449,21 @@ private struct ReaderTabPillSurface: ViewModifier {
         if enableLiquidGlass, #available(macOS 26.0, *) {
             if selected {
                 content
-                    .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.86)).interactive(), in: Rectangle())
+                    .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.86)).interactive(), in: Capsule())
             } else if hovered {
                 content
-                    .glassEffect(.regular.interactive(), in: Rectangle())
+                    .glassEffect(.regular.interactive(), in: Capsule())
             } else {
                 content
-                    .glassEffect(.clear.interactive(), in: Rectangle())
+                    .glassEffect(.clear.interactive(), in: Capsule())
             }
         } else {
             content
                 .background {
                     if selected {
-                        Rectangle().fill(VellumPalette.accentColor)
+                        Capsule().fill(VellumPalette.accentColor)
                     } else if hovered {
-                        Rectangle().fill(VellumPalette.selectionFill(colorScheme))
+                        Capsule().fill(VellumPalette.selectionFill(colorScheme))
                     }
                 }
         }
