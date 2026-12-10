@@ -209,8 +209,9 @@ struct PureFullScreenBridge: NSViewRepresentable {
             if window.representedURL != url { window.representedURL = url }
             syncPureFullScreen(desired: workspace.isPureFullScreen, on: window)
             if !appliedPureFullScreen {
-                // Traffic lights can stay hidden after tab switches out of Pure Full Screen.
+                // Keep traffic lights synced smoothly with auto-hiding top chrome on downward scroll.
                 setStandardButtonsHidden(false, on: window)
+                setStandardButtonsAlpha(workspace.isTopChromeHidden ? 0.0 : 1.0, animated: true, on: window)
             }
         }
 
@@ -323,19 +324,23 @@ struct PureFullScreenBridge: NSViewRepresentable {
             if mouseMonitor == nil {
                 mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
                     // Strictly filter to events belonging to THIS window only
-                    guard let self, let window = self.window, event.window === window, self.workspace.isPureFullScreen else {
+                    guard let self, let window = self.window, event.window === window else {
                         return event
                     }
                     let loc = event.locationInWindow
                     let distFromTop = window.frame.height - loc.y
-                    if distFromTop <= 22 && !self.workspace.showFullScreenHoverBar {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            self.workspace.showFullScreenHoverBar = true
+                    if self.workspace.isPureFullScreen {
+                        if distFromTop <= 22 && !self.workspace.showFullScreenHoverBar {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                self.workspace.showFullScreenHoverBar = true
+                            }
+                        } else if distFromTop > 96 && self.workspace.showFullScreenHoverBar {
+                            withAnimation(.easeIn(duration: 0.18)) {
+                                self.workspace.showFullScreenHoverBar = false
+                            }
                         }
-                    } else if distFromTop > 96 && self.workspace.showFullScreenHoverBar {
-                        withAnimation(.easeIn(duration: 0.18)) {
-                            self.workspace.showFullScreenHoverBar = false
-                        }
+                    } else if self.workspace.isTopChromeHidden && distFromTop <= 24 {
+                        self.workspace.setTopChromeHidden(false)
                     }
                     return event
                 }
@@ -378,11 +383,31 @@ struct PureFullScreenBridge: NSViewRepresentable {
             window.titlebarAppearsTransparent = savedTitlebarTransparent
             window.toolbar?.isVisible = true
             setStandardButtonsHidden(false, on: window)
+            setStandardButtonsAlpha(1.0, animated: false, on: window)
         }
 
         private func setStandardButtonsHidden(_ hidden: Bool, on window: NSWindow) {
             for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 window.standardWindowButton(type)?.isHidden = hidden
+            }
+        }
+
+        private func setStandardButtonsAlpha(_ alpha: CGFloat, animated: Bool, on window: NSWindow) {
+            let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+            guard buttons.contains(where: { abs($0.alphaValue - alpha) > 0.01 }) else { return }
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.24
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    for btn in buttons {
+                        btn.animator().alphaValue = alpha
+                    }
+                }
+            } else {
+                for btn in buttons {
+                    btn.alphaValue = alpha
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import PDFKit
 import SwiftUI
@@ -248,6 +249,7 @@ public final class ReaderState: ObservableObject {
     private var watcherGeneration: Int = 0
     private var lastKnownDiskSignature: PDFFileWatcher.FileSignature?
     private var statusDismissTask: DispatchWorkItem?
+    private var settingsCancellables: Set<AnyCancellable> = []
 
     public var canonicalFilePath: String? {
         fileURL?.standardizedFileURL.resolvingSymlinksInPath().path
@@ -258,13 +260,76 @@ public final class ReaderState: ObservableObject {
         self.appearance = s.defaultAppearance
         self.displayLayout = s.defaultLayout
         SharedDocumentSync.shared.register(self)
+        bindLivePreferences()
         if let initialURL {
             openFile(initialURL)
         }
     }
 
+    /// Streams live Preferences adjustments straight onto open PDFs so every slider/picker gives instant visual feedback.
+    private func bindLivePreferences() {
+        let s = AppSettings.shared
+        s.$defaultAppearance
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] mode in
+                guard let self, self.appearance != mode else { return }
+                self.appearance = mode
+            }
+            .store(in: &settingsCancellables)
+
+        s.$warmthIntensity
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, !AppSettings.shared.isResettingDefaults, self.document != nil else { return }
+                if self.appearance != .vellum {
+                    self.appearance = .vellum
+                }
+            }
+            .store(in: &settingsCancellables)
+
+        s.$darkContrast
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, !AppSettings.shared.isResettingDefaults, self.document != nil else { return }
+                if self.appearance != .dark {
+                    self.appearance = .dark
+                }
+            }
+            .store(in: &settingsCancellables)
+
+        s.$defaultLayout
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] layout in
+                guard let self, self.displayLayout != layout else { return }
+                self.displayLayout = layout
+            }
+            .store(in: &settingsCancellables)
+
+        s.$defaultZoomPreset
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] preset in
+                guard let self, let pdfView = self.pdfView, self.document != nil else { return }
+                if let fixed = preset.scaleFactor {
+                    pdfView.autoScales = false
+                    pdfView.scaleFactor = fixed
+                    self.scalePercent = Int((fixed * 100).rounded())
+                } else {
+                    pdfView.autoScales = true
+                    self.scalePercent = Int((pdfView.scaleFactor * 100).rounded())
+                }
+                self.saveCurrentPosition()
+            }
+            .store(in: &settingsCancellables)
+    }
+
     public func cleanup() {
         saveCurrentPosition(immediate: true)
+        settingsCancellables.removeAll()
         watcherGeneration += 1
         watcher?.stop()
         watcher = nil

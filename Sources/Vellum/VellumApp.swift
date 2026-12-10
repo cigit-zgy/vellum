@@ -59,12 +59,23 @@ private struct ReaderWindowBody: View {
     let requestID: UUID?
 
     var body: some View {
-        // The tab bar floats over both columns; ContentView keeps the reader below it.
+        // Unified full-width Liquid Glass top bar floats above both columns and smoothly glides away
+        // when scrolling downward through a PDF (zero PDFView/Sidebar relayout jitter).
         ZStack(alignment: .top) {
             ContentView(workspace: workspace)
                 .id(workspace.tabID)
             if !workspace.isPureFullScreen {
-                ReaderTopBar(tabs: tabs, workspace: workspace)
+                ZStack {
+                    VellumTopBarSurface()
+                    ReaderTopBar(tabs: tabs, workspace: workspace)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: ReaderTopBar.height)
+                .offset(y: workspace.isTopChromeHidden ? -ReaderTopBar.height : 0)
+                .opacity(workspace.isTopChromeHidden ? 0 : 1)
+                .allowsHitTesting(!workspace.isTopChromeHidden)
+                .animation(ContentView.topChromeSlideCurve, value: workspace.isTopChromeHidden)
+                .zIndex(50)
             }
         }
         .frame(minWidth: 780, minHeight: 540)

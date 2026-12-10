@@ -112,6 +112,85 @@ public enum PageDragHitTest {
     }
 }
 
+// MARK: - Apple Preview-Style Live Reflow Math
+
+public enum PageDragReflow {
+    /// Returns the live preview ordering of `0..<pageCount` if `moving` pages are dropped at `destinationSlot`.
+    public static func previewOrder(
+        pageCount: Int,
+        moving: [Int],
+        to destinationSlot: Int
+    ) -> [Int] {
+        guard pageCount > 0 else { return [] }
+        let valid = Array(Set(moving.filter { $0 >= 0 && $0 < pageCount })).sorted()
+        guard !valid.isEmpty else { return Array(0..<pageCount) }
+        let clamped = max(0, min(pageCount, destinationSlot))
+        let removedBefore = valid.filter { $0 < clamped }.count
+        let insertAt = max(0, min(pageCount - valid.count, clamped - removedBefore))
+        var order = Array(0..<pageCount)
+        for idx in valid.reversed() {
+            order.remove(at: idx)
+        }
+        order.insert(contentsOf: valid, at: insertAt)
+        return order
+    }
+
+    /// Computes live `(dx, dy)` reflow offset for each non-dragged item so neighboring pages smoothly slide
+    /// out of the way in real time as the lifted page moves across the sidebar or Contact Sheet grid.
+    public static func liveOffsets(
+        pageCount: Int,
+        moving: [Int],
+        to destinationSlot: Int,
+        baseFrames: [Int: CGRect],
+        isGrid: Bool
+    ) -> [Int: CGSize] {
+        guard pageCount > 1, !moving.isEmpty else { return [:] }
+        let movingSet = Set(moving)
+        let order = previewOrder(pageCount: pageCount, moving: moving, to: destinationSlot)
+        var newIndexByPage: [Int: Int] = [:]
+        newIndexByPage.reserveCapacity(order.count)
+        for (slotIdx, pageIdx) in order.enumerated() {
+            newIndexByPage[pageIdx] = slotIdx
+        }
+
+        let avgHeight: CGFloat = {
+            let hs = baseFrames.values.map(\.height).filter { $0 > 1 }
+            guard !hs.isEmpty else { return 210 }
+            return hs.reduce(0, +) / CGFloat(hs.count)
+        }()
+
+        var offsets: [Int: CGSize] = [:]
+        for pageIdx in 0..<pageCount where !movingSet.contains(pageIdx) {
+            guard let targetSlot = newIndexByPage[pageIdx], targetSlot != pageIdx else { continue }
+            if let srcRect = baseFrames[pageIdx], let dstRect = baseFrames[targetSlot] {
+                offsets[pageIdx] = CGSize(
+                    width: dstRect.minX - srcRect.minX,
+                    height: dstRect.minY - srcRect.minY
+                )
+            } else if !isGrid {
+                offsets[pageIdx] = CGSize(width: 0, height: CGFloat(targetSlot - pageIdx) * avgHeight)
+            }
+        }
+        return offsets
+    }
+
+    /// Returns the opened-gap frame where the first dragged page will land, for a subtle Preview drop-slot glow.
+    public static func landingGapRect(
+        pageCount: Int,
+        moving: [Int],
+        to destinationSlot: Int,
+        baseFrames: [Int: CGRect]
+    ) -> CGRect? {
+        guard pageCount > 0, !moving.isEmpty else { return nil }
+        let valid = Array(Set(moving.filter { $0 >= 0 && $0 < pageCount })).sorted()
+        guard !valid.isEmpty else { return nil }
+        let clamped = max(0, min(pageCount, destinationSlot))
+        let removedBefore = valid.filter { $0 < clamped }.count
+        let insertAt = max(0, min(pageCount - valid.count, clamped - removedBefore))
+        return baseFrames[insertAt]
+    }
+}
+
 // MARK: - Smooth Edge Auto-Scroller for Drag Operations
 
 /// Captures the enclosing `NSScrollView` of a SwiftUI `ScrollView` so active page drags can smoothly auto-scroll

@@ -118,7 +118,7 @@ private struct ContactSheetCardImage: View {
                     .offset(x: 6, y: -6)
             }
         }
-        .opacity(isBeingDragged ? 0.28 : 1.0)
+        .opacity(isBeingDragged ? 0.0 : 1.0)
         .onAppear {
             if let hit = ThumbnailImageCache.shared.cachedThumbnail(
                 docID: ThumbnailImageCache.docKey(doc),
@@ -173,25 +173,45 @@ public struct PageThumbnailsView: View {
 
     @State private var cardWidth: Double = 164
 
-    // PDF Expert direct pointer drag state
+    // Apple Preview-style 2D live-reflow pointer drag state
     @State private var cardFrames: [Int: CGRect] = [:]
+    @State private var dragBaseFrames: [Int: CGRect] = [:]
+    @State private var dragBaseScrollY: CGFloat = 0
+    @State private var dragScrollDeltaY: CGFloat = 0
     @State private var gridViewportSize: CGSize = .zero
     @State private var draggedIndices: [Int] = []
     @State private var dragLocation: CGPoint = .zero
     @State private var dragPreviewImage: NSImage? = nil
     @State private var dragPreviewSize: CGSize = CGSize(width: 120, height: 168)
-    @State private var gridDropTarget: GridDropTarget? = nil
+    @State private var activeDropSlot: Int? = nil
     @State private var autoScroller = DragEdgeAutoScroller()
 
     private let gridCoordSpace = "vellumContactSheetGridSpace"
 
     private var isDraggingPages: Bool { !draggedIndices.isEmpty }
 
+    private var shiftedBaseFrames: [Int: CGRect] {
+        guard abs(dragScrollDeltaY) > 0.1 else { return dragBaseFrames }
+        return dragBaseFrames.mapValues { $0.offsetBy(dx: 0, dy: -dragScrollDeltaY) }
+    }
+
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: cardWidth, maximum: cardWidth + 32), spacing: 20, alignment: .top)]
     }
 
     public var body: some View {
+        let currentBase = shiftedBaseFrames
+        let liveOffsets: [Int: CGSize] = {
+            guard isDraggingPages, let doc = state.document, let slot = activeDropSlot else { return [:] }
+            return PageDragReflow.liveOffsets(
+                pageCount: doc.pageCount,
+                moving: draggedIndices,
+                to: slot,
+                baseFrames: currentBase,
+                isGrid: true
+            )
+        }()
+
         VStack(spacing: 0) {
             actionHeaderBar
                 .padding(.horizontal, 16)
@@ -208,7 +228,8 @@ public struct PageThumbnailsView: View {
                             LazyVGrid(columns: columns, spacing: 24) {
                                 ForEach(0..<doc.pageCount, id: \.self) { idx in
                                     if let page = doc.page(at: idx) {
-                                        thumbnailCard(doc: doc, page: page, index: idx)
+                                        let cellOffset = liveOffsets[idx] ?? .zero
+                                        thumbnailCard(doc: doc, page: page, index: idx, liveOffset: cellOffset)
                                             .id(idx)
                                     }
                                 }
@@ -239,20 +260,27 @@ public struct PageThumbnailsView: View {
                     handleExternalPDFDrop(providers, at: state.pageCount)
                 }
 
+                // Subtle Preview-style opened-gap landing outline while dragging in 2D grid
                 if isDraggingPages,
                    let doc = state.document,
-                   let target = gridDropTarget,
-                   PDFPageOperations.moveChangesOrder(
+                   let slot = activeDropSlot,
+                   let gapRect = PageDragReflow.landingGapRect(
                        pageCount: doc.pageCount,
-                       selectedIndices: draggedIndices,
-                       to: target.slot
+                       moving: draggedIndices,
+                       to: slot,
+                       baseFrames: currentBase
                    ) {
-                    VerticalInsertionBar(
-                        x: target.indicatorX,
-                        minY: target.indicatorMinY,
-                        maxY: target.indicatorMaxY
-                    )
-                    .zIndex(10)
+                    RoundedRectangle(cornerRadius: VellumPalette.Radius.small + 2, style: .continuous)
+                        .fill(VellumPalette.accentColor.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VellumPalette.Radius.small + 2, style: .continuous)
+                                .strokeBorder(VellumPalette.accentColor.opacity(0.45), style: StrokeStyle(lineWidth: 1.6, dash: [5, 4]))
+                        )
+                        .frame(width: max(48, gapRect.width - 12), height: max(48, gapRect.height - 34))
+                        .position(x: gapRect.midX, y: gapRect.minY + (gapRect.height - 26) * 0.5)
+                        .animation(.spring(response: 0.25, dampingFraction: 0.85), value: slot)
+                        .allowsHitTesting(false)
+                        .zIndex(10)
                 }
 
                 if isDraggingPages {
@@ -403,7 +431,7 @@ public struct PageThumbnailsView: View {
 
     // MARK: - Individual Page Card
 
-    private func thumbnailCard(doc: PDFDocument, page: PDFPage, index: Int) -> some View {
+    private func thumbnailCard(doc: PDFDocument, page: PDFPage, index: Int, liveOffset: CGSize) -> some View {
         let isSelected = state.selectedPageIndices.contains(index)
         let isCurrent = state.currentPageIndex == index
         let isBeingDragged = draggedIndices.contains(index)
@@ -434,16 +462,31 @@ public struct PageThumbnailsView: View {
                     isSelected ? VellumPalette.accentColor : (isCurrent ? VellumPalette.accentColor.opacity(0.14) : Color.clear),
                     in: RoundedRectangle(cornerRadius: VellumPalette.Radius.small, style: .continuous)
                 )
+                .opacity(isBeingDragged ? 0.0 : 1.0)
         }
         .padding(6)
+        .offset(liveOffset)
+        .animation(
+            isDraggingPages ? .spring(response: 0.25, dampingFraction: 0.85) : nil,
+            value: activeDropSlot
+        )
         .contentShape(Rectangle())
         .onGeometryChange(for: CGRect.self) { geometry in
             geometry.frame(in: .named(gridCoordSpace))
         } action: { gridFrame in
-            cardFrames[index] = gridFrame
+            if !isDraggingPages {
+                cardFrames[index] = gridFrame
+            } else if dragBaseFrames[index] == nil {
+                dragBaseFrames[index] = gridFrame.offsetBy(
+                    dx: -liveOffset.width,
+                    dy: -liveOffset.height + dragScrollDeltaY
+                )
+            }
         }
         .onDisappear {
-            cardFrames.removeValue(forKey: index)
+            if !isDraggingPages {
+                cardFrames.removeValue(forKey: index)
+            }
         }
         .gesture(contactSheetDragOrClickGesture(doc: doc, page: page, index: index))
         .contextMenu {
@@ -543,11 +586,17 @@ public struct PageThumbnailsView: View {
                         rotation: page.rotation,
                         pixelWidth: cardWidth
                     ) ?? page.thumbnail(of: CGSize(width: previewW * 2, height: previewH * 2), for: .cropBox)
+                    dragBaseFrames = cardFrames
+                    dragBaseScrollY = autoScroller.scrollView?.contentView.bounds.origin.y ?? 0
+                    dragScrollDeltaY = 0
                     draggedIndices = moving
+                    activeDropSlot = index
                 }
                 dragLocation = value.location
                 updateGridDropTarget(doc: doc, at: value.location)
                 autoScroller.update(pointerY: value.location.y, viewportHeight: gridViewportSize.height) {
+                    let curY = autoScroller.scrollView?.contentView.bounds.origin.y ?? dragBaseScrollY
+                    dragScrollDeltaY = curY - dragBaseScrollY
                     updateGridDropTarget(doc: doc, at: dragLocation)
                 }
             }
@@ -555,11 +604,15 @@ public struct PageThumbnailsView: View {
                 autoScroller.stop()
                 if !draggedIndices.isEmpty {
                     let moving = draggedIndices
-                    let slot = PageDragHitTest.gridSlot(at: value.location, frames: cardFrames, pageCount: doc.pageCount)?.slot
-                        ?? gridDropTarget?.slot
-                    cancelActiveDrag()
-                    if let slot, PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: moving, to: slot) {
-                        state.movePages(indices: moving, to: slot)
+                    let slot = PageDragHitTest.gridSlot(at: value.location, frames: shiftedBaseFrames, pageCount: doc.pageCount)?.slot
+                        ?? activeDropSlot
+                    var noAnim = Transaction()
+                    noAnim.disablesAnimations = true
+                    withTransaction(noAnim) {
+                        cancelActiveDrag()
+                        if let slot, PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: moving, to: slot) {
+                            state.movePages(indices: moving, to: slot)
+                        }
                     }
                 } else {
                     let clickCount = NSApp.currentEvent?.clickCount ?? 1
@@ -579,13 +632,19 @@ public struct PageThumbnailsView: View {
     }
 
     private func updateGridDropTarget(doc: PDFDocument, at point: CGPoint) {
-        gridDropTarget = PageDragHitTest.gridSlot(at: point, frames: cardFrames, pageCount: doc.pageCount)
+        if let target = PageDragHitTest.gridSlot(at: point, frames: shiftedBaseFrames, pageCount: doc.pageCount) {
+            if activeDropSlot != target.slot {
+                activeDropSlot = target.slot
+            }
+        }
     }
 
     private func cancelActiveDrag() {
         autoScroller.stop()
         draggedIndices = []
-        gridDropTarget = nil
+        dragBaseFrames = [:]
+        dragScrollDeltaY = 0
+        activeDropSlot = nil
         dragPreviewImage = nil
     }
 

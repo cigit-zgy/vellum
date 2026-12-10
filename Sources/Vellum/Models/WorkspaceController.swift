@@ -27,6 +27,7 @@ public final class WorkspaceController: ObservableObject {
     @Published var sidebarWidth = ReaderSidebarMetrics.minimumWidth
     @Published public var isPureFullScreen: Bool = false
     @Published public var showFullScreenHoverBar: Bool = false
+    @Published public var isTopChromeHidden: Bool = false
 
     private var sidebarBeforePureFullScreen: Bool = true
     private var sidebarBeforeContactSheet: Bool = true
@@ -76,7 +77,19 @@ public final class WorkspaceController: ObservableObject {
 
     // MARK: - Window-Level Sidebar, Contact Sheet & Pure Full Screen
 
+    public func setTopChromeHidden(_ hidden: Bool) {
+        let canHide = !isPureFullScreen
+            && focusedState.document != nil
+            && !anyPaneInContactSheet
+            && !focusedState.showSearchBar
+            && WindowRouter.shared.draggingTabID == nil
+        let target = hidden && canHide
+        guard isTopChromeHidden != target else { return }
+        isTopChromeHidden = target
+    }
+
     public func setSidebarMode(visible: Bool, tab: SidebarTab? = nil) {
+        isTopChromeHidden = false
         if focusedState.showPageThumbnails {
             focusedState.setPageThumbnailsVisible(false)
         }
@@ -94,6 +107,7 @@ public final class WorkspaceController: ObservableObject {
         let pane = target ?? focusedState
         guard pane.document != nil else { return }
         if visible {
+            isTopChromeHidden = false
             if !pane.showPageThumbnails {
                 // Remember the sidebar only for the first pane entering the grid, outside Pure Full Screen.
                 if !anyPaneInContactSheet && !isPureFullScreen {
@@ -118,6 +132,7 @@ public final class WorkspaceController: ObservableObject {
     }
 
     public func togglePureFullScreen() {
+        isTopChromeHidden = false
         if !isPureFullScreen {
             sidebarBeforePureFullScreen = anyPaneInContactSheet ? sidebarBeforeContactSheet : showSidebar
             showSidebar = false

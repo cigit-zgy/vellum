@@ -213,6 +213,7 @@ public final class AppSettings: ObservableObject {
         }
     }
     @Published public var needsRelaunchForSystemMenus: Bool = false
+    public var isResettingDefaults: Bool = false
 
     @Published public var appTheme: AppThemeMode {
         didSet {
@@ -350,11 +351,13 @@ public final class AppSettings: ObservableObject {
     }
 
     public func resetToDefaults() {
+        isResettingDefaults = true
+        defer { isResettingDefaults = false }
         language = .system
         appTheme = .system
-        defaultAppearance = .original
         warmthIntensity = 1.0
         darkContrast = 0.88
+        defaultAppearance = .original
         enableLiquidGlass = true
         glassTintOpacity = 0.82
         showStatusToast = true

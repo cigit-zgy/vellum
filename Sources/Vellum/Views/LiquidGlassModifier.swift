@@ -97,43 +97,32 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let interactive: Bool
 
-    private var tintOpacity: Double {
-        if !settings.enableLiquidGlass {
-            return 0.96
-        }
-        return max(0.10, min(0.95, settings.glassTintOpacity))
-    }
-
-    private var adaptiveSurfaceColor: Color {
-        VellumPalette.floatingSurface(colorScheme).opacity(tintOpacity)
+    private var clampedOpacity: Double {
+        max(0.15, min(0.95, settings.glassTintOpacity))
     }
 
     public func body(content: Content) -> some View {
         if settings.enableLiquidGlass {
             if #available(macOS 26.0, *) {
-                let glassBase: Glass = settings.glassTintOpacity < 0.45
-                    ? (interactive ? .clear.interactive() : .clear)
-                    : (interactive ? .regular.interactive() : .regular)
+                // Keep native Liquid Glass refraction visible instead of burying it under an opaque fill.
+                let normalized = (clampedOpacity - 0.15) / 0.80 // 0...1
+                let tintAlpha = normalized * 0.52
+                let baseGlass: Glass = clampedOpacity < 0.40 ? .clear : .regular
+                let tintedGlass: Glass = tintAlpha > 0.03
+                    ? baseGlass.tint(VellumPalette.floatingSurface(colorScheme).opacity(tintAlpha))
+                    : baseGlass
+                let finalGlass: Glass = interactive ? tintedGlass.interactive() : tintedGlass
                 content
-                    .background {
-                        ZStack {
-                            if settings.glassTintOpacity > 0.35 {
-                                shape.fill(.regularMaterial)
-                            }
-                            shape.fill(adaptiveSurfaceColor)
-                        }
-                    }
-                    .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.6))
-                    .glassEffect(glassBase, in: shape)
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 14, y: 5)
+                    .glassEffect(finalGlass, in: shape)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 14, y: 5)
             } else {
                 frostedFallback(content)
             }
         } else {
             content
-                .background(adaptiveSurfaceColor, in: shape)
+                .background(VellumPalette.floatingSurface(colorScheme).opacity(0.96), in: shape)
                 .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 14, y: 5)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 12, y: 4)
         }
     }
 
@@ -143,11 +132,76 @@ public struct VellumGlassModifier<S: InsettableShape>: ViewModifier {
             .background {
                 ZStack {
                     shape.fill(.regularMaterial)
-                    shape.fill(adaptiveSurfaceColor)
+                    shape.fill(VellumPalette.floatingSurface(colorScheme).opacity(clampedOpacity * 0.65))
                 }
             }
             .overlay(shape.strokeBorder(VellumPalette.hairlineBorder(colorScheme), lineWidth: 0.7))
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 14, y: 5)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 14, y: 5)
+    }
+}
+
+/// Compact interactive Liquid Glass control surface for toolbar pills and tabs (matching macOS 26 Preview).
+public struct VellumGlassControlModifier<S: InsettableShape>: ViewModifier {
+    @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
+    let shape: S
+    let tint: Color?
+    let interactive: Bool
+
+    public func body(content: Content) -> some View {
+        if settings.enableLiquidGlass {
+            if #available(macOS 26.0, *) {
+                let base: Glass = settings.glassTintOpacity < 0.35 ? .clear : .regular
+                let colored: Glass = tint.map { base.tint($0) } ?? base
+                content
+                    .glassEffect(interactive ? colored.interactive() : colored, in: shape)
+            } else {
+                content
+                    .background((tint ?? VellumPalette.selectionFill(colorScheme)), in: shape)
+            }
+        } else {
+            content
+                .background((tint ?? VellumPalette.selectionFill(colorScheme)), in: shape)
+        }
+    }
+}
+
+/// Unified full-width top bar surface spanning seamlessly across both the sidebar header and reader header.
+/// Completely shields the top strip from scrolled content underneath (so the top-left never turns transparent
+/// when scrolling thumbnails) while preserving Preview's subtle Liquid Glass vibrancy.
+struct VellumTopBarSurface: View {
+    @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let clamped = max(0.15, min(0.95, settings.glassTintOpacity))
+        let normalized = (clamped - 0.15) / 0.80
+        ZStack(alignment: .bottom) {
+            if settings.enableLiquidGlass {
+                ReaderMaterialSurface(material: .titlebar)
+                VellumPalette.canvasBackground(colorScheme)
+                    .opacity(0.28 + normalized * 0.42)
+                if #available(macOS 26.0, *) {
+                    // Subtle top-edge Liquid Glass luminosity sheen matching macOS 26 Preview chrome.
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.08 : 0.32),
+                            Color.clear
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
+            } else {
+                VellumPalette.canvasBackground(colorScheme)
+            }
+
+            Rectangle()
+                .fill(VellumPalette.hairlineBorder(colorScheme).opacity(0.55))
+                .frame(height: 0.5)
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -162,6 +216,10 @@ public extension View {
 
     func vellumGlassRounded(_ radius: CGFloat = VellumPalette.Radius.medium, interactive: Bool = false) -> some View {
         modifier(VellumGlassModifier(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), interactive: interactive))
+    }
+
+    func vellumGlassControl<S: InsettableShape>(in shape: S, tint: Color? = nil, interactive: Bool = true) -> some View {
+        modifier(VellumGlassControlModifier(shape: shape, tint: tint, interactive: interactive))
     }
 }
 

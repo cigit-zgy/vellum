@@ -4,19 +4,19 @@ import PDFKit
 import SwiftUI
 
 /// Native AppKit bottom-right page indicator (`3 / 22`) updated synchronously at 120Hz
-/// directly on scroll frames with ZERO SwiftUI redraw overhead, matching SwiftUI Liquid Glass toggle/slider.
-final class NativeScrollPageHUD: NSVisualEffectView {
+/// directly on scroll frames with ZERO SwiftUI redraw overhead, using macOS 26 `NSGlassEffectView`
+/// when Liquid Glass is enabled (borderless, live-reactive to Preferences).
+final class NativeScrollPageHUD: NSView {
+    private let fallbackBackdrop = NSVisualEffectView()
     private let tintOverlay = NSView()
     private let label = NSTextField(labelWithString: "")
+    private var glassHost: NSView?
     private var fadeWorkItem: DispatchWorkItem?
     private var lastShownText: String = ""
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
         wantsLayer = true
         layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
@@ -24,27 +24,69 @@ final class NativeScrollPageHUD: NSVisualEffectView {
         layer?.borderWidth = 0
         alphaValue = 0
 
+        fallbackBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        fallbackBackdrop.material = .hudWindow
+        fallbackBackdrop.blendingMode = .withinWindow
+        fallbackBackdrop.state = .active
+        fallbackBackdrop.wantsLayer = true
+        fallbackBackdrop.layer?.cornerRadius = 12
+        fallbackBackdrop.layer?.cornerCurve = .continuous
+        fallbackBackdrop.layer?.masksToBounds = true
+        addSubview(fallbackBackdrop)
+
         tintOverlay.translatesAutoresizingMaskIntoConstraints = false
         tintOverlay.wantsLayer = true
-        addSubview(tintOverlay)
+        fallbackBackdrop.addSubview(tintOverlay)
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.font = NSFont.monospacedDigitSystemFont(ofSize: 14 * sqrt(2), weight: .medium)
         label.alignment = .center
         label.lineBreakMode = .byClipping
         label.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(label)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.translatesAutoresizingMaskIntoConstraints = false
+            glass.cornerRadius = 12
+            glass.style = .regular
+            let content = NSView()
+            content.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(label)
+            glass.contentView = content
+            addSubview(glass)
+            glassHost = glass
+
+            NSLayoutConstraint.activate([
+                glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+                glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+                glass.topAnchor.constraint(equalTo: topAnchor),
+                glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+                label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 13 * sqrt(2)),
+                label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -13 * sqrt(2)),
+                label.topAnchor.constraint(equalTo: content.topAnchor, constant: 7 * sqrt(2)),
+                label.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -7 * sqrt(2))
+            ])
+        } else {
+            addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13 * sqrt(2)),
+                label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13 * sqrt(2)),
+                label.topAnchor.constraint(equalTo: topAnchor, constant: 7 * sqrt(2)),
+                label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7 * sqrt(2))
+            ])
+        }
 
         NSLayoutConstraint.activate([
-            tintOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
-            tintOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
-            tintOverlay.topAnchor.constraint(equalTo: topAnchor),
-            tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+            fallbackBackdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            fallbackBackdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            fallbackBackdrop.topAnchor.constraint(equalTo: topAnchor),
+            fallbackBackdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13 * sqrt(2)),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13 * sqrt(2)),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 7 * sqrt(2)),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7 * sqrt(2))
+            tintOverlay.leadingAnchor.constraint(equalTo: fallbackBackdrop.leadingAnchor),
+            tintOverlay.trailingAnchor.constraint(equalTo: fallbackBackdrop.trailingAnchor),
+            tintOverlay.topAnchor.constraint(equalTo: fallbackBackdrop.topAnchor),
+            tintOverlay.bottomAnchor.constraint(equalTo: fallbackBackdrop.bottomAnchor)
         ])
 
         applyStyle(enableGlass: true, tintOpacity: 0.82, isDark: true)
@@ -59,17 +101,38 @@ final class NativeScrollPageHUD: NSVisualEffectView {
     }
 
     func applyStyle(enableGlass: Bool, tintOpacity: Double, isDark: Bool) {
-        // Mirror SwiftUI Liquid Glass toggle & opacity slider 1:1
-        if enableGlass {
-            state = .active
-            material = tintOpacity < 0.45 ? .popover : .hudWindow
+        let clamped = max(0.15, min(0.95, tintOpacity))
+        let normalized = (clamped - 0.15) / 0.80
+
+        if #available(macOS 26.0, *), let glass = glassHost as? NSGlassEffectView {
+            if enableGlass {
+                fallbackBackdrop.isHidden = true
+                glass.style = clamped < 0.40 ? .clear : .regular
+                let tintAlpha = normalized * 0.50
+                glass.tintColor = tintAlpha > 0.03
+                    ? NSColor.windowBackgroundColor.withAlphaComponent(tintAlpha)
+                    : nil
+            } else {
+                fallbackBackdrop.isHidden = false
+                fallbackBackdrop.state = .inactive
+                fallbackBackdrop.material = .windowBackground
+                tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: 0.96)
+                glass.style = .regular
+                glass.tintColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96)
+            }
         } else {
-            state = .inactive
-            material = .windowBackground
+            fallbackBackdrop.isHidden = false
+            if enableGlass {
+                fallbackBackdrop.state = .active
+                fallbackBackdrop.material = clamped < 0.45 ? .popover : .hudWindow
+            } else {
+                fallbackBackdrop.state = .inactive
+                fallbackBackdrop.material = .windowBackground
+            }
+            let effectiveAlpha = enableGlass ? clamped * 0.68 : 0.96
+            tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: effectiveAlpha)
         }
 
-        let effectiveAlpha = enableGlass ? max(0.15, min(0.95, tintOpacity)) : 0.96
-        tintOverlay.layer?.backgroundColor = VellumPalette.floatingSurfaceLayerColor(isDark: isDark, alpha: effectiveAlpha)
         layer?.borderWidth = 0
         layer?.borderColor = nil
         label.textColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.92 : 0.88)
@@ -343,14 +406,24 @@ private struct HUDStyleKey: Equatable {
 public struct VellumPDFView: NSViewRepresentable {
     @ObservedObject public var state: ReaderState
     public let isPureFullScreen: Bool
+    public var topContentInset: CGFloat = 0
     public var onActivate: (() -> Void)?
+    public var onScrollChromeHiddenChanged: ((Bool) -> Void)?
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(state: ReaderState, isPureFullScreen: Bool = false, onActivate: (() -> Void)? = nil) {
+    public init(
+        state: ReaderState,
+        isPureFullScreen: Bool = false,
+        topContentInset: CGFloat = 0,
+        onActivate: (() -> Void)? = nil,
+        onScrollChromeHiddenChanged: ((Bool) -> Void)? = nil
+    ) {
         self.state = state
         self.isPureFullScreen = isPureFullScreen
+        self.topContentInset = topContentInset
         self.onActivate = onActivate
+        self.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -371,8 +444,10 @@ public struct VellumPDFView: NSViewRepresentable {
         view.layerUsesCoreImageFilters = true
 
         bindCallbacks(on: view, coordinator: context.coordinator)
+        context.coordinator.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
         state.pdfView = view
         context.coordinator.attach(to: view)
+        applyScrollInsets(to: view, top: topContentInset)
         applyAppearanceIfNeeded(to: view, coordinator: context.coordinator)
         applyHUDStyleIfNeeded(to: view, coordinator: context.coordinator)
         DispatchQueue.main.async { [weak state] in
@@ -394,6 +469,8 @@ public struct VellumPDFView: NSViewRepresentable {
             state.pdfView = view
         }
         view.onActivate = onActivate
+        context.coordinator.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
+        applyScrollInsets(to: view, top: topContentInset)
 
         if view.isAreaSelectionMode != state.isAreaSelectionMode {
             view.isAreaSelectionMode = state.isAreaSelectionMode
@@ -570,6 +647,20 @@ public struct VellumPDFView: NSViewRepresentable {
         }
     }
 
+    private func applyScrollInsets(to view: PDFView, top: CGFloat) {
+        guard let scrollView = view.enclosingScrollView ?? view.subviews.compactMap({ $0 as? NSScrollView }).first else {
+            return
+        }
+        if scrollView.automaticallyAdjustsContentInsets {
+            scrollView.automaticallyAdjustsContentInsets = false
+        }
+        if abs(scrollView.contentInsets.top - top) > 0.5 {
+            var insets = scrollView.contentInsets
+            insets.top = top
+            scrollView.contentInsets = insets
+        }
+    }
+
     private func applyHUDStyleIfNeeded(to view: InteractivePDFView, coordinator: Coordinator) {
         let isDarkChrome = (colorScheme == .dark)
         let key = HUDStyleKey(
@@ -577,6 +668,7 @@ public struct VellumPDFView: NSViewRepresentable {
             tintOpacity: settings.glassTintOpacity,
             isDarkChrome: isDarkChrome
         )
+        let hadPreviousStyle = coordinator.lastHUDStyleKey != nil
         guard coordinator.lastHUDStyleKey != key else { return }
         coordinator.lastHUDStyleKey = key
         view.scrollHUD.applyStyle(
@@ -584,6 +676,10 @@ public struct VellumPDFView: NSViewRepresentable {
             tintOpacity: settings.glassTintOpacity,
             isDark: isDarkChrome
         )
+        // Live visual feedback when user tweaks Liquid Glass controls in Preferences.
+        if hadPreviousStyle, view.document != nil {
+            view.updateScrollHUDImmediate()
+        }
     }
 
     private func applyAppearanceIfNeeded(to view: PDFView, coordinator: Coordinator) {
@@ -630,6 +726,9 @@ public struct VellumPDFView: NSViewRepresentable {
             view.contentFilters = [invert, hue, soften].compactMap { $0 }
             view.backgroundColor = canvasBackground(defaultColor: NSColor(srgbRed: 0.88, green: 0.88, blue: 0.89, alpha: 1.0), inverted: true)
         }
+        // Force immediate repaint when user drags warmth/contrast or switches paper mode in Preferences.
+        view.needsDisplay = true
+        view.documentView?.needsDisplay = true
     }
 
     private func canvasBackground(defaultColor: NSColor, inverted: Bool) -> NSColor {
@@ -649,6 +748,7 @@ public struct VellumPDFView: NSViewRepresentable {
     @MainActor
     public final class Coordinator: NSObject {
         var state: ReaderState
+        var onScrollChromeHiddenChanged: ((Bool) -> Void)?
         private weak var pdfView: InteractivePDFView?
         nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
         var isRestoring: Bool = false
@@ -657,6 +757,9 @@ public struct VellumPDFView: NSViewRepresentable {
         fileprivate var lastHUDStyleKey: HUDStyleKey?
         private var settleWorkItem: DispatchWorkItem?
         private var restoreWorkItems: [DispatchWorkItem] = []
+        private var lastDistanceFromTop: CGFloat? = nil
+        private var downwardScrollAccum: CGFloat = 0
+        private var upwardScrollAccum: CGFloat = 0
 
         func beginRestore() {
             cancelRestoreWorkItems()
@@ -724,6 +827,7 @@ public struct VellumPDFView: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self, !self.isRestoring else { return }
                     self.pdfView?.updateScrollHUDImmediate()
+                    self.syncCurrentPageImmediate()
                     self.scheduleSettledStateSync()
                 }
             })
@@ -742,12 +846,71 @@ public struct VellumPDFView: NSViewRepresentable {
                         guard !self.isRestoring else { return }
 
                         self.pdfView?.updateScrollHUDImmediate()
+                        self.syncCurrentPageImmediate()
+                        self.handleScrollChromeDirection(in: scrollView)
                         if self.state.selectionPopover != nil || self.state.editingAnnotation != nil {
                             self.state.dismissAnnotationPopovers()
                         }
                         self.scheduleSettledStateSync()
                     }
                 })
+            }
+        }
+
+        /// Detects intentional downward vs upward PDF scrolling (independent of NSView flippedness)
+        /// to smoothly auto-hide the top tab bar when reading down and reveal it when scrolling up.
+        private func handleScrollChromeDirection(in scrollView: NSScrollView) {
+            guard let docView = scrollView.documentView else { return }
+            let docHeight = docView.bounds.height
+            let visHeight = scrollView.contentView.bounds.height
+            let topInset = scrollView.contentInsets.top
+            let scrollableSpan = max(0, docHeight - visHeight + topInset)
+            let isFlipped = docView.isFlipped
+            let originY = scrollView.contentView.bounds.origin.y
+            let distanceFromTop: CGFloat = isFlipped
+                ? (originY + topInset)
+                : (scrollableSpan - originY)
+
+            if scrollableSpan < 80 || distanceFromTop <= 24 {
+                lastDistanceFromTop = distanceFromTop
+                downwardScrollAccum = 0
+                upwardScrollAccum = 0
+                onScrollChromeHiddenChanged?(false)
+                return
+            }
+
+            guard let prev = lastDistanceFromTop else {
+                lastDistanceFromTop = distanceFromTop
+                return
+            }
+            let delta = distanceFromTop - prev
+            lastDistanceFromTop = distanceFromTop
+            guard abs(delta) >= 0.5 else { return }
+
+            if delta > 0 {
+                downwardScrollAccum += delta
+                upwardScrollAccum = 0
+                if downwardScrollAccum >= 40 && distanceFromTop > 64 {
+                    onScrollChromeHiddenChanged?(true)
+                }
+            } else {
+                upwardScrollAccum += -delta
+                downwardScrollAccum = 0
+                if upwardScrollAccum >= 20 {
+                    onScrollChromeHiddenChanged?(false)
+                }
+            }
+        }
+
+        /// Updates `state.currentPageIndex` immediately during PDF scrolling so the left thumbnail
+        /// strip scrolls smoothly in real time alongside the document.
+        private func syncCurrentPageImmediate() {
+            guard let view = pdfView, let doc = view.document, doc.pageCount > 0 else { return }
+            let centerPt = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+            guard let page = view.page(for: centerPt, nearest: true) ?? view.currentPage else { return }
+            let idx = doc.index(for: page)
+            if idx >= 0, idx < doc.pageCount, state.currentPageIndex != idx {
+                state.currentPageIndex = idx
             }
         }
 

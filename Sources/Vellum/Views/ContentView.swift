@@ -19,17 +19,14 @@ public struct ContentView: View {
         GeometryReader { geometry in
             let readerMinimum: CGFloat = workspace.isSplitViewActive ? 560 : 480
             let availableWidth = geometry.size.width - readerMinimum - 5
-            // The tab bar floats above the sidebar and the reader, which each draw their own material.
+            // Both sidebar and reader stay full-height (zero NSView relayout jitter when the top bar
+            // glides away on downward scroll); their scroll views reserve `chromeHeight` at the top so
+            // page 1 & thumbnail 1 start cleanly beneath the unified Liquid Glass top bar.
             let chromeHeight = workspace.isPureFullScreen ? 0 : ReaderTopBar.height
             HStack(spacing: 0) {
                 if workspace.showSidebar && !workspace.isPureFullScreen {
-                    SidebarView(state: focusedState)
+                    SidebarView(state: focusedState, topContentInset: chromeHeight)
                         .id(focusedState.windowID)
-                        // The sidebar material runs up to the top edge; only its content sits below the tab bar.
-                        // The inset is flexible in width, so the fixed width has to wrap it, not the other way round.
-                        .safeAreaInset(edge: .top, spacing: 0) {
-                            Color.clear.frame(height: chromeHeight)
-                        }
                         .frame(width: ReaderSidebarMetrics.width(
                             for: sidebarDragWidth ?? workspace.sidebarWidth,
                             availableWidth: availableWidth
@@ -58,45 +55,29 @@ public struct ContentView: View {
                     // No separator line: as in Preview, the sidebar material meets the canvas directly.
                     .frame(width: 5)
                     .frame(maxHeight: .infinity)
-                    .background {
-                        ZStack(alignment: .top) {
-                            VellumPalette.canvasBackground(colorScheme)
-                            if chromeHeight > 0 {
-                                ReaderMaterialSurface(material: .titlebar)
-                                    .frame(height: chromeHeight)
-                            }
-                        }
-                    }
+                    .background(VellumPalette.canvasBackground(colorScheme))
                 }
 
-                readerBody
-                    .padding(.top, chromeHeight)
-                    .background {
-                        // Opaque reader surface with the translucent title strip on top,
-                        // so nothing behind the window shows through except where Preview shows it too.
-                        ZStack(alignment: .top) {
-                            VellumPalette.canvasBackground(colorScheme)
-                            if chromeHeight > 0 {
-                                ReaderMaterialSurface(material: .titlebar)
-                                    .frame(height: chromeHeight)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                    }
+                readerBody(chromeHeight: chromeHeight)
+                    .background(VellumPalette.canvasBackground(colorScheme))
             }
         }
     }
 
     static let previewContactSheetCurve = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34)
+    static let topChromeSlideCurve = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.28)
 
-    private var readerBody: some View {
-        ZStack(alignment: .top) {
+    private func readerBody(chromeHeight: CGFloat) -> some View {
+        let chromeVisible = !workspace.isPureFullScreen && !workspace.isTopChromeHidden
+        return ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 if let rightState = workspace.splitState {
                     HSplitView {
                         ReaderPaneView(
                             state: workspace.primaryState,
                             isPureFullScreen: workspace.isPureFullScreen,
+                            topChromeHeight: chromeHeight,
+                            isTopChromeVisible: chromeVisible,
                             isFocusedPane: workspace.activePane == .left,
                             onActivatePane: { workspace.activePane = .left },
                             onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
@@ -105,7 +86,10 @@ public struct ContentView: View {
                                     workspace.setContactSheetVisible(false, for: workspace.primaryState)
                                 }
                             },
-                            onClosePane: { workspace.closePane(.left) }
+                            onClosePane: { workspace.closePane(.left) },
+                            onScrollChromeHiddenChanged: { hidden in
+                                workspace.setTopChromeHidden(hidden)
+                            }
                         )
                         .id(workspace.primaryState.windowID)
                         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
@@ -113,6 +97,8 @@ public struct ContentView: View {
                         ReaderPaneView(
                             state: rightState,
                             isPureFullScreen: workspace.isPureFullScreen,
+                            topChromeHeight: chromeHeight,
+                            isTopChromeVisible: chromeVisible,
                             isFocusedPane: workspace.activePane == .right,
                             onActivatePane: { workspace.activePane = .right },
                             onOpenFilePanel: { workspace.promptOpenFileInSplitView() },
@@ -121,7 +107,10 @@ public struct ContentView: View {
                                     workspace.setContactSheetVisible(false, for: rightState)
                                 }
                             },
-                            onClosePane: { workspace.closePane(.right) }
+                            onClosePane: { workspace.closePane(.right) },
+                            onScrollChromeHiddenChanged: { hidden in
+                                workspace.setTopChromeHidden(hidden)
+                            }
                         )
                         .id(rightState.windowID)
                         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
@@ -130,6 +119,8 @@ public struct ContentView: View {
                     ReaderPaneView(
                         state: workspace.primaryState,
                         isPureFullScreen: workspace.isPureFullScreen,
+                        topChromeHeight: chromeHeight,
+                        isTopChromeVisible: chromeVisible,
                         isFocusedPane: true,
                         onActivatePane: { workspace.activePane = .left },
                         onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
@@ -137,6 +128,9 @@ public struct ContentView: View {
                             withAnimation(Self.previewContactSheetCurve) {
                                 workspace.setContactSheetVisible(false, for: workspace.primaryState)
                             }
+                        },
+                        onScrollChromeHiddenChanged: { hidden in
+                            workspace.setTopChromeHidden(hidden)
                         }
                     )
                     .id(workspace.primaryState.windowID)
@@ -171,24 +165,28 @@ struct ReaderTopBar: View {
     /// Chrome only: the sidebar and the reader column draw their own translucent material underneath,
     /// so the strip is transparent wherever Preview's title bar is.
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             WindowDragHandle()
-                .frame(width: 76)
+                .frame(width: 74)
+
             sidebarMenu
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .frame(height: 30)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 7)
+                .frame(height: 26)
+                .vellumGlassControl(in: Capsule())
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
-                    HStack(spacing: 5) {
-                        ForEach(tabs.tabs, id: \.tabID) { tab in
-                            ReaderTabButton(tab: tab, tabs: tabs)
-                                .id(tab.tabID)
+                    VellumGlassGroup(spacing: 5) {
+                        HStack(spacing: 5) {
+                            ForEach(tabs.tabs, id: \.tabID) { tab in
+                                ReaderTabButton(tab: tab, tabs: tabs)
+                                    .id(tab.tabID)
+                            }
                         }
+                        .padding(.vertical, 3)
                     }
-                    .padding(.vertical, 3)
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: tabs.active.tabID) { _, id in
@@ -316,10 +314,12 @@ private struct ReaderTabButton: View {
             }
         }
         .padding(2)
-        .background(
-            hasPair ? VellumPalette.selectionFill(colorScheme) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-        )
+        .background {
+            if hasPair {
+                Capsule()
+                    .fill(VellumPalette.selectionFill(colorScheme).opacity(settings.enableLiquidGlass ? 0.45 : 1.0))
+            }
+        }
         // Insertion marker in the gap before / after this tab.
         .overlay(alignment: .leading) {
             if dropSide == .before {
@@ -383,12 +383,27 @@ private struct ReaderTabButton: View {
         .frame(minWidth: 102, idealWidth: 200, maxWidth: 238)
         .background {
             if selected {
-                // The system accent, as for a selected control: no border, no shadow.
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(VellumPalette.accentColor)
+                if settings.enableLiquidGlass, #available(macOS 26.0, *) {
+                    Capsule()
+                        .fill(Color.clear)
+                        .glassEffect(.regular.tint(VellumPalette.accentColor.opacity(0.82)).interactive(), in: Capsule())
+                } else {
+                    Capsule()
+                        .fill(VellumPalette.accentColor)
+                }
             } else if hoveredPane == pane {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(VellumPalette.selectionFill(colorScheme))
+                if settings.enableLiquidGlass, #available(macOS 26.0, *) {
+                    Capsule()
+                        .fill(Color.clear)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                } else {
+                    Capsule()
+                        .fill(VellumPalette.selectionFill(colorScheme))
+                }
+            } else if settings.enableLiquidGlass, #available(macOS 26.0, *) {
+                Capsule()
+                    .fill(Color.clear)
+                    .glassEffect(.clear.interactive(), in: Capsule())
             }
         }
         .onHover { inside in
@@ -565,6 +580,8 @@ private struct WindowDragHandle: NSViewRepresentable {
 private struct ReaderPaneView: View {
     @ObservedObject var state: ReaderState
     let isPureFullScreen: Bool
+    let topChromeHeight: CGFloat
+    let isTopChromeVisible: Bool
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorScheme) private var colorScheme
@@ -575,6 +592,7 @@ private struct ReaderPaneView: View {
     let onOpenFilePanel: () -> Void
     let onCloseContactSheet: () -> Void
     var onClosePane: (() -> Void)? = nil
+    var onScrollChromeHiddenChanged: ((Bool) -> Void)? = nil
     @State private var isHovering = false
 
     // Apple Preview-faithful Contact Sheet hero zoom transition state
@@ -609,7 +627,9 @@ private struct ReaderPaneView: View {
                     VellumPDFView(
                         state: state,
                         isPureFullScreen: isPureFullScreen,
-                        onActivate: isFocusedPane ? nil : onActivatePane
+                        topContentInset: topChromeHeight,
+                        onActivate: isFocusedPane ? nil : onActivatePane,
+                        onScrollChromeHiddenChanged: onScrollChromeHiddenChanged
                     )
                         .ignoresSafeArea(isPureFullScreen ? .all : .container, edges: isPureFullScreen ? .all : .bottom)
                         .opacity(readerHidden ? Double(max(0, 1 - gridProgress * 2.4)) : 1)
@@ -629,6 +649,7 @@ private struct ReaderPaneView: View {
                             },
                             hiddenHeroIndex: heroPageIndex
                         )
+                        .padding(.top, topChromeHeight)
                         .scaleEffect(gridScale, anchor: heroAnchor)
                         .opacity(Double(gridProgress))
                         .allowsHitTesting(state.showPageThumbnails)
@@ -688,14 +709,16 @@ private struct ReaderPaneView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
-                    .padding(.top, 12)
+                    .padding(.top, (isTopChromeVisible ? topChromeHeight : 0) + 12)
+                    .animation(ContentView.topChromeSlideCurve, value: isTopChromeVisible)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(25)
                 }
 
                 if state.showSearchBar && state.document != nil {
                     findBar
-                        .padding(.top, 12)
+                        .padding(.top, (isTopChromeVisible ? topChromeHeight : 0) + 12)
+                        .animation(ContentView.topChromeSlideCurve, value: isTopChromeVisible)
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .zIndex(35)
                 }
@@ -745,8 +768,9 @@ private struct ReaderPaneView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
                     .vellumGlassCapsule(interactive: true)
-                    .padding(.top, 10)
+                    .padding(.top, (isTopChromeVisible ? topChromeHeight : 0) + 10)
                     .padding(.trailing, 22)
+                    .animation(ContentView.topChromeSlideCurve, value: isTopChromeVisible)
                     .opacity(isHovering || isFocusedPane ? 1 : 0)
                     .help(settings.t("关闭此侧分屏", "Close This Side"))
                     .accessibilityLabel(settings.t("关闭此侧分屏", "Close This Side"))
@@ -761,7 +785,10 @@ private struct ReaderPaneView: View {
             }
         })
         .onChange(of: state.showSearchBar) { _, shown in
-            if shown { searchFieldFocused = true }
+            if shown {
+                onScrollChromeHiddenChanged?(false)
+                searchFieldFocused = true
+            }
         }
         .onChange(of: state.searchFocusToken) { _, _ in
             searchFieldFocused = true

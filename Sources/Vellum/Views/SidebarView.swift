@@ -84,7 +84,8 @@ private struct SidebarThumbnailCell: View {
         .padding(.horizontal, ReaderSidebarMetrics.horizontalPadding)
         .frame(maxWidth: .infinity)
         .background(isHighlighted ? cardFill : Color.clear)
-        .opacity(isBeingDragged ? 0.28 : 1.0)
+        // While lifted in Preview-style live reflow, the original slot opens as a clean empty gap.
+        .opacity(isBeingDragged ? 0.0 : 1.0)
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isCurrent || isSelected ? .isSelected : [])
         .contentShape(Rectangle())
@@ -177,34 +178,57 @@ struct SidebarVibrancyBackground: NSViewRepresentable {
 /// supports physical page thumbnails with PDF Expert pointer drag-reorder, dynamically localized Outline, and Notes.
 struct SidebarView: View {
     @ObservedObject var state: ReaderState
+    var topContentInset: CGFloat = 0
     @ObservedObject private var settings = AppSettings.shared
     @State private var visibleThumbnailIndices: Set<Int> = []
 
-    // PDF Expert-style direct pointer drag state
+    // Apple Preview-style live-reflow pointer drag state
     @State private var cellFrames: [Int: CGRect] = [:]
+    @State private var dragBaseFrames: [Int: CGRect] = [:]
+    @State private var dragBaseScrollY: CGFloat = 0
+    @State private var dragScrollDeltaY: CGFloat = 0
     @State private var viewportSize: CGSize = .zero
     @State private var draggedIndices: [Int] = []
     @State private var dragLocation: CGPoint = .zero
     @State private var dragPreviewImage: NSImage? = nil
     @State private var dragPreviewSize: CGSize = CGSize(width: 96, height: 132)
-    @State private var verticalDropTarget: VerticalDropTarget? = nil
+    @State private var activeDropSlot: Int? = nil
     @State private var autoScroller = DragEdgeAutoScroller()
+    @State private var suppressAutoScrollForIndex: Int? = nil
 
     private let dragCoordSpace = "vellumSidebarThumbnailsSpace"
 
     private var isDraggingPages: Bool { !draggedIndices.isEmpty }
+
+    private var shiftedBaseFrames: [Int: CGRect] {
+        guard abs(dragScrollDeltaY) > 0.1 else { return dragBaseFrames }
+        return dragBaseFrames.mapValues { $0.offsetBy(dx: 0, dy: -dragScrollDeltaY) }
+    }
 
     var body: some View {
         Group {
             switch state.sidebarTab {
             case .thumbnails:
                 if let doc = state.document, doc.pageCount > 0 {
+                    let currentBase = shiftedBaseFrames
+                    let liveOffsets: [Int: CGSize] = {
+                        guard isDraggingPages, let slot = activeDropSlot else { return [:] }
+                        return PageDragReflow.liveOffsets(
+                            pageCount: doc.pageCount,
+                            moving: draggedIndices,
+                            to: slot,
+                            baseFrames: currentBase,
+                            isGrid: false
+                        )
+                    }()
+
                     ZStack(alignment: .topLeading) {
                         ScrollViewReader { proxy in
                             ScrollView {
                                 LazyVStack(spacing: 0) {
                                     ForEach(0..<doc.pageCount, id: \.self) { idx in
                                         if let page = doc.page(at: idx) {
+                                            let cellOffset = liveOffsets[idx] ?? .zero
                                             SidebarThumbnailCell(
                                                 doc: doc,
                                                 page: page,
@@ -215,10 +239,23 @@ struct SidebarView: View {
                                                 isBeingDragged: draggedIndices.contains(idx)
                                             )
                                             .id(idx)
+                                            .offset(cellOffset)
+                                            .animation(
+                                                isDraggingPages ? .spring(response: 0.25, dampingFraction: 0.85) : nil,
+                                                value: activeDropSlot
+                                            )
                                             .onGeometryChange(for: CGRect.self) { geometry in
                                                 geometry.frame(in: .named(dragCoordSpace))
                                             } action: { frame in
-                                                cellFrames[idx] = frame
+                                                if !isDraggingPages {
+                                                    cellFrames[idx] = frame
+                                                } else if dragBaseFrames[idx] == nil {
+                                                    // Record newly scrolled-in cells in un-offset base coordinates.
+                                                    dragBaseFrames[idx] = frame.offsetBy(
+                                                        dx: -cellOffset.width,
+                                                        dy: -cellOffset.height + dragScrollDeltaY
+                                                    )
+                                                }
                                             }
                                             .onGeometryChange(for: Bool.self) { geometry in
                                                 guard let viewport = geometry.bounds(of: .scrollView) else { return false }
@@ -230,7 +267,9 @@ struct SidebarView: View {
                                             }
                                             .onDisappear {
                                                 visibleThumbnailIndices.remove(idx)
-                                                cellFrames.removeValue(forKey: idx)
+                                                if !isDraggingPages {
+                                                    cellFrames.removeValue(forKey: idx)
+                                                }
                                             }
                                             .gesture(sidebarCellDragOrClickGesture(doc: doc, page: page, index: idx))
                                             .contextMenu {
@@ -280,18 +319,25 @@ struct SidebarView: View {
                                 .background(EnclosingScrollViewFinder { sv in
                                     autoScroller.scrollView = sv
                                 })
-                                .padding(.vertical, 6)
+                                .padding(.top, topContentInset + 6)
+                                .padding(.bottom, 6)
                             }
                             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
                                 handleExternalPDFDrop(providers)
                             }
                             .onAppear {
-                                if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex) }
+                                if state.currentPageIndex > 0 { proxy.scrollTo(state.currentPageIndex, anchor: .center) }
                             }
                             .onChange(of: state.currentPageIndex) { _, newIdx in
                                 state.syncSidebarSelectionToCurrentPage()
-                                if !isDraggingPages && !visibleThumbnailIndices.contains(newIdx) {
-                                    proxy.scrollTo(newIdx)
+                                guard !isDraggingPages else { return }
+                                if suppressAutoScrollForIndex == newIdx {
+                                    suppressAutoScrollForIndex = nil
+                                    return
+                                }
+                                suppressAutoScrollForIndex = nil
+                                withAnimation(.easeOut(duration: 0.20)) {
+                                    proxy.scrollTo(newIdx, anchor: .center)
                                 }
                             }
                             .onChange(of: state.pageMutationToken) { _, _ in
@@ -300,14 +346,25 @@ struct SidebarView: View {
                             }
                         }
 
+                        // Subtle Preview-style opened-gap landing outline while dragging
                         if isDraggingPages,
-                           let target = verticalDropTarget,
-                           PDFPageOperations.moveChangesOrder(
+                           let slot = activeDropSlot,
+                           let gapRect = PageDragReflow.landingGapRect(
                                pageCount: doc.pageCount,
-                               selectedIndices: draggedIndices,
-                               to: target.slot
+                               moving: draggedIndices,
+                               to: slot,
+                               baseFrames: currentBase
                            ) {
-                            HorizontalInsertionBar(y: target.indicatorY, width: viewportSize.width)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(VellumPalette.accentColor.opacity(0.08))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(VellumPalette.accentColor.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                                )
+                                .frame(width: max(40, gapRect.width - 24), height: max(40, gapRect.height - 20))
+                                .position(x: gapRect.midX, y: gapRect.midY)
+                                .animation(.spring(response: 0.25, dampingFraction: 0.85), value: slot)
+                                .allowsHitTesting(false)
                                 .zIndex(10)
                         }
 
@@ -358,13 +415,16 @@ struct SidebarView: View {
                         .buttonStyle(.plain)
                     }
                     .listStyle(.sidebar)
+                    .padding(.top, topContentInset)
                 }
 
             case .annotations:
                 annotationsTab
+                    .padding(.top, topContentInset)
 
             case .bookmarks:
                 bookmarksTab
+                    .padding(.top, topContentInset)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -524,8 +584,8 @@ struct SidebarView: View {
         }
     }
 
-    /// Unified pointer gesture matching PDF Expert: click selects/jumps immediately, drag (>= 6pt) lifts
-    /// page(s) into a floating deck with live insertion guide and smooth edge auto-scroll.
+    /// Unified pointer gesture matching Apple Preview: click selects/jumps immediately; drag (>= 6pt) lifts
+    /// page(s) into a floating deck while neighboring pages smoothly slide out of the way in real time.
     private func sidebarCellDragOrClickGesture(doc: PDFDocument, page: PDFPage, index: Int) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named(dragCoordSpace))
             .onChanged { value in
@@ -551,11 +611,17 @@ struct SidebarView: View {
                         rotation: page.rotation,
                         pixelWidth: 136
                     ) ?? page.thumbnail(of: CGSize(width: previewW * 2, height: previewH * 2), for: .cropBox)
+                    dragBaseFrames = cellFrames
+                    dragBaseScrollY = autoScroller.scrollView?.contentView.bounds.origin.y ?? 0
+                    dragScrollDeltaY = 0
                     draggedIndices = moving
+                    activeDropSlot = index
                 }
                 dragLocation = value.location
                 updateVerticalDropTarget(doc: doc, at: value.location)
                 autoScroller.update(pointerY: value.location.y, viewportHeight: viewportSize.height) {
+                    let curY = autoScroller.scrollView?.contentView.bounds.origin.y ?? dragBaseScrollY
+                    dragScrollDeltaY = curY - dragBaseScrollY
                     updateVerticalDropTarget(doc: doc, at: dragLocation)
                 }
             }
@@ -563,11 +629,15 @@ struct SidebarView: View {
                 autoScroller.stop()
                 if !draggedIndices.isEmpty {
                     let moving = draggedIndices
-                    let slot = PageDragHitTest.verticalSlot(at: value.location, frames: cellFrames, pageCount: doc.pageCount)?.slot
-                        ?? verticalDropTarget?.slot
-                    cancelActiveDrag()
-                    if let slot, PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: moving, to: slot) {
-                        state.movePages(indices: moving, to: slot)
+                    let slot = PageDragHitTest.verticalSlot(at: value.location, frames: shiftedBaseFrames, pageCount: doc.pageCount)?.slot
+                        ?? activeDropSlot
+                    var noAnim = Transaction()
+                    noAnim.disablesAnimations = true
+                    withTransaction(noAnim) {
+                        cancelActiveDrag()
+                        if let slot, PDFPageOperations.moveChangesOrder(pageCount: doc.pageCount, selectedIndices: moving, to: slot) {
+                            state.movePages(indices: moving, to: slot)
+                        }
                     }
                 } else {
                     handleThumbnailClick(index)
@@ -576,13 +646,19 @@ struct SidebarView: View {
     }
 
     private func updateVerticalDropTarget(doc: PDFDocument, at point: CGPoint) {
-        verticalDropTarget = PageDragHitTest.verticalSlot(at: point, frames: cellFrames, pageCount: doc.pageCount)
+        if let target = PageDragHitTest.verticalSlot(at: point, frames: shiftedBaseFrames, pageCount: doc.pageCount) {
+            if activeDropSlot != target.slot {
+                activeDropSlot = target.slot
+            }
+        }
     }
 
     private func cancelActiveDrag() {
         autoScroller.stop()
         draggedIndices = []
-        verticalDropTarget = nil
+        dragBaseFrames = [:]
+        dragScrollDeltaY = 0
+        activeDropSlot = nil
         dragPreviewImage = nil
     }
 
@@ -603,6 +679,7 @@ struct SidebarView: View {
     private func handleThumbnailClick(_ idx: Int) {
         let flags = NSEvent.modifierFlags.intersection([.command, .shift])
         if flags.isEmpty {
+            suppressAutoScrollForIndex = idx
             state.selectThumbnail(index: idx, commandPressed: false, shiftPressed: false)
             state.jumpToPage(idx + 1)
         } else {
