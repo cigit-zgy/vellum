@@ -234,12 +234,13 @@ public final class WorkspaceController: ObservableObject {
     public func swapSplitPanes() {
         guard let right = splitState else { return }
         let left = primaryState
-        // Preserve both panes' viewports across the swap.
+        // Preserve both panes' viewports across the swap and keep focus on the same PDF.
         if let leftSnap = left.captureViewportSnapshot() { left.pendingRestorePosition = leftSnap }
         if let rightSnap = right.captureViewportSnapshot() { right.pendingRestorePosition = rightSnap }
         primaryState = right
         observePrimaryState()
         splitState = left
+        activePane = (activePane == .left) ? .right : .left
     }
 
     /// Merges another open tab's live `ReaderState` directly into Split View without reloading the PDF,

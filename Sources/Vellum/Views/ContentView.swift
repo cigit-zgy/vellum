@@ -160,6 +160,31 @@ final class TabSplitDragController: ObservableObject {
     }
 }
 
+/// Classic horizontal trombone paperclip vector shape that spans across the seam of two paired
+/// split-view tabs so they read as physically stitched/clamped together.
+struct HorizontalPaperclipShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Designed on a 24x10 canonical grid and scaled cleanly to `rect`.
+        let sx = rect.width / 24.0
+        let sy = rect.height / 10.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+        var p = Path()
+        // Outer top bar -> right U-turn (clamps Right Tab) -> outer bottom bar
+        // -> left U-turn (clamps Left Tab) -> inner top bar -> inner right U-turn -> inner bottom tail
+        p.move(to: pt(6.5, 1.0))
+        p.addLine(to: pt(19.0, 1.0))
+        p.addCurve(to: pt(19.0, 9.0), control1: pt(24.3, 1.0), control2: pt(24.3, 9.0))
+        p.addLine(to: pt(4.2, 9.0))
+        p.addCurve(to: pt(4.2, 3.0), control1: pt(0.2, 9.0), control2: pt(0.2, 3.0))
+        p.addLine(to: pt(17.8, 3.0))
+        p.addCurve(to: pt(17.8, 7.0), control1: pt(20.6, 3.0), control2: pt(20.6, 7.0))
+        p.addLine(to: pt(7.8, 7.0))
+        return p
+    }
+}
+
 /// Full-window translucent Liquid Glass drop preview shown when a tab is dragged downward
 /// into the left or right half of the reading area to compare two open PDFs side-by-side.
 struct TabSplitDropOverlay: View {
@@ -229,10 +254,13 @@ struct TabSplitDropOverlay: View {
                     .animation(.spring(response: 0.24, dampingFraction: 0.84), value: splitDrag.targetSide)
 
                 // Lifted floating tab pill tracking the cursor outside the 38pt clipped tab bar.
-                HStack(spacing: 6) {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 11, weight: .semibold))
-                        .rotationEffect(.degrees(-45))
+                HStack(spacing: 7) {
+                    HorizontalPaperclipShape()
+                        .stroke(
+                            VellumPalette.onAccentColor,
+                            style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+                        )
+                        .frame(width: 18, height: 8)
                     Text(splitDrag.draggedTitle)
                         .font(.system(size: NSFont.systemFontSize(for: .regular), weight: .medium))
                         .lineLimit(1)
@@ -274,10 +302,16 @@ struct ReaderTopBar: View {
     @State private var settlingOffsetX: CGFloat = 0
     @State private var settleGeneration: Int = 0
 
+    // Live-reflow intra-pair Left <-> Right swap state for paired Split View tabs
+    @State private var pairSwapTabID: UUID? = nil
+    @State private var pairSwapSourcePane: WorkspacePane? = nil
+    @State private var pairSwapTranslationX: CGFloat = 0
+    @State private var pairSwapWillSwap: Bool = false
+
     private let tabStripCoordSpace = "vellumTabStripSpace"
 
     private var focusedState: ReaderState { workspace.focusedState }
-    private var isDraggingTabs: Bool { draggedTabID != nil }
+    private var isDraggingTabs: Bool { draggedTabID != nil || pairSwapTabID != nil }
 
     /// Chrome only: the sidebar and the reader column draw their own translucent material underneath,
     /// so the strip is transparent wherever Preview's title bar is.
@@ -350,8 +384,11 @@ struct ReaderTopBar: View {
                                     tab: tab,
                                     tabs: tabs,
                                     dragCoordSpace: ReaderWindowCoords.space,
-                                    onDragChanged: { value in
-                                        handleTabDragChanged(index: idx, tab: tab, value: value)
+                                    pairSwapSourcePane: pairSwapTabID == tab.tabID ? pairSwapSourcePane : nil,
+                                    pairSwapTranslationX: pairSwapTabID == tab.tabID ? pairSwapTranslationX : 0,
+                                    pairSwapWillSwap: pairSwapTabID == tab.tabID ? pairSwapWillSwap : false,
+                                    onDragChanged: { target, value in
+                                        handleTabDragChanged(index: idx, tab: tab, target: target, value: value)
                                     },
                                     onDragEnded: { target, value in
                                         handleTabDragEnded(index: idx, tab: tab, target: target, value: value)
@@ -401,6 +438,9 @@ struct ReaderTopBar: View {
                     if let dragging = draggedTabID, !ids.contains(dragging) {
                         cancelTabDrag()
                     }
+                    if let swapping = pairSwapTabID, !ids.contains(swapping) {
+                        cancelTabDrag()
+                    }
                 }
                 .layoutPriority(1)
             }
@@ -430,10 +470,63 @@ struct ReaderTopBar: View {
         return partner
     }
 
-    private func handleTabDragChanged(index: Int, tab: WorkspaceController, value: DragGesture.Value) {
+    private func handleTabDragChanged(index: Int, tab: WorkspaceController, target: ReaderTabTapTarget, value: DragGesture.Value) {
         let dist = hypot(value.translation.width, value.translation.height)
-        if draggedTabID == nil {
-            guard tabs.tabs.count > 1, dist >= 6, tabFrames[index] != nil else { return }
+
+        // 1. Continue active intra-pair Left <-> Right swap drag on a paired Split View tab.
+        if pairSwapTabID == tab.tabID, let pane = pairSwapSourcePane {
+            let pairW = max(180, dragBaseFrames[index]?.width ?? tabFrames[index]?.width ?? 380)
+            let dx = value.translation.width
+            // If user pulls past the outer edge when other tabs exist, seamlessly hand off to whole-pair reorder.
+            let pulledOutward = (pane == .left && (dx < -24 || dx > pairW * 0.94))
+                || (pane == .right && (dx > 24 || dx < -pairW * 0.94))
+            if tabs.tabs.count > 1 && pulledOutward {
+                pairSwapTabID = nil
+                pairSwapSourcePane = nil
+                pairSwapTranslationX = 0
+                pairSwapWillSwap = false
+                draggedTabIndex = index
+                draggedTabID = tab.tabID
+                activeDropSlot = index
+            } else {
+                pairSwapTranslationX = dx
+                let nextSwap: Bool
+                if pane == .left {
+                    nextSwap = pairSwapWillSwap ? (dx > pairW * 0.17) : (dx > pairW * 0.23)
+                } else {
+                    nextSwap = pairSwapWillSwap ? (dx < -pairW * 0.17) : (dx < -pairW * 0.23)
+                }
+                if pairSwapWillSwap != nextSwap {
+                    pairSwapWillSwap = nextSwap
+                }
+                return
+            }
+        }
+
+        // 2. Decide drag mode once movement passes 6pt dead zone.
+        if draggedTabID == nil && pairSwapTabID == nil {
+            guard dist >= 6 else { return }
+
+            // Dragging either half of a paired Split View tab inward (or when it's the only tab)
+            // swaps Left <-> Right with thumbnail-style live reflow!
+            if tab.hasDistinctComparison, case let .pane(pane) = target {
+                let movingInward = (pane == .left && value.translation.width > 0)
+                    || (pane == .right && value.translation.width < 0)
+                if tabs.tabs.count == 1 || movingInward {
+                    settleGeneration += 1
+                    settlingTabID = nil
+                    settlingOffsetX = 0
+                    dragBaseFrames = tabFrames
+                    pairSwapTabID = tab.tabID
+                    pairSwapSourcePane = pane
+                    pairSwapTranslationX = value.translation.width
+                    pairSwapWillSwap = false
+                    WindowRouter.shared.draggingTabID = tab.tabID
+                    return
+                }
+            }
+
+            guard tabs.tabs.count > 1, tabFrames[index] != nil else { return }
             settleGeneration += 1
             settlingTabID = nil
             settlingOffsetX = 0
@@ -485,6 +578,28 @@ struct ReaderTopBar: View {
     }
 
     private func handleTabDragEnded(index: Int, tab: WorkspaceController, target: ReaderTabTapTarget, value: DragGesture.Value) {
+        if pairSwapTabID == tab.tabID {
+            let shouldSwap = pairSwapWillSwap
+            if shouldSwap {
+                var noAnim = Transaction()
+                noAnim.disablesAnimations = true
+                withTransaction(noAnim) {
+                    cancelTabDrag()
+                    tab.swapSplitPanes()
+                }
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    pairSwapTranslationX = 0
+                    pairSwapWillSwap = false
+                }
+                pairSwapTabID = nil
+                pairSwapSourcePane = nil
+                dragBaseFrames = [:]
+                WindowRouter.shared.draggingTabID = nil
+            }
+            return
+        }
+
         if draggedTabID == tab.tabID, let dragIdx = draggedTabIndex {
             if splitDrag.isActive, let partner = splitPartner(for: tab) {
                 let side = splitDrag.targetSide
@@ -558,6 +673,10 @@ struct ReaderTopBar: View {
         draggedTabID = nil
         dragTranslationX = 0
         activeDropSlot = nil
+        pairSwapTabID = nil
+        pairSwapSourcePane = nil
+        pairSwapTranslationX = 0
+        pairSwapWillSwap = false
         dragBaseFrames = [:]
         WindowRouter.shared.draggingTabID = nil
     }
@@ -609,33 +728,85 @@ private enum ReaderTabTapTarget {
 }
 
 private struct ReaderTabButton: View {
+    private static let pairSpacing: CGFloat = 6
+
     @ObservedObject var tab: WorkspaceController
     @ObservedObject var tabs: ReaderWindowTabs
     let dragCoordSpace: String
-    let onDragChanged: (DragGesture.Value) -> Void
+    let pairSwapSourcePane: WorkspacePane?
+    let pairSwapTranslationX: CGFloat
+    let pairSwapWillSwap: Bool
+    let onDragChanged: (ReaderTabTapTarget, DragGesture.Value) -> Void
     let onDragEnded: (ReaderTabTapTarget, DragGesture.Value) -> Void
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredPane: WorkspacePane?
+    @State private var hoveredPaperclip: Bool = false
+    @State private var leftSegmentWidth: CGFloat = 180
+    @State private var rightSegmentWidth: CGFloat = 180
 
     private var isActive: Bool { tabs.active === tab }
     private var hasPair: Bool { tab.hasDistinctComparison }
+    private var isSwappingPair: Bool { pairSwapSourcePane != nil }
 
     var body: some View {
-        HStack(spacing: 2) {
+        let leftOffset: CGFloat = {
+            guard hasPair, let src = pairSwapSourcePane else { return 0 }
+            if src == .left {
+                return min(max(pairSwapTranslationX, -12), rightSegmentWidth + Self.pairSpacing + 12)
+            }
+            return pairSwapWillSwap ? (rightSegmentWidth + Self.pairSpacing) : 0
+        }()
+        let rightOffset: CGFloat = {
+            guard hasPair, let src = pairSwapSourcePane else { return 0 }
+            if src == .right {
+                return min(max(pairSwapTranslationX, -(leftSegmentWidth + Self.pairSpacing + 12)), 12)
+            }
+            return pairSwapWillSwap ? -(leftSegmentWidth + Self.pairSpacing) : 0
+        }()
+
+        HStack(spacing: hasPair ? Self.pairSpacing : 0) {
             tabSegment(.left, state: tab.primaryState)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { leftSegmentWidth = $0 }
+                .scaleEffect(pairSwapSourcePane == .left ? 1.03 : 1.0)
+                .shadow(
+                    color: pairSwapSourcePane == .left ? .black.opacity(0.24) : .clear,
+                    radius: pairSwapSourcePane == .left ? 8 : 0,
+                    y: pairSwapSourcePane == .left ? 3 : 0
+                )
+                .offset(x: leftOffset)
+                .zIndex(pairSwapSourcePane == .left ? 30 : 10)
+                .animation(
+                    pairSwapSourcePane == .left ? nil : (isSwappingPair ? .spring(response: 0.25, dampingFraction: 0.85) : nil),
+                    value: pairSwapWillSwap
+                )
+
             if hasPair, let right = tab.splitState {
-                Image(systemName: "paperclip")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(VellumPalette.accentColor)
-                    .rotationEffect(.degrees(-45))
-                    .frame(width: 14, height: 14)
-                    .padding(.horizontal, 2)
-                    .contentShape(Rectangle())
-                    .gesture(tabDragOrTapGesture(for: .unlinkPair))
-                    .accessibilityLabel(settings.t("已配对的分屏对比（点击拆分）", "Linked comparison (click to unlink)"))
-                    .help(settings.t("点击拆分为两个独立标签 · 拖动可一起移动", "Click to unlink into separate tabs · Drag to move pair"))
                 tabSegment(.right, state: right)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rightSegmentWidth = $0 }
+                    .scaleEffect(pairSwapSourcePane == .right ? 1.03 : 1.0)
+                    .shadow(
+                        color: pairSwapSourcePane == .right ? .black.opacity(0.24) : .clear,
+                        radius: pairSwapSourcePane == .right ? 8 : 0,
+                        y: pairSwapSourcePane == .right ? 3 : 0
+                    )
+                    .offset(x: rightOffset)
+                    .zIndex(pairSwapSourcePane == .right ? 30 : 10)
+                    .animation(
+                        pairSwapSourcePane == .right ? nil : (isSwappingPair ? .spring(response: 0.25, dampingFraction: 0.85) : nil),
+                        value: pairSwapWillSwap
+                    )
+            }
+        }
+        // Horizontal paperclip physically stitched across the inner edges of both paired pills.
+        .overlay(alignment: .leading) {
+            if hasPair {
+                let seamCenterX = leftSegmentWidth + Self.pairSpacing * 0.5
+                horizontalStitchPaperclip
+                    .offset(x: seamCenterX - 13)
+                    .opacity(isSwappingPair ? 0.30 : 1.0)
+                    .animation(.easeOut(duration: 0.14), value: isSwappingPair)
+                    .zIndex(25)
             }
         }
         .padding(2)
@@ -647,10 +818,53 @@ private struct ReaderTabButton: View {
         }
     }
 
+    /// Crisp horizontal metallic paperclip spanning across the seam between Left & Right paired tabs.
+    private var horizontalStitchPaperclip: some View {
+        ZStack {
+            if hoveredPaperclip {
+                Capsule()
+                    .fill(VellumPalette.floatingSurface(colorScheme).opacity(0.86))
+                    .frame(width: 26, height: 15)
+                    .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
+            }
+            HorizontalPaperclipShape()
+                .stroke(
+                    Color.black.opacity(colorScheme == .dark ? 0.62 : 0.40),
+                    style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+                )
+                .frame(width: 22, height: 9.5)
+                .offset(y: 0.5)
+            HorizontalPaperclipShape()
+                .stroke(
+                    hoveredPaperclip
+                        ? AnyShapeStyle(VellumPalette.accentColor)
+                        : AnyShapeStyle(
+                            LinearGradient(
+                                colors: colorScheme == .dark
+                                    ? [Color.white.opacity(0.98), Color.white.opacity(0.76)]
+                                    : [Color.white.opacity(0.98), Color(white: 0.80)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        ),
+                    style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round)
+                )
+                .frame(width: 22, height: 9.5)
+        }
+        .frame(width: 26, height: 24)
+        .scaleEffect(hoveredPaperclip ? 1.12 : 1.0)
+        .animation(.spring(response: 0.20, dampingFraction: 0.78), value: hoveredPaperclip)
+        .contentShape(Rectangle())
+        .onHover { hoveredPaperclip = $0 }
+        .gesture(tabDragOrTapGesture(for: .unlinkPair))
+        .accessibilityLabel(settings.t("已缝合的分屏对比（点击拆分）", "Stitched comparison (click to unlink)"))
+        .help(settings.t("点击拆分为两个独立标签 · 拖动任一标签跨过别针可交换左右", "Click to unlink · Drag either tab across the paperclip to swap left & right"))
+    }
+
     private func tabDragOrTapGesture(for target: ReaderTabTapTarget) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named(dragCoordSpace))
             .onChanged { value in
-                onDragChanged(value)
+                onDragChanged(target, value)
             }
             .onEnded { value in
                 onDragEnded(target, value)
@@ -666,7 +880,7 @@ private struct ReaderTabButton: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 9)
+                .padding(.leading, (hasPair && pane == .right) ? 14 : 9)
                 .frame(height: 25)
                 .contentShape(Rectangle())
                 .gesture(tabDragOrTapGesture(for: .pane(pane)))
@@ -687,6 +901,7 @@ private struct ReaderTabButton: View {
             .opacity(selected || hoveredPane == pane ? 1 : 0)
             .accessibilityLabel(settings.t("关闭标签页", "Close Tab"))
         }
+        .padding(.trailing, (hasPair && pane == .left) ? 7 : 0)
         .foregroundStyle(selected ? VellumPalette.onAccentColor : Color.primary)
         .frame(minWidth: 102, idealWidth: 200, maxWidth: 238)
         .modifier(ReaderTabPillSurface(
