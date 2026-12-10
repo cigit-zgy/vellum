@@ -6,8 +6,7 @@ import UniformTypeIdentifiers
 enum ReaderSidebarMetrics {
     static let thumbnailWidth: CGFloat = 132
     static let horizontalPadding: CGFloat = 10
-    // Reserve room for the scrollbar even when macOS displays it permanently.
-    static let minimumWidth = thumbnailWidth + 2 * horizontalPadding + 16
+    static let minimumWidth = thumbnailWidth + 2 * horizontalPadding
     static let maximumWidth: CGFloat = 300
     static let collapseWidth = minimumWidth - 38
 
@@ -179,15 +178,22 @@ private struct BookmarkRow: View {
 
 /// Native macOS translucent sidebar vibrancy backdrop matching Apple Preview's sidebar material.
 struct SidebarVibrancyBackground: NSViewRepresentable {
+    var isHidden: Bool = false
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = .sidebar
         view.blendingMode = .behindWindow
         view.state = .followsWindowActiveState
+        view.isHidden = isHidden
         return view
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.isHidden != isHidden {
+            nsView.isHidden = isHidden
+        }
+    }
 }
 
 /// 1:1 Apple Preview native translucent sidebar — no redundant in-sidebar tab bar;
@@ -195,6 +201,7 @@ struct SidebarVibrancyBackground: NSViewRepresentable {
 struct SidebarView: View {
     @ObservedObject var state: ReaderState
     var topContentInset: CGFloat = 0
+    var isActiveTab: Bool = true
     @ObservedObject private var settings = AppSettings.shared
     @State private var visibleThumbnailIndices: Set<Int> = []
 
@@ -345,6 +352,7 @@ struct SidebarView: View {
                                 .padding(.top, topContentInset + 6)
                                 .padding(.bottom, 6)
                             }
+                            .scrollIndicators(.hidden)
                             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
                                 handleExternalPDFDrop(providers)
                             }
@@ -451,7 +459,7 @@ struct SidebarView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(SidebarVibrancyBackground().ignoresSafeArea())
+        .background(SidebarVibrancyBackground(isHidden: !isActiveTab).ignoresSafeArea())
     }
 
     // MARK: Bookmarks

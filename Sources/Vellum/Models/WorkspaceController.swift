@@ -15,7 +15,10 @@ public enum WorkspacePane: Equatable {
 /// - Pane changes forwarded to the window chrome and commands.
 @MainActor
 public final class WorkspaceController: ObservableObject {
+    private static var nextMountOrder: Int = 0
     let tabID = UUID()
+    /// Stable monotonic mount order so reordering tabs never churns the window ZStack hierarchy.
+    let mountOrder: Int
     @Published public private(set) var primaryState = ReaderState()
     @Published public private(set) var splitState: ReaderState? {
         didSet { observeSplitState() }
@@ -35,6 +38,8 @@ public final class WorkspaceController: ObservableObject {
     private var splitObserver: AnyCancellable?
 
     public init() {
+        Self.nextMountOrder += 1
+        self.mountOrder = Self.nextMountOrder
         observePrimaryState()
     }
 

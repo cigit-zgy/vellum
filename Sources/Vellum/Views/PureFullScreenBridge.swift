@@ -50,6 +50,7 @@ struct PureFullScreenBridge: NSViewRepresentable {
         nonisolated(unsafe) private weak var originalDelegate: (any NSWindowDelegate)?
         private var chromeRefreshScheduled = false
         private var isClosing = false
+        private var lastActiveTabID: UUID?
         private var appliedPureFullScreen: Bool = false
         private var savedTitleVisibility: NSWindow.TitleVisibility = .visible
         private var savedTitlebarTransparent: Bool = false
@@ -212,6 +213,12 @@ struct PureFullScreenBridge: NSViewRepresentable {
                 // Keep traffic lights synced smoothly with auto-hiding top chrome on downward scroll.
                 setStandardButtonsHidden(false, on: window)
                 setStandardButtonsAlpha(workspace.isTopChromeHidden ? 0.0 : 1.0, animated: true, on: window)
+            }
+            if lastActiveTabID != workspace.tabID {
+                lastActiveTabID = workspace.tabID
+                if !workspace.focusedState.showSearchBar, let pdfView = workspace.focusedState.pdfView {
+                    window.makeFirstResponder(pdfView)
+                }
             }
         }
 

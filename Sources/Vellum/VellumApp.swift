@@ -59,11 +59,20 @@ private struct ReaderWindowBody: View {
     let requestID: UUID?
 
     var body: some View {
+        // Keep every tab in this window persistently mounted in stable creation order so switching
+        // tabs never tears down or re-restores PDFView (100% stationary, zero jump / zero flicker).
         // Unified full-width Liquid Glass top bar floats above both columns and smoothly glides away
         // when scrolling downward through a PDF (zero PDFView/Sidebar relayout jitter).
+        let mountedTabs = tabs.tabs.sorted { $0.mountOrder < $1.mountOrder }
         ZStack(alignment: .top) {
-            ContentView(workspace: workspace)
-                .id(workspace.tabID)
+            ForEach(mountedTabs, id: \.tabID) { tab in
+                let isActiveTab = (tab === tabs.active)
+                ContentView(workspace: tab, isActiveTab: isActiveTab)
+                    .opacity(isActiveTab ? 1 : 0)
+                    .allowsHitTesting(isActiveTab)
+                    .accessibilityHidden(!isActiveTab)
+                    .zIndex(isActiveTab ? 1 : 0)
+            }
             if !workspace.isPureFullScreen {
                 ZStack {
                     VellumTopBarSurface()

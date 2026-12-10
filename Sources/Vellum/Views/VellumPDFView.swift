@@ -407,6 +407,7 @@ public struct VellumPDFView: NSViewRepresentable {
     @ObservedObject public var state: ReaderState
     public let isPureFullScreen: Bool
     public var topContentInset: CGFloat = 0
+    public var isActiveTab: Bool = true
     public var onActivate: (() -> Void)?
     public var onScrollChromeHiddenChanged: ((Bool) -> Void)?
     @ObservedObject private var settings = AppSettings.shared
@@ -416,12 +417,14 @@ public struct VellumPDFView: NSViewRepresentable {
         state: ReaderState,
         isPureFullScreen: Bool = false,
         topContentInset: CGFloat = 0,
+        isActiveTab: Bool = true,
         onActivate: (() -> Void)? = nil,
         onScrollChromeHiddenChanged: ((Bool) -> Void)? = nil
     ) {
         self.state = state
         self.isPureFullScreen = isPureFullScreen
         self.topContentInset = topContentInset
+        self.isActiveTab = isActiveTab
         self.onActivate = onActivate
         self.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
     }
@@ -444,7 +447,9 @@ public struct VellumPDFView: NSViewRepresentable {
         view.layerUsesCoreImageFilters = true
 
         bindCallbacks(on: view, coordinator: context.coordinator)
+        context.coordinator.isActiveTab = isActiveTab
         context.coordinator.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
+        view.isHidden = !isActiveTab
         state.pdfView = view
         context.coordinator.attach(to: view)
         applyScrollInsets(to: view, top: topContentInset)
@@ -469,7 +474,11 @@ public struct VellumPDFView: NSViewRepresentable {
             state.pdfView = view
         }
         view.onActivate = onActivate
+        context.coordinator.isActiveTab = isActiveTab
         context.coordinator.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
+        if view.isHidden != !isActiveTab {
+            view.isHidden = !isActiveTab
+        }
         applyScrollInsets(to: view, top: topContentInset)
 
         if view.isAreaSelectionMode != state.isAreaSelectionMode {
@@ -677,7 +686,7 @@ public struct VellumPDFView: NSViewRepresentable {
             isDark: isDarkChrome
         )
         // Live visual feedback when user tweaks Liquid Glass controls in Preferences.
-        if hadPreviousStyle, view.document != nil {
+        if hadPreviousStyle, isActiveTab, view.document != nil {
             view.updateScrollHUDImmediate()
         }
     }
@@ -748,6 +757,7 @@ public struct VellumPDFView: NSViewRepresentable {
     @MainActor
     public final class Coordinator: NSObject {
         var state: ReaderState
+        var isActiveTab: Bool = true
         var onScrollChromeHiddenChanged: ((Bool) -> Void)?
         private weak var pdfView: InteractivePDFView?
         nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
@@ -825,7 +835,7 @@ public struct VellumPDFView: NSViewRepresentable {
             })
             tokens.append(center.addObserver(forName: .PDFViewPageChanged, object: view, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.isRestoring else { return }
+                    guard let self, self.isActiveTab, !self.isRestoring else { return }
                     self.pdfView?.updateScrollHUDImmediate()
                     self.syncCurrentPageImmediate()
                     self.scheduleSettledStateSync()
@@ -835,7 +845,7 @@ public struct VellumPDFView: NSViewRepresentable {
                 scrollView.contentView.postsBoundsChangedNotifications = true
                 tokens.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self else { return }
+                        guard let self, self.isActiveTab else { return }
                         // If user scrolls manually during restore window, yield to user immediately
                         if let event = NSApp.currentEvent, event.type == .scrollWheel || event.type == .leftMouseDragged {
                             if self.isRestoring {

@@ -4,11 +4,12 @@ import UniformTypeIdentifiers
 
 public struct ContentView: View {
     @ObservedObject public var workspace: WorkspaceController
-    @State private var sidebarDragWidth: CGFloat?
+    public var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(workspace: WorkspaceController) {
+    public init(workspace: WorkspaceController, isActiveTab: Bool = true) {
         self.workspace = workspace
+        self.isActiveTab = isActiveTab
     }
 
     private var focusedState: ReaderState {
@@ -18,44 +19,19 @@ public struct ContentView: View {
     public var body: some View {
         GeometryReader { geometry in
             let readerMinimum: CGFloat = workspace.isSplitViewActive ? 560 : 480
-            let availableWidth = geometry.size.width - readerMinimum - 5
+            let availableWidth = geometry.size.width - readerMinimum
             // Both sidebar and reader stay full-height (zero NSView relayout jitter when the top bar
             // glides away on downward scroll); their scroll views reserve `chromeHeight` at the top so
             // page 1 & thumbnail 1 start cleanly beneath the unified Liquid Glass top bar.
             let chromeHeight = workspace.isPureFullScreen ? 0 : ReaderTopBar.height
             HStack(spacing: 0) {
                 if workspace.showSidebar && !workspace.isPureFullScreen {
-                    SidebarView(state: focusedState, topContentInset: chromeHeight)
+                    SidebarView(state: focusedState, topContentInset: chromeHeight, isActiveTab: isActiveTab)
                         .id(focusedState.windowID)
                         .frame(width: ReaderSidebarMetrics.width(
-                            for: sidebarDragWidth ?? workspace.sidebarWidth,
-                            availableWidth: availableWidth
-                        ))
-                    SidebarResizeDivider { delta, ended in
-                        let initialWidth = ReaderSidebarMetrics.width(
                             for: workspace.sidebarWidth,
                             availableWidth: availableWidth
-                        )
-                        let requestedWidth = initialWidth + delta
-                        if ended {
-                            sidebarDragWidth = nil
-                            if requestedWidth <= ReaderSidebarMetrics.collapseWidth {
-                                workspace.sidebarWidth = ReaderSidebarMetrics.minimumWidth
-                                workspace.setSidebarMode(visible: false)
-                            } else {
-                                workspace.sidebarWidth = ReaderSidebarMetrics.width(
-                                    for: requestedWidth,
-                                    availableWidth: availableWidth
-                                )
-                            }
-                        } else {
-                            sidebarDragWidth = requestedWidth
-                        }
-                    }
-                    // No separator line: as in Preview, the sidebar material meets the canvas directly.
-                    .frame(width: 5)
-                    .frame(maxHeight: .infinity)
-                    .background(VellumPalette.canvasBackground(colorScheme))
+                        ))
                 }
 
                 readerBody(chromeHeight: chromeHeight)
@@ -78,6 +54,7 @@ public struct ContentView: View {
                             isPureFullScreen: workspace.isPureFullScreen,
                             topChromeHeight: chromeHeight,
                             isTopChromeVisible: chromeVisible,
+                            isActiveTab: isActiveTab,
                             isFocusedPane: workspace.activePane == .left,
                             onActivatePane: { workspace.activePane = .left },
                             onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
@@ -97,6 +74,7 @@ public struct ContentView: View {
                             isPureFullScreen: workspace.isPureFullScreen,
                             topChromeHeight: chromeHeight,
                             isTopChromeVisible: chromeVisible,
+                            isActiveTab: isActiveTab,
                             isFocusedPane: workspace.activePane == .right,
                             onActivatePane: { workspace.activePane = .right },
                             onOpenFilePanel: { workspace.promptOpenFileInSplitView() },
@@ -117,6 +95,7 @@ public struct ContentView: View {
                         isPureFullScreen: workspace.isPureFullScreen,
                         topChromeHeight: chromeHeight,
                         isTopChromeVisible: chromeVisible,
+                        isActiveTab: isActiveTab,
                         isFocusedPane: true,
                         onActivatePane: { workspace.activePane = .left },
                         onOpenFilePanel: { WindowRouter.shared.promptOpenFiles() },
@@ -151,16 +130,42 @@ public struct ContentView: View {
 struct ReaderTopBar: View {
     /// Height of the tab strip; `ContentView` reserves the same room above the reader.
     static let height: CGFloat = 38
+    private static let tabSpacing: CGFloat = 5
 
     @ObservedObject var tabs: ReaderWindowTabs
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject private var settings = AppSettings.shared
 
+    // Live-reflow horizontal tab drag state (mirrors SidebarView thumbnail drag-reorder)
+    @State private var tabFrames: [Int: CGRect] = [:]
+    @State private var dragBaseFrames: [Int: CGRect] = [:]
+    @State private var draggedTabIndex: Int? = nil
+    @State private var draggedTabID: UUID? = nil
+    @State private var dragTranslationX: CGFloat = 0
+    @State private var activeDropSlot: Int? = nil
+    @State private var settlingTabID: UUID? = nil
+    @State private var settlingOffsetX: CGFloat = 0
+    @State private var settleGeneration: Int = 0
+
+    private let tabStripCoordSpace = "vellumTabStripSpace"
+
     private var focusedState: ReaderState { workspace.focusedState }
+    private var isDraggingTabs: Bool { draggedTabID != nil }
 
     /// Chrome only: the sidebar and the reader column draw their own translucent material underneath,
     /// so the strip is transparent wherever Preview's title bar is.
     var body: some View {
+        let liveOffsets: [Int: CGFloat] = {
+            guard let dragIdx = draggedTabIndex, let slot = activeDropSlot else { return [:] }
+            return TabDragReflow.liveOffsets(
+                count: tabs.tabs.count,
+                movingIndex: dragIdx,
+                to: slot,
+                baseFrames: dragBaseFrames,
+                spacing: Self.tabSpacing
+            )
+        }()
+
         HStack(spacing: 6) {
             WindowDragHandle()
                 .frame(width: 74)
@@ -174,34 +179,186 @@ struct ReaderTopBar: View {
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
-                    HStack(spacing: 5) {
-                        ForEach(tabs.tabs, id: \.tabID) { tab in
-                            ReaderTabButton(tab: tab, tabs: tabs)
-                                .id(tab.tabID)
+                    ZStack(alignment: .leading) {
+                        // Subtle opened-gap landing outline matching SidebarView thumbnail drag
+                        if let dragIdx = draggedTabIndex,
+                           let slot = activeDropSlot,
+                           let gapRect = TabDragReflow.landingGapRect(
+                               count: tabs.tabs.count,
+                               movingIndex: dragIdx,
+                               to: slot,
+                               baseFrames: dragBaseFrames,
+                               spacing: Self.tabSpacing
+                           ) {
+                            Capsule()
+                                .fill(VellumPalette.accentColor.opacity(0.09))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            VellumPalette.accentColor.opacity(0.45),
+                                            style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
+                                        )
+                                )
+                                .frame(width: max(40, gapRect.width - 4), height: max(20, gapRect.height - 4))
+                                .offset(x: gapRect.minX + 2)
+                                .animation(.spring(response: 0.25, dampingFraction: 0.85), value: slot)
+                                .allowsHitTesting(false)
+                                .zIndex(5)
                         }
+
+                        HStack(spacing: Self.tabSpacing) {
+                            ForEach(Array(tabs.tabs.enumerated()), id: \.element.tabID) { idx, tab in
+                                let isBeingDragged = (draggedTabID == tab.tabID)
+                                let isSettling = (settlingTabID == tab.tabID)
+                                let xOffset: CGFloat = {
+                                    if isBeingDragged { return dragTranslationX }
+                                    if isSettling { return settlingOffsetX }
+                                    return liveOffsets[idx] ?? 0
+                                }()
+
+                                ReaderTabButton(
+                                    tab: tab,
+                                    tabs: tabs,
+                                    dragCoordSpace: tabStripCoordSpace,
+                                    onDragChanged: { value in
+                                        handleTabDragChanged(index: idx, tab: tab, value: value)
+                                    },
+                                    onDragEnded: { pane, value in
+                                        handleTabDragEnded(index: idx, tab: tab, pane: pane, value: value)
+                                    }
+                                )
+                                .id(tab.tabID)
+                                // Measure un-offset, un-scaled resting layout frame before lift/offset modifiers.
+                                .onGeometryChange(for: CGRect.self) { geometry in
+                                    geometry.frame(in: .named(tabStripCoordSpace))
+                                } action: { frame in
+                                    if !isDraggingTabs {
+                                        tabFrames[idx] = frame
+                                    }
+                                }
+                                .scaleEffect(isBeingDragged ? 1.03 : 1.0)
+                                .shadow(
+                                    color: isBeingDragged ? .black.opacity(0.24) : .clear,
+                                    radius: isBeingDragged ? 10 : 0,
+                                    y: isBeingDragged ? 4 : 0
+                                )
+                                .offset(x: xOffset)
+                                .zIndex(isBeingDragged ? 30 : (isSettling ? 20 : 10))
+                                .animation(
+                                    isBeingDragged ? nil : (isDraggingTabs ? .spring(response: 0.25, dampingFraction: 0.85) : nil),
+                                    value: activeDropSlot
+                                )
+                                .animation(.spring(response: 0.22, dampingFraction: 0.84), value: isBeingDragged)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 3)
+                    .coordinateSpace(name: tabStripCoordSpace)
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: tabs.active.tabID) { _, id in
                     proxy.scrollTo(id, anchor: .trailing)
                 }
+                .onChange(of: tabs.tabs.map(\.tabID)) { _, ids in
+                    tabFrames = tabFrames.filter { $0.key < ids.count }
+                    if let dragging = draggedTabID, !ids.contains(dragging) {
+                        cancelTabDrag()
+                    }
+                }
                 .layoutPriority(1)
             }
 
-            // Empty strip after the last tab: dropping here moves the tab to the end.
             WindowDragHandle()
                 .frame(width: 18)
-                .onDrop(of: [ReaderTabDrag.contentType], isTargeted: nil) { providers in
-                    guard let provider = providers.first else { return false }
-                    let count = tabs.tabs.count
-                    Task { @MainActor in
-                        await ReaderTabDrag.move(provider, toSlot: count, in: tabs)
-                    }
-                    return true
-                }
         }
         .frame(height: Self.height)
+    }
+
+    private func handleTabDragChanged(index: Int, tab: WorkspaceController, value: DragGesture.Value) {
+        let dist = hypot(value.translation.width, value.translation.height)
+        if draggedTabID == nil {
+            guard tabs.tabs.count > 1, dist >= 6, tabFrames[index] != nil else { return }
+            settleGeneration += 1
+            settlingTabID = nil
+            settlingOffsetX = 0
+            dragBaseFrames = tabFrames
+            draggedTabIndex = index
+            draggedTabID = tab.tabID
+            activeDropSlot = index
+            WindowRouter.shared.draggingTabID = tab.tabID
+        }
+        guard draggedTabID == tab.tabID, let dragIdx = draggedTabIndex, let baseRect = dragBaseFrames[dragIdx] else { return }
+        let minAllowed = -baseRect.minX
+        let maxRight = (dragBaseFrames.values.map(\.maxX).max() ?? baseRect.maxX) + 12
+        let maxAllowed = max(0, maxRight - baseRect.maxX)
+        dragTranslationX = min(max(value.translation.width, minAllowed), maxAllowed)
+        if let slot = TabDragReflow.horizontalSlot(
+            atX: value.location.x,
+            frames: dragBaseFrames,
+            count: tabs.tabs.count
+        ), activeDropSlot != slot {
+            activeDropSlot = slot
+        }
+    }
+
+    private func handleTabDragEnded(index: Int, tab: WorkspaceController, pane: WorkspacePane, value: DragGesture.Value) {
+        if draggedTabID == tab.tabID, let dragIdx = draggedTabIndex {
+            let slot = TabDragReflow.horizontalSlot(
+                atX: value.location.x,
+                frames: dragBaseFrames,
+                count: tabs.tabs.count
+            ) ?? activeDropSlot ?? dragIdx
+            let baseRect = dragBaseFrames[dragIdx]
+            let landingRect = TabDragReflow.landingGapRect(
+                count: tabs.tabs.count,
+                movingIndex: dragIdx,
+                to: slot,
+                baseFrames: dragBaseFrames,
+                spacing: Self.tabSpacing
+            )
+            let currentVisualMinX = (baseRect?.minX ?? 0) + dragTranslationX
+            let targetMinX = landingRect?.minX ?? (baseRect?.minX ?? 0)
+            let residualX = currentVisualMinX - targetMinX
+
+            var noAnim = Transaction()
+            noAnim.disablesAnimations = true
+            withTransaction(noAnim) {
+                tabs.move(tab, toSlot: slot)
+                cancelTabDrag()
+                if abs(residualX) > 0.5 {
+                    settlingTabID = tab.tabID
+                    settlingOffsetX = residualX
+                }
+            }
+
+            if abs(residualX) > 0.5 {
+                settleGeneration += 1
+                let gen = settleGeneration
+                DispatchQueue.main.async {
+                    guard settleGeneration == gen else { return }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        settlingOffsetX = 0
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                    guard settleGeneration == gen else { return }
+                    settlingTabID = nil
+                    settlingOffsetX = 0
+                }
+            }
+        } else {
+            tabs.select(tab)
+            if tab.hasDistinctComparison { tab.activePane = pane }
+        }
+    }
+
+    private func cancelTabDrag() {
+        draggedTabIndex = nil
+        draggedTabID = nil
+        dragTranslationX = 0
+        activeDropSlot = nil
+        dragBaseFrames = [:]
+        WindowRouter.shared.draggingTabID = nil
     }
 
     private var sidebarMenu: some View {
@@ -245,49 +402,15 @@ struct ReaderTopBar: View {
     }
 }
 
-/// Tab-bar drag payload: the tab id under an app-private type, so it can only be dropped on Vellum's own tabs.
-enum ReaderTabDrag {
-    static let contentType = UTType(exportedAs: "local.vellum.reader-tab")
-
-    /// Provider handed to the drag session when the drag starts.
-    static func provider(for id: UUID) -> NSItemProvider {
-        let provider = NSItemProvider()
-        let data = Data(id.uuidString.utf8)
-        provider.registerDataRepresentation(forTypeIdentifier: contentType.identifier, visibility: .all) { completion in
-            completion(data, nil)
-            return nil
-        }
-        return provider
-    }
-
-    @MainActor
-    static func id(from provider: NSItemProvider) async -> UUID? {
-        let data: Data? = await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: contentType.identifier) { data, _ in
-                continuation.resume(returning: data)
-            }
-        }
-        guard let data else { return nil }
-        return UUID(uuidString: String(decoding: data, as: UTF8.self))
-    }
-
-    /// Moves the dragged tab into insertion slot `slot` (`0...count`) of `tabs` once its id has loaded.
-    @MainActor
-    static func move(_ provider: NSItemProvider, toSlot slot: Int, in tabs: ReaderWindowTabs) async {
-        guard let id = await id(from: provider) else { return }
-        WindowRouter.shared.moveTab(id: id, to: tabs, slot: slot)
-        WindowRouter.shared.draggingTabID = nil
-    }
-}
-
 private struct ReaderTabButton: View {
     @ObservedObject var tab: WorkspaceController
     @ObservedObject var tabs: ReaderWindowTabs
+    let dragCoordSpace: String
+    let onDragChanged: (DragGesture.Value) -> Void
+    let onDragEnded: (WorkspacePane, DragGesture.Value) -> Void
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
-    @State private var dropSide: DropInsertSide?
     @State private var hoveredPane: WorkspacePane?
-    @State private var width: CGFloat = 0
 
     private var isActive: Bool { tabs.active === tab }
     private var hasPair: Bool { tab.hasDistinctComparison }
@@ -302,6 +425,8 @@ private struct ReaderTabButton: View {
                     .rotationEffect(.degrees(-45))
                     .frame(width: 14, height: 14)
                     .padding(.horizontal, 2)
+                    .contentShape(Rectangle())
+                    .gesture(tabDragOrTapGesture(for: tab.activePane))
                     .accessibilityLabel(settings.t("已配对的分屏对比", "Linked comparison"))
                     .help(settings.t("拖动任一标签可一起移动", "Drag either tab to move the pair"))
                 tabSegment(.right, state: right)
@@ -314,51 +439,34 @@ private struct ReaderTabButton: View {
                     .fill(VellumPalette.selectionFill(colorScheme).opacity(settings.enableLiquidGlass ? 0.45 : 1.0))
             }
         }
-        // Insertion marker in the gap before / after this tab.
-        .overlay(alignment: .leading) {
-            if dropSide == .before {
-                ReaderTabDropIndicator().offset(x: -4)
+    }
+
+    private func tabDragOrTapGesture(for pane: WorkspacePane) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(dragCoordSpace))
+            .onChanged { value in
+                onDragChanged(value)
             }
-        }
-        .overlay(alignment: .trailing) {
-            if dropSide == .after {
-                ReaderTabDropIndicator().offset(x: 4)
+            .onEnded { value in
+                onDragEnded(pane, value)
             }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-        .onDrop(of: [ReaderTabDrag.contentType], delegate: ReaderTabDropDelegate(
-            tabs: tabs,
-            target: tab,
-            width: width,
-            indicatorSide: $dropSide
-        ))
     }
 
     private func tabSegment(_ pane: WorkspacePane, state: ReaderState) -> some View {
         let selected = isActive && (!hasPair || tab.activePane == pane)
         let title = tab.tabTitle(for: pane)
         return HStack(spacing: 0) {
-            Button {
-                tabs.select(tab)
-                if hasPair { tab.activePane = pane }
-            } label: {
-                Text(title)
-                    .font(.system(size: NSFont.systemFontSize(for: .regular), weight: selected ? .medium : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 9)
-                    .frame(height: 25)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .help(state.fileURL?.path ?? title)
-            .onDrag {
-                // Recorded when the drag starts so every drop target can skip no-op slots.
-                WindowRouter.shared.draggingTabID = tab.tabID
-                return ReaderTabDrag.provider(for: tab.tabID)
-            }
+            Text(title)
+                .font(.system(size: NSFont.systemFontSize(for: .regular), weight: selected ? .medium : .regular))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 9)
+                .frame(height: 25)
+                .contentShape(Rectangle())
+                .gesture(tabDragOrTapGesture(for: pane))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(state.fileURL?.path ?? title)
 
             Button {
                 WindowRouter.shared.closeTab(tab, pane: hasPair ? pane : nil)
@@ -470,105 +578,6 @@ private struct ReaderTabPillSurface: ViewModifier {
     }
 }
 
-/// Accent insertion marker drawn in the gap between two tabs.
-private struct ReaderTabDropIndicator: View {
-    var body: some View {
-        Capsule()
-            .fill(VellumPalette.accentColor)
-            .frame(width: 3, height: 18)
-    }
-}
-
-/// Side-aware tab drop target: the left half of a tab drops before it, the right half after it,
-/// so two neighbouring tabs can be swapped. A drop that would not change the order shows no marker.
-@MainActor
-private struct ReaderTabDropDelegate: DropDelegate {
-    let tabs: ReaderWindowTabs
-    let target: WorkspaceController
-    let width: CGFloat
-    @Binding var indicatorSide: DropInsertSide?
-
-    private func side(atX x: CGFloat) -> DropInsertSide {
-        x < max(1, width) / 2 ? .before : .after
-    }
-
-    private func slot(at location: CGPoint) -> Int {
-        tabs.dropSlot(relativeTo: target, side: side(atX: location.x))
-    }
-
-    private func showMarker(at location: CGPoint) {
-        let side = side(atX: location.x)
-        indicatorSide = WindowRouter.shared.dropChangesOrder(in: tabs, slot: slot(at: location)) ? side : nil
-    }
-
-    func dropEntered(info: DropInfo) {
-        rememberDraggedTab(info)
-        showMarker(at: info.location)
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        rememberDraggedTab(info)
-        showMarker(at: info.location)
-        return DropProposal(operation: .move)
-    }
-
-    func dropExited(info: DropInfo) {
-        indicatorSide = nil
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        let slot = slot(at: info.location)
-        indicatorSide = nil
-        guard let provider = info.itemProviders(for: [ReaderTabDrag.contentType]).first else { return false }
-        let tabs = self.tabs
-        Task { @MainActor in
-            await ReaderTabDrag.move(provider, toSlot: slot, in: tabs)
-        }
-        return true
-    }
-
-    /// The drag source normally records the id when the drag starts; load it if that has not happened yet.
-    private func rememberDraggedTab(_ info: DropInfo) {
-        guard WindowRouter.shared.draggingTabID == nil,
-              let provider = info.itemProviders(for: [ReaderTabDrag.contentType]).first else { return }
-        Task { @MainActor in
-            if let id = await ReaderTabDrag.id(from: provider) {
-                WindowRouter.shared.draggingTabID = id
-            }
-        }
-    }
-}
-
-private struct SidebarResizeDivider: NSViewRepresentable {
-    let onResize: (CGFloat, Bool) -> Void
-
-    func makeNSView(context: Context) -> ResizeView { ResizeView() }
-    func updateNSView(_ view: ResizeView, context: Context) { view.onResize = onResize }
-
-    final class ResizeView: NSView {
-        var onResize: ((CGFloat, Bool) -> Void)?
-        private var dragStartX: CGFloat = 0
-
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-        override func resetCursorRects() {
-            addCursorRect(bounds, cursor: .resizeLeftRight)
-        }
-
-        override func mouseDown(with event: NSEvent) {
-            dragStartX = event.locationInWindow.x
-        }
-
-        override func mouseDragged(with event: NSEvent) {
-            onResize?(event.locationInWindow.x - dragStartX, false)
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            onResize?(event.locationInWindow.x - dragStartX, true)
-        }
-    }
-}
-
 private struct WindowDragHandle: NSViewRepresentable {
     func makeNSView(context: Context) -> DragView { DragView() }
     func updateNSView(_ nsView: DragView, context: Context) {}
@@ -587,6 +596,7 @@ private struct ReaderPaneView: View {
     let isPureFullScreen: Bool
     let topChromeHeight: CGFloat
     let isTopChromeVisible: Bool
+    let isActiveTab: Bool
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorScheme) private var colorScheme
@@ -634,6 +644,7 @@ private struct ReaderPaneView: View {
                         state: state,
                         isPureFullScreen: isPureFullScreen,
                         topContentInset: topChromeHeight,
+                        isActiveTab: isActiveTab,
                         onActivate: isFocusedPane ? nil : onActivatePane,
                         onScrollChromeHiddenChanged: onScrollChromeHiddenChanged
                     )

@@ -16,11 +16,14 @@ final class ReaderWindowTabs: ObservableObject {
 
     func select(_ tab: WorkspaceController) {
         guard active !== tab, tabs.contains(where: { $0 === tab }) else { return }
-        active.preserveViewports()
+        // Persist reading progress to disk without re-queuing a viewport restore:
+        // all tabs in the window stay mounted so switching is 100% stationary.
+        active.saveAllPositionsImmediately()
         if active.isPureFullScreen {
             active.syncExitedFullScreenFromSystem()
             tab.togglePureFullScreen()
         }
+        tab.isTopChromeHidden = false
         active = tab
     }
 
@@ -176,6 +179,7 @@ final class WindowRouter {
     func detachTab(_ workspace: WorkspaceController) {
         guard openReaderScene != nil, let tabs = entry(containing: workspace)?.tabs,
               tabs.tabs.count > 1 else { return }
+        workspace.preserveViewports()
         tabs.remove(workspace)
         requestWindow(.detached(workspace))
     }

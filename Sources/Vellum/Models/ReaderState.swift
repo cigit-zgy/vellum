@@ -550,13 +550,15 @@ public final class ReaderState: ObservableObject {
     // MARK: - Viewport & Navigation
 
     /// Captures exact viewport anchor by directly transforming the visible top-left point into page space,
-    /// which stays accurate across 0° / 90° / 180° / 270° rotated pages.
+    /// accounting for any top scroll content inset so hot-reload and window detach land cleanly.
     public func captureViewportSnapshot() -> SavedPosition? {
         guard let pdfView, let doc = pdfView.document, pdfView.bounds.width > 1, pdfView.bounds.height > 1 else {
             return nil
         }
-        let topLeftInView = NSPoint(x: 16, y: max(0, pdfView.bounds.height - 16))
-        let topCenter = NSPoint(x: pdfView.bounds.midX, y: max(0, pdfView.bounds.height - 24))
+        let scrollView = pdfView.enclosingScrollView ?? pdfView.subviews.compactMap({ $0 as? NSScrollView }).first
+        let topInset = max(0, scrollView?.contentInsets.top ?? 0)
+        let topLeftInView = NSPoint(x: 16, y: max(0, pdfView.bounds.height - topInset - 2))
+        let topCenter = NSPoint(x: pdfView.bounds.midX, y: max(0, pdfView.bounds.height - topInset - 24))
         guard let page = pdfView.page(for: topCenter, nearest: true) ?? pdfView.currentPage else {
             return nil
         }

@@ -191,6 +191,106 @@ public enum PageDragReflow {
     }
 }
 
+// MARK: - Horizontal Tab-Bar Live Reflow Math (Mirrors Thumbnail Reflow)
+
+public enum TabDragReflow {
+    /// Computes the exact horizontal insertion slot (`0...count`) from pointer X against static baseline tab frames.
+    public static func horizontalSlot(
+        atX x: CGFloat,
+        frames: [Int: CGRect],
+        count: Int
+    ) -> Int? {
+        guard count > 0, !frames.isEmpty else { return nil }
+        let sorted = frames
+            .filter { $0.key >= 0 && $0.key < count && $0.value.width > 1 }
+            .sorted { $0.key < $1.key }
+        guard let first = sorted.first, let last = sorted.last else { return nil }
+
+        if x < first.value.midX {
+            return first.key
+        }
+        for i in 0..<(sorted.count - 1) {
+            let cur = sorted[i]
+            let next = sorted[i + 1]
+            if x < next.value.midX {
+                return cur.key + 1
+            }
+        }
+        return min(count, last.key + 1)
+    }
+
+    /// Computes laid-out target `minX` for every tab in `previewOrder`, exact for both uniform and
+    /// variable-width tabs (e.g. wider paired Split View tabs).
+    private static func targetMinXByIndex(
+        count: Int,
+        movingIndex: Int,
+        to destinationSlot: Int,
+        baseFrames: [Int: CGRect],
+        spacing: CGFloat
+    ) -> [Int: CGFloat] {
+        guard count > 0, movingIndex >= 0, movingIndex < count else { return [:] }
+        let order = PageDragReflow.previewOrder(pageCount: count, moving: [movingIndex], to: destinationSlot)
+        let startX = baseFrames[0]?.minX ?? (baseFrames.values.map(\.minX).min() ?? 0)
+        var cursorX = startX
+        var result: [Int: CGFloat] = [:]
+        result.reserveCapacity(order.count)
+        for idx in order {
+            result[idx] = cursorX
+            let w = baseFrames[idx]?.width ?? 160
+            cursorX += w + spacing
+        }
+        return result
+    }
+
+    /// Computes live horizontal `dx` offsets for all non-dragged tabs so they smoothly glide out of
+    /// the way as the lifted tab moves across the tab bar.
+    public static func liveOffsets(
+        count: Int,
+        movingIndex: Int,
+        to destinationSlot: Int,
+        baseFrames: [Int: CGRect],
+        spacing: CGFloat
+    ) -> [Int: CGFloat] {
+        guard count > 1, movingIndex >= 0, movingIndex < count else { return [:] }
+        let targets = targetMinXByIndex(
+            count: count,
+            movingIndex: movingIndex,
+            to: destinationSlot,
+            baseFrames: baseFrames,
+            spacing: spacing
+        )
+        var offsets: [Int: CGFloat] = [:]
+        for idx in 0..<count where idx != movingIndex {
+            guard let src = baseFrames[idx], let targetMinX = targets[idx] else { continue }
+            let dx = targetMinX - src.minX
+            if abs(dx) > 0.25 {
+                offsets[idx] = dx
+            }
+        }
+        return offsets
+    }
+
+    /// Returns the opened-gap frame where the lifted tab will land on drop.
+    public static func landingGapRect(
+        count: Int,
+        movingIndex: Int,
+        to destinationSlot: Int,
+        baseFrames: [Int: CGRect],
+        spacing: CGFloat
+    ) -> CGRect? {
+        guard let draggedRect = baseFrames[movingIndex] else { return nil }
+        let targets = targetMinXByIndex(
+            count: count,
+            movingIndex: movingIndex,
+            to: destinationSlot,
+            baseFrames: baseFrames,
+            spacing: spacing
+        )
+        guard let targetMinX = targets[movingIndex] else { return nil }
+        return CGRect(x: targetMinX, y: draggedRect.minY, width: draggedRect.width, height: draggedRect.height)
+    }
+}
+
 // MARK: - Smooth Edge Auto-Scroller for Drag Operations
 
 /// Captures the enclosing `NSScrollView` of a SwiftUI `ScrollView` so active page drags can smoothly auto-scroll
