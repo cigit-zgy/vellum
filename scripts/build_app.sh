@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_NAME="Vellum"
+BUILD_DIR="$ROOT_DIR/build"
+APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
+INSTALL_PATH="${VELLUM_INSTALL_PATH:-/Applications/${APP_NAME}.app}"
+INSTALL_APP="${VELLUM_INSTALL:-1}"
+UNIVERSAL="${VELLUM_UNIVERSAL:-0}"
+VERSION="${VELLUM_VERSION:-1.0.0}"
+BUILD_NUMBER="${VELLUM_BUILD:-1}"
+SIGN_IDENTITY="${VELLUM_SIGN_IDENTITY:--}"
+
+cd "$ROOT_DIR"
+
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    if ! security find-identity -v -p codesigning | grep -qF "\"$SIGN_IDENTITY\""; then
+        echo "Warning: signing identity '$SIGN_IDENTITY' not found; falling back to ad-hoc signing." >&2
+        SIGN_IDENTITY="-"
+    fi
+fi
+
+echo "==> [1/4] Compiling Release binary (SwiftPM)..."
+# Stamp the real macOS SDK version onto the binary so AppKit adopts the current macOS system design
+# instead of falling back to the deployment target (14.0) palette.
+VELLUM_SDK_VERSION="$(xcrun --show-sdk-version)"
+ARCH_FLAGS=()
+if [[ "$UNIVERSAL" == "1" ]]; then
+    ARCH_FLAGS=(--arch arm64 --arch x86_64)
+fi
+
+swift build -c release "${ARCH_FLAGS[@]}" \
+    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$VELLUM_SDK_VERSION"
+
+BIN_PATH="$(swift build -c release "${ARCH_FLAGS[@]}" --show-bin-path)/${APP_NAME}"
+if [[ ! -x "$BIN_PATH" ]]; then
+    echo "Error: compiled binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+
+echo "==> [2/4] Generating vector AppIcon.icns..."
+ICON_TMP="$BUILD_DIR/icon_work"
+ICONSET="$ICON_TMP/AppIcon.iconset"
+rm -rf "$ICON_TMP"
+mkdir -p "$ICONSET"
+
+cat > "$ICON_TMP/AppIcon.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#27323F"/>
+      <stop offset="55%" stop-color="#1A222C"/>
+      <stop offset="100%" stop-color="#11171E"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#FBF6EA"/>
+      <stop offset="100%" stop-color="#EFE4CA"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#DFD0AE"/>
+      <stop offset="100%" stop-color="#F6EEDB"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D97B43"/>
+      <stop offset="100%" stop-color="#B85629"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-10%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="205" fill="url(#bg)"/>
+  <rect x="66" y="66" width="892" height="892" rx="203" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="4"/>
+  <rect x="272" y="198" width="496" height="632" rx="34" fill="#D5C6A5" fill-opacity="0.22" transform="rotate(-3 520 514)"/>
+  <g filter="url(#shadow)">
+    <path d="M 276 184 H 628 L 764 320 V 804 A 36 36 0 0 1 728 840 H 276 A 36 36 0 0 1 240 804 V 220 A 36 36 0 0 1 276 184 Z" fill="url(#paper)"/>
+    <path d="M 628 184 V 286 A 34 34 0 0 0 662 320 H 764 Z" fill="url(#fold)"/>
+  </g>
+  <path d="M 332 184 H 404 V 376 L 368 346 L 332 376 Z" fill="url(#ribbon)"/>
+  <rect x="332" y="430" width="320" height="22" rx="11" fill="#3B4654" fill-opacity="0.72"/>
+  <rect x="332" y="484" width="356" height="16" rx="8" fill="#5A6674" fill-opacity="0.46"/>
+  <rect x="332" y="524" width="330" height="16" rx="8" fill="#5A6674" fill-opacity="0.46"/>
+  <rect x="332" y="564" width="290" height="16" rx="8" fill="#5A6674" fill-opacity="0.46"/>
+  <circle cx="622" cy="706" r="56" fill="#23303E"/>
+  <path d="M 596 686 L 622 734 L 648 686" fill="none" stroke="#F6EEDB" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+SVG
+
+if command -v rsvg-convert >/dev/null 2>&1; then
+    for size in 16 32 64 128 256 512; do
+        rsvg-convert -w "$size" -h "$size" "$ICON_TMP/AppIcon.svg" -o "$ICONSET/icon_${size}x${size}.png"
+        size2=$((size * 2))
+        rsvg-convert -w "$size2" -h "$size2" "$ICON_TMP/AppIcon.svg" -o "$ICONSET/icon_${size}x${size}@2x.png"
+    done
+    rm -f "$ICONSET/icon_64x64.png" "$ICONSET/icon_64x64@2x.png"
+    iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns"
+else
+    echo "Warning: rsvg-convert not found; skipping custom icon generation." >&2
+fi
+
+echo "==> [3/4] Assembling ${APP_NAME}.app bundle (v${VERSION}, build ${BUILD_NUMBER})..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj" "$APP_BUNDLE/Contents/Resources/en.lproj"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+chmod +x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+
+cat > "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STR'
+"CFBundleDisplayName" = "Vellum";
+"CFBundleName" = "Vellum";
+STR
+
+cat > "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings" <<'STR'
+"CFBundleDisplayName" = "Vellum";
+"CFBundleName" = "Vellum";
+STR
+
+if [[ -f "$ICON_TMP/AppIcon.icns" ]]; then
+    cp "$ICON_TMP/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
+    <key>CFBundleDisplayName</key>
+    <string>Vellum</string>
+    <key>CFBundleExecutable</key>
+    <string>Vellum</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.vellum.pdfreader</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Vellum</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${BUILD_NUMBER}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>local.vellum.reader-tab</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>PDF Document</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.adobe.pdf</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>pdf</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>
+PLIST
+
+if [[ "$INSTALL_APP" == "0" ]]; then
+    echo "==> [4/4] Signing assembled bundle in place (VELLUM_INSTALL=0)..."
+    xattr -cr "$APP_BUNDLE"
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    codesign --verify --deep --strict "$APP_BUNDLE"
+    echo "Done! Built & signed at $APP_BUNDLE"
+    exit 0
+fi
+
+echo "==> [4/4] Staging & atomically installing to $INSTALL_PATH..."
+STAGE_PATH="/Applications/.${APP_NAME}.app.staging.$$"
+BACKUP_PATH="/Applications/.${APP_NAME}.app.backup.$$"
+rm -rf "$STAGE_PATH" "$BACKUP_PATH"
+
+cleanup_staging() {
+    rm -rf "$STAGE_PATH"
+}
+trap cleanup_staging EXIT
+
+ditto --noextattr --norsrc "$APP_BUNDLE" "$STAGE_PATH"
+xattr -cr "$STAGE_PATH"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_PATH"
+codesign --verify --deep --strict "$STAGE_PATH"
+test -x "$STAGE_PATH/Contents/MacOS/${APP_NAME}"
+
+if [[ -e "$INSTALL_PATH" ]]; then
+    mv "$INSTALL_PATH" "$BACKUP_PATH"
+fi
+
+if mv "$STAGE_PATH" "$INSTALL_PATH"; then
+    rm -rf "$BACKUP_PATH"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_PATH" >/dev/null 2>&1 || true
+else
+    echo "Install swap failed; restoring previous $INSTALL_PATH" >&2
+    if [[ -e "$BACKUP_PATH" ]]; then
+        mv "$BACKUP_PATH" "$INSTALL_PATH"
+    fi
+    exit 1
+fi
+
+echo "Done! Atomically installed at $INSTALL_PATH"

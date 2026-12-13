@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run VellumCore property tests (Release)
+        run: swift test --configuration release
+      - name: Build Vellum executable (Release)
+        run: swift build --configuration release
