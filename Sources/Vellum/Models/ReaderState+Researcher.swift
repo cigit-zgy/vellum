@@ -146,8 +146,9 @@ extension ReaderState {
         let maxCropDim = max(crop.cropRect.width, crop.cropRect.height)
         guard maxCropDim >= 2.0 else { return nil }
 
-        let printDPIScale: CGFloat = 300.0 / 72.0 // 4.1667x
-        let maxPixelEdge: CGFloat = isMultiGrid ? 2400.0 : 3400.0
+        let cfg = HoverPeekConfig.shared
+        let printDPIScale: CGFloat = cfg.renderDPI / 72.0
+        let maxPixelEdge: CGFloat = isMultiGrid ? cfg.multiGridMaxPixelEdge : cfg.singleMaxPixelEdge
         let scale = max(2.2, min(printDPIScale, maxPixelEdge / maxCropDim))
         let pixelW = max(1, Int((crop.cropRect.width * scale).rounded()))
         let pixelH = max(1, Int((crop.cropRect.height * scale).rounded()))

@@ -93,6 +93,11 @@ struct VellumTestRunner {
             ("Phase4/DocLayoutCoreMLEngineBundledAndPreIndexSpeed", testDocLayoutCoreMLEngineBundledAndPreIndexSpeed),
             ("Phase5/CroppingTenUserRulesHeaderEquationAndLandscape", testCroppingTenUserRulesHeaderEquationAndLandscape),
             ("Phase6/MultiItemGridAndMinerUVectorSnap", testMultiItemGridAndMinerUVectorSnap),
+            ("Phase7/UprightPageSpaceBijectionAndNonZeroCropBox(400 trials)", testUprightPageSpaceBijectionProperties),
+            ("Phase7/HoverPeekConfigFailClosedValidation", testHoverPeekConfigFailClosedProperties),
+            ("Phase7/GridPartitionBijectionAndClassifierIdempotency(300 trials)", testGridPartitionAndClassifierProperties),
+            ("Phase7/SingleFlightConcurrencyAndRotationCacheCoherence(16 threads)", testLayoutEngineConcurrencyAndCacheCoherence),
+            ("Phase7/CrossPageAnchorRouterO1SpeedupBenchmark", testCrossPageAnchorRouterSpeedupBenchmark),
         ]
 
         var passed = 0

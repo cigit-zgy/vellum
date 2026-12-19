@@ -1695,8 +1695,7 @@ private struct HoverPeekOverlayCard: View {
     }
 
     private func multiGridCardBody(_ items: [HoverPeekItem]) -> some View {
-        // Strictly <= 3 items per row; wraps vertically onto multiple rows when >= 4 items!
-        let rows = HoverPeekGeometry.partitionGridRows(count: items.count, maxPerRow: 3)
+        let rows = HoverPeekGeometry.partitionGridRows(count: items.count)
         let maxCols = max(1, rows.map(\.count).max() ?? 2)
         let outerPad: CGFloat = 10
         let cellGap: CGFloat = 8

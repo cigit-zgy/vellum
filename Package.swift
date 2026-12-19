@@ -22,6 +22,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("Accelerate"),
             ]
         ),
         .executableTarget(
