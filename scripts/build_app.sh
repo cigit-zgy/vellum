@@ -251,9 +251,17 @@ PLIST
 # folder, where FileProvider attaches Finder attributes to a new .app within about a second and
 # codesign rejects them ("resource fork, Finder information, or similar detritus not allowed").
 
-xattr -cr "$APP_BUNDLE"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
-codesign --verify --deep --strict "$APP_BUNDLE"
+SIGN_STAGE="/tmp/${APP_NAME}_sign_stage.$$"
+rm -rf "$SIGN_STAGE"
+mkdir -p "$SIGN_STAGE"
+ditto --noextattr --norsrc "$APP_BUNDLE" "$SIGN_STAGE/${APP_NAME}.app"
+find "$SIGN_STAGE/${APP_NAME}.app" -name "._*" -delete
+xattr -cr "$SIGN_STAGE/${APP_NAME}.app"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$SIGN_STAGE/${APP_NAME}.app"
+codesign --verify --deep --strict "$SIGN_STAGE/${APP_NAME}.app"
+rm -rf "$APP_BUNDLE"
+ditto --noextattr --norsrc "$SIGN_STAGE/${APP_NAME}.app" "$APP_BUNDLE"
+rm -rf "$SIGN_STAGE"
 test -x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 
 if [[ "$SKIP_INSTALL" -eq 1 ]]; then
