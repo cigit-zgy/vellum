@@ -1,35 +1,24 @@
 import AppKit
 import PDFKit
 import UniformTypeIdentifiers
+import VellumCore
 
-/// Preview-style File ▸ Export… / Export as PDF… for the focused reader pane.
-/// PDF exports keep annotations; image formats render the current page,
-/// or every selected page (Contact Sheet / sidebar multi-selection) as numbered files.
 @MainActor
 enum ExportFormat: Int, CaseIterable {
     case pdf, png, jpeg, heic, tiff
 
-    var title: String {
-        switch self {
-        case .pdf: return "PDF"
-        case .png: return "PNG"
-        case .jpeg: return "JPEG"
-        case .heic: return "HEIC"
-        case .tiff: return "TIFF"
-        }
-    }
+    private static let specs: [Self: (title: String, utType: UTType, exts: Set<String>, lossy: Bool)] = [
+        .pdf: ("PDF", .pdf, ["pdf"], false),
+        .png: ("PNG", .png, ["png"], false),
+        .jpeg: ("JPEG", .jpeg, ["jpg", "jpeg"], true),
+        .heic: ("HEIC", .heic, ["heic"], true),
+        .tiff: ("TIFF", .tiff, ["tif", "tiff"], false),
+    ]
 
-    var contentType: UTType {
-        switch self {
-        case .pdf: return .pdf
-        case .png: return .png
-        case .jpeg: return .jpeg
-        case .heic: return .heic
-        case .tiff: return .tiff
-        }
-    }
-
-    var supportsQuality: Bool { self == .jpeg || self == .heic }
+    var title: String { Self.specs[self]!.title }
+    var contentType: UTType { Self.specs[self]!.utType }
+    var allowedExtensions: Set<String> { Self.specs[self]!.exts }
+    var supportsQuality: Bool { Self.specs[self]!.lossy }
 }
 
 @MainActor
@@ -49,7 +38,7 @@ final class ExportAccessoryController: NSObject {
 
     init(panel: NSSavePanel, initial: ExportFormat, english: Bool) {
         self.panel = panel
-        func label(_ text: String) -> NSTextField {
+        func makeLabel(_ text: String) -> NSTextField {
             let field = NSTextField(labelWithString: text)
             field.alignment = .right
             field.widthAnchor.constraint(equalToConstant: 88).isActive = true
@@ -61,13 +50,13 @@ final class ExportAccessoryController: NSObject {
         resolutionPopup.selectItem(at: 1)
         qualitySlider.widthAnchor.constraint(equalToConstant: 180).isActive = true
 
-        let formatRow = NSStackView(views: [label(english ? "Format:" : "格式："), formatPopup])
-        resolutionRow = NSStackView(views: [label(english ? "Resolution:" : "分辨率："), resolutionPopup])
+        let formatRow = NSStackView(views: [makeLabel(english ? "Format:" : "格式："), formatPopup])
+        resolutionRow = NSStackView(views: [makeLabel(english ? "Resolution:" : "分辨率："), resolutionPopup])
         let least = NSTextField(labelWithString: english ? "Least" : "最低")
         let best = NSTextField(labelWithString: english ? "Best" : "最佳")
         least.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         best.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        qualityRow = NSStackView(views: [label(english ? "Quality:" : "品质："), least, qualitySlider, best])
+        qualityRow = NSStackView(views: [makeLabel(english ? "Quality:" : "品质："), least, qualitySlider, best])
 
         let stack = NSStackView(views: [formatRow, resolutionRow, qualityRow])
         stack.orientation = .vertical
@@ -84,27 +73,43 @@ final class ExportAccessoryController: NSObject {
     @objc private func formatChanged() { refresh() }
 
     private func refresh() {
-        let f = format
-        resolutionRow.isHidden = f == .pdf
-        qualityRow.isHidden = !f.supportsQuality
-        panel?.allowedContentTypes = [f.contentType]
+        let current = format
+        resolutionRow.isHidden = current == .pdf
+        qualityRow.isHidden = !current.supportsQuality
+        panel?.allowedContentTypes = [current.contentType]
         if let panel {
             let base = (panel.nameFieldStringValue as NSString).deletingPathExtension
-            panel.nameFieldStringValue = base + "." + (f.contentType.preferredFilenameExtension ?? "pdf")
+            panel.nameFieldStringValue = base + "." + (current.contentType.preferredFilenameExtension ?? "pdf")
         }
     }
 }
 
 extension ReaderState {
-    /// File ▸ Export as PDF…: a PDF copy that includes annotations.
-    public func exportAsPDF() {
-        presentExport(initial: .pdf, lockFormat: true)
+    /// Unified modal save-panel runner shared across Markdown notes, extracted pages, and anonymized PDF exports.
+    func runModalSaveExport(
+        defaultFilename: String,
+        contentType: UTType,
+        failureZhPrefix: String = "导出失败",
+        failureEnPrefix: String = "Export failed",
+        writeAndFormatToast: (URL) throws -> (zh: String, en: String)
+    ) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.nameFieldStringValue = defaultFilename
+        panel.allowedContentTypes = [contentType]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let s = AppSettings.shared
+        do {
+            let msg = try writeAndFormatToast(dest)
+            showToast(s.t(msg.zh, msg.en))
+        } catch {
+            showToast(s.t("\(failureZhPrefix)：\(error.localizedDescription)", "\(failureEnPrefix): \(error.localizedDescription)"), isError: true)
+        }
     }
 
-    /// File ▸ Export…: PDF or image formats, matching Preview's export sheet.
-    public func exportDocument() {
-        presentExport(initial: .pdf, lockFormat: false)
-    }
+    public func exportAsPDF() { presentExport(initial: .pdf, lockFormat: true) }
+    public func exportDocument() { presentExport(initial: .pdf, lockFormat: false) }
 
     private func presentExport(initial: ExportFormat, lockFormat: Bool) {
         guard let doc = document else { return }
@@ -115,19 +120,13 @@ extension ReaderState {
         panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Vellum") + ".pdf"
         panel.allowedContentTypes = [.pdf]
         panel.title = lockFormat ? s.t("导出为 PDF", "Export as PDF") : s.t("导出", "Export")
-        var accessory: ExportAccessoryController?
-        if !lockFormat {
-            accessory = ExportAccessoryController(panel: panel, initial: initial, english: s.isEnglish)
-            panel.accessoryView = accessory?.view
-        }
+        let accessory = lockFormat ? nil : ExportAccessoryController(panel: panel, initial: initial, english: s.isEnglish)
+        panel.accessoryView = accessory?.view
 
         let complete: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
-            let format = accessory?.format ?? .pdf
-            let dpi = accessory?.dpi ?? 150
-            let quality = accessory?.quality ?? 0.85
             withExtendedLifetime(accessory) {}
-            self.performExport(doc: doc, to: url, format: format, dpi: dpi, quality: quality)
+            self.performExport(doc: doc, to: url, format: accessory?.format ?? .pdf, dpi: accessory?.dpi ?? 150, quality: accessory?.quality ?? 0.85)
         }
         if let window = pdfView?.window, window.attachedSheet == nil {
             panel.beginSheetModal(for: window, completionHandler: complete)
@@ -139,72 +138,46 @@ extension ReaderState {
     private func performExport(doc: PDFDocument, to url: URL, format: ExportFormat, dpi: CGFloat, quality: Double) {
         let s = AppSettings.shared
         if format == .pdf {
-            if doc.write(to: url) {
+            do {
+                try VellumFileSafety.atomicWriteValidatedDocument(doc, to: url)
                 showToast(s.t("已导出 \(url.lastPathComponent)", "Exported \(url.lastPathComponent)"))
-            } else {
-                showToast(s.t("导出失败", "Export failed"), isError: true)
+            } catch {
+                showToast(s.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)"), isError: true)
             }
             return
         }
 
-        let targets = exportPageTargets(in: doc)
+        let targets = effectivePageTargets()
         let base = url.deletingPathExtension()
         let ext = url.pathExtension.isEmpty ? (format.contentType.preferredFilenameExtension ?? "png") : url.pathExtension
-        var written = 0
-        for (offset, index) in targets.enumerated() {
-            guard let page = doc.page(at: index) else { continue }
+        let written = targets.reduce(into: 0) { count, index in
+            guard let page = doc.page(at: index) else { return }
             let dest = targets.count == 1
                 ? url
                 : base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent)-\(index + 1)").appendingPathExtension(ext)
-            if Self.writeImage(of: page, to: dest, format: format, dpi: dpi, quality: quality) {
-                written += 1
-            }
-            _ = offset
+            if Self.writeImage(of: page, to: dest, format: format, dpi: dpi, quality: quality) { count += 1 }
         }
         if written == targets.count, written > 0 {
             showToast(written == 1
-                      ? s.t("已导出 \(url.lastPathComponent)", "Exported \(url.lastPathComponent)")
-                      : s.t("已导出 \(written) 页图像", "Exported \(written) page images"))
+                ? s.t("已导出 \(url.lastPathComponent)", "Exported \(url.lastPathComponent)")
+                : s.t("已导出 \(written) 页图像", "Exported \(written) page images"))
         } else {
             showToast(s.t("导出失败", "Export failed"), isError: true)
         }
     }
 
-    private func exportPageTargets(in doc: PDFDocument) -> [Int] {
-        let selected = selectedPageIndices.filter { $0 >= 0 && $0 < doc.pageCount }.sorted()
-        if (showPageThumbnails && !selected.isEmpty) || selected.count > 1 {
-            return selected
-        }
-        return [max(0, min(doc.pageCount - 1, currentPageIndex))]
-    }
-
     static func writeImage(of page: PDFPage, to url: URL, format: ExportFormat, dpi: CGFloat, quality: Double) -> Bool {
-        let box = page.bounds(for: .cropBox)
-        let rotated = page.rotation % 180 != 0
-        let pointSize = rotated ? CGSize(width: box.height, height: box.width) : box.size
-        let scale = dpi / 72.0
-        let width = max(1, Int((pointSize.width * scale).rounded()))
-        let height = max(1, Int((pointSize.height * scale).rounded()))
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        ctx.scaleBy(x: scale, y: scale)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        page.draw(with: .cropBox, to: ctx)
-        NSGraphicsContext.restoreGraphicsState()
-        guard let image = ctx.makeImage(),
-              let dest = CGImageDestinationCreateWithURL(url as CFURL, format.contentType.identifier as CFString, 1, nil) else { return false }
-        var props: [CFString: Any] = [
-            kCGImagePropertyDPIWidth: dpi,
-            kCGImagePropertyDPIHeight: dpi
-        ]
-        if format.supportsQuality {
-            props[kCGImageDestinationLossyCompressionQuality] = quality
+        guard let rendered = PageStructuralOps.renderUprightCGImage(page: page, scale: dpi / 72.0, includeAnnotations: true) else {
+            return false
         }
-        CGImageDestinationAddImage(dest, image, props as CFDictionary)
-        return CGImageDestinationFinalize(dest)
+        let encoded = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(encoded as CFMutableData, format.contentType.identifier as CFString, 1, nil) else {
+            return false
+        }
+        var props: [CFString: Any] = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi]
+        if format.supportsQuality { props[kCGImageDestinationLossyCompressionQuality] = quality }
+        CGImageDestinationAddImage(dest, rendered.image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return false }
+        return (try? VellumFileSafety.atomicWriteValidatedBytes(encoded as Data, allowedExtensions: format.allowedExtensions, to: url)) != nil
     }
 }

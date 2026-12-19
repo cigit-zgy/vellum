@@ -367,4 +367,397 @@ extension VellumTestRunner {
         try assertInv(newEvaluatedPages == 1, "O(1) AnchorRouter must evaluate strictly 1 CoreML page, evaluated \(newEvaluatedPages)")
         try assertInv(speedup >= 7.5, "Expected >=7.5x cross-page speedup on cold pages, got \(speedup)x")
     }
+
+    // MARK: - Phase 8 (Wave 2): Page Structural Algebra, Permutation & Z_4 Rotation Homomorphism
+
+    static func testPageAlgebraPermutationAndGroupHomomorphism() throws {
+        var rng = InvariantRNG(seed: 0x2026_1220_08)
+
+        for trial in 0..<300 {
+            let n = rng.nextInt(in: 2...18)
+            let doc = PDFDocument()
+            var originalPages: [PDFPage] = []
+            for _ in 0..<n {
+                guard let blank = PageStructuralOps.makeBlankPage(matching: nil) else {
+                    throw InvariantFailure(message: "makeBlankPage returned nil")
+                }
+                doc.insert(blank, at: doc.pageCount)
+                originalPages.append(blank)
+            }
+
+            let pickCount = rng.nextInt(in: 1...n)
+            var indicesSet = Set<Int>()
+            while indicesSet.count < pickCount {
+                indicesSet.insert(rng.nextInt(in: 0...(n - 1)))
+            }
+            let selected = indicesSet.sorted()
+            let destSlot = rng.nextInt(in: -3...(n + 3))
+
+            let predictedChanged = PageStructuralOps.moveChangesOrder(
+                pageCount: n,
+                selectedIndices: selected,
+                to: destSlot
+            )
+            let landed = PageStructuralOps.reorderPages(in: doc, selectedIndices: selected, to: destSlot)
+            let afterPages = (0..<doc.pageCount).compactMap(doc.page(at:))
+
+            try assertInv(afterPages.count == n, "Page count conservation failed on trial \(trial)")
+            try assertInv(
+                Set(afterPages.map(ObjectIdentifier.init)) == Set(originalPages.map(ObjectIdentifier.init)),
+                "Page identity multiset conservation failed on trial \(trial)"
+            )
+
+            let actuallyChanged = zip(originalPages, afterPages).contains { $0.0 !== $0.1 }
+            try assertInv(
+                predictedChanged == actuallyChanged,
+                "moveChangesOrder (\(predictedChanged)) != actual order change (\(actuallyChanged)) on trial \(trial)"
+            )
+
+            let landedPages = landed.compactMap(doc.page(at:)).map(ObjectIdentifier.init)
+            let expectedMoved = selected.map { ObjectIdentifier(originalPages[$0]) }
+            try assertInv(landedPages == expectedMoved, "Moved subset relative order violated on trial \(trial)")
+
+            let unmovedBefore = (0..<n).filter { !indicesSet.contains($0) }.map { ObjectIdentifier(originalPages[$0]) }
+            let landedSet = Set(landed)
+            let unmovedAfter = (0..<n).filter { !landedSet.contains($0) }.map { ObjectIdentifier(afterPages[$0]) }
+            try assertInv(unmovedBefore == unmovedAfter, "Complement relative order violated on trial \(trial)")
+
+            // Z_4 Rotation group homomorphism across arbitrary negative & multi-turn angles (e.g. -450°, +810°)
+            let d1 = rng.nextInt(in: -12...12) * 90
+            let d2 = rng.nextInt(in: -12...12) * 90
+            let targetIdx = [rng.nextInt(in: 0...(n - 1))]
+            let baseRot = doc.page(at: targetIdx[0])!.rotation
+
+            PageStructuralOps.rotatePages(at: targetIdx, by: d1, in: doc)
+            PageStructuralOps.rotatePages(at: targetIdx, by: d2, in: doc)
+            let sequentialRot = doc.page(at: targetIdx[0])!.rotation
+            try assertInv([0, 90, 180, 270].contains(sequentialRot), "Invalid normalized rotation \(sequentialRot)")
+
+            PageStructuralOps.rotatePages(at: targetIdx, by: -(d1 + d2), in: doc)
+            try assertInv(doc.page(at: targetIdx[0])!.rotation == baseRot,
+                          "Rotation inverse failed for d1=\(d1), d2=\(d2) on trial \(trial)")
+
+            PageStructuralOps.rotatePages(at: targetIdx, by: d1 + d2, in: doc)
+            try assertInv(doc.page(at: targetIdx[0])!.rotation == sequentialRot,
+                          "Rotation homomorphism failed for d1=\(d1), d2=\(d2) on trial \(trial)")
+        }
+    }
+
+    // MARK: - Phase 8 (Wave 2): Upright Area-Slice PNG & Vector PDF Invariance (Bug W2-B1 Regression)
+
+    static func testUprightSliceExportCropBoxAndRotationInvariance() throws {
+        let media = CGRect(x: 0, y: 0, width: 520, height: 720)
+        let data = NSMutableData()
+        var box = media
+        let consumer = CGDataConsumer(data: data as CFMutableData)!
+        let ctx = CGContext(consumer: consumer, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(gray: 1.0, alpha: 1.0))
+        ctx.fill(media)
+        let targetRaw = CGRect(x: 110, y: 420, width: 120, height: 80)
+        ctx.setFillColor(CGColor(gray: 0.04, alpha: 1.0))
+        ctx.fill(targetRaw)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let doc = PDFDocument(data: data as Data)!
+        let page = doc.page(at: 0)!
+        page.setBounds(CGRect(x: 50, y: 60, width: 400, height: 600), for: .cropBox)
+
+        func centerLuminance(_ cgImage: CGImage) -> UInt8 {
+            var pixel: UInt8 = 255
+            if let gCtx = CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 1,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) {
+                gCtx.interpolationQuality = .medium
+                gCtx.draw(
+                    cgImage,
+                    in: CGRect(
+                        x: -CGFloat(cgImage.width) / 2.0 + 0.5,
+                        y: -CGFloat(cgImage.height) / 2.0 + 0.5,
+                        width: CGFloat(cgImage.width),
+                        height: CGFloat(cgImage.height)
+                    )
+                )
+            }
+            return pixel
+        }
+
+        for rot in [0, 90, 180, 270] {
+            page.rotation = rot
+            let expectedSize = (rot == 90 || rot == 270) ? CGSize(width: 80, height: 120) : CGSize(width: 120, height: 80)
+
+            guard let raster = PageStructuralOps.renderRawSliceCGImage(page: page, rawRect: targetRaw, dpi: 144.0) else {
+                throw InvariantFailure(message: "renderRawSliceCGImage returned nil at rotation \(rot)°")
+            }
+            try assertInv(raster.pointSize == expectedSize, "Unexpected raster pointSize \(raster.pointSize) at \(rot)°")
+            try assertInv(raster.image.width == Int(expectedSize.width * 2) && raster.image.height == Int(expectedSize.height * 2),
+                          "Unexpected raster pixel dimensions at \(rot)°")
+            let rasterLum = centerLuminance(raster.image)
+            try assertInv(rasterLum < 45, "Raster slice missed dark target at \(rot)° (luminance=\(rasterLum), expected <45)")
+
+            guard let pdfBytes = PageStructuralOps.renderRawSliceVectorPDF(page: page, rawRect: targetRaw),
+                  let sliceDoc = PDFDocument(data: pdfBytes),
+                  sliceDoc.pageCount == 1,
+                  let slicePage = sliceDoc.page(at: 0) else {
+                throw InvariantFailure(message: "renderRawSliceVectorPDF failed at rotation \(rot)°")
+            }
+            try assertInv(slicePage.bounds(for: .mediaBox).size == expectedSize,
+                          "Vector PDF slice mediaBox mismatch at \(rot)°: \(slicePage.bounds(for: .mediaBox).size)")
+            guard let sliceRaster = PageStructuralOps.renderUprightCGImage(page: slicePage, scale: 1.0) else {
+                throw InvariantFailure(message: "Failed to rasterize vector PDF slice at \(rot)°")
+            }
+            let vectorLum = centerLuminance(sliceRaster.image)
+            try assertInv(vectorLum < 45, "Vector PDF slice missed dark target at \(rot)° (luminance=\(vectorLum), expected <45)")
+        }
+    }
+
+    // MARK: - Phase 8 (Wave 2): Atomic Document/Text Export & SyncTeX Sandbox Fail-Closed (Bugs W2-B2 & W2-B6)
+
+    static func testFileSafetyAtomicExportsAndSyncTeXSandbox() throws {
+        let fm = FileManager.default
+        let baseDir = fm.temporaryDirectory.appendingPathComponent("vellum-wave2-safety-\(UUID().uuidString)")
+        let allowedRoot = baseDir.appendingPathComponent("workspace")
+        let outsideDir = baseDir.appendingPathComponent("outside")
+        try fm.createDirectory(at: allowedRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: baseDir) }
+
+        let notesURL = allowedRoot.appendingPathComponent("paper-notes.md")
+        try VellumFileSafety.atomicWriteUTF8Text("# Reactor Notes\n- Peak NH4-N", to: notesURL, allowedRoot: allowedRoot)
+        let writtenNotes = try String(contentsOf: notesURL, encoding: .utf8)
+        try assertInv(writtenNotes.contains("Peak NH4-N"), "UTF-8 atomic write content mismatch")
+
+        let badScriptURL = allowedRoot.appendingPathComponent("hook.sh")
+        do {
+            try VellumFileSafety.atomicWriteUTF8Text("echo pwn", to: badScriptURL, allowedRoot: allowedRoot)
+            throw InvariantFailure(message: "Disallowed .sh extension must be rejected")
+        } catch let err as VellumFileError {
+            try assertInv(err == .unsupportedExtension("sh"), "Unexpected error for .sh: \(err)")
+        }
+
+        let escapeDirLink = allowedRoot.appendingPathComponent("linked-subdir")
+        try fm.createSymbolicLink(at: escapeDirLink, withDestinationURL: outsideDir)
+        let brandNewEscapingPDF = escapeDirLink.appendingPathComponent("brand-new.pdf")
+        guard let onePage = PageStructuralOps.makeBlankPage(matching: nil) else {
+            throw InvariantFailure(message: "Failed creating blank PDF page")
+        }
+        let validDoc = PDFDocument()
+        validDoc.insert(onePage, at: 0)
+        do {
+            try VellumFileSafety.atomicWriteValidatedDocument(validDoc, to: brandNewEscapingPDF, allowedRoot: allowedRoot)
+            throw InvariantFailure(message: "Parent-directory symlink escape must be rejected")
+        } catch let err as VellumFileError {
+            try assertInv(err == .symlinkEscapeDetected("brand-new.pdf"), "Unexpected error on parent symlink escape: \(err)")
+        }
+        try assertInv(!fm.fileExists(atPath: outsideDir.appendingPathComponent("brand-new.pdf").path),
+                      "Escaping target must never be created outside allowedRoot")
+
+        let outPDF = allowedRoot.appendingPathComponent("extracted.pdf")
+        try VellumFileSafety.atomicWriteValidatedDocument(validDoc, to: outPDF, allowedRoot: allowedRoot)
+        let savedBytes = try Data(contentsOf: outPDF)
+        do {
+            try VellumFileSafety.atomicWriteValidatedDocument(PDFDocument(), to: outPDF, allowedRoot: allowedRoot)
+            throw InvariantFailure(message: "Empty PDFDocument must be rejected")
+        } catch let err as VellumFileError {
+            try assertInv(err == .invalidPDFData, "Expected invalidPDFData, got \(err)")
+        }
+        let afterBytes = try Data(contentsOf: outPDF)
+        try assertInv(afterBytes == savedBytes, "Existing PDF modified after failed empty write")
+        let leftovers = (try fm.contentsOfDirectory(atPath: allowedRoot.path)).filter { $0.hasPrefix(".vellum-stage-") }
+        try assertInv(leftovers.isEmpty, "Leftover staging files detected: \(leftovers)")
+
+        let sectionsDir = allowedRoot.appendingPathComponent("sections")
+        try fm.createDirectory(at: sectionsDir, withIntermediateDirectories: true)
+        let texFile = sectionsDir.appendingPathComponent("intro.tex")
+        try Data("\\section{Introduction}".utf8).write(to: texFile)
+        let fakeAppBundle = allowedRoot.appendingPathComponent("Payload.app")
+        try fm.createDirectory(at: fakeAppBundle, withIntermediateDirectories: true)
+        let fakeCommand = allowedRoot.appendingPathComponent("exploit.command")
+        try Data("#!/bin/sh\nid".utf8).write(to: fakeCommand)
+        let outsideTex = outsideDir.appendingPathComponent("secret.tex")
+        try Data("% secret".utf8).write(to: outsideTex)
+
+        try assertInv(
+            VellumFileSafety.validateSyncTeXSourcePath("./sections/intro.tex", relativeTo: allowedRoot)?.path
+                == texFile.standardizedFileURL.resolvingSymlinksInPath().path,
+            "Valid relative .tex source should pass SyncTeX validation"
+        )
+        try assertInv(VellumFileSafety.validateSyncTeXSourcePath(fakeAppBundle.path, relativeTo: allowedRoot) == nil,
+                      ".app bundle must be blocked by SyncTeX sandbox")
+        try assertInv(VellumFileSafety.validateSyncTeXSourcePath(fakeCommand.path, relativeTo: allowedRoot) == nil,
+                      ".command script must be blocked by SyncTeX sandbox")
+        try assertInv(VellumFileSafety.validateSyncTeXSourcePath("../outside/secret.tex", relativeTo: allowedRoot) == nil,
+                      "Path traversal `..` must be blocked by SyncTeX sandbox")
+
+        let resolvedEnv = VellumFileSafety.resolveExecutable(
+            named: "nonexistent-vellum-tool",
+            envOverrideKey: "VELLUM_TEST_BIN",
+            environment: ["VELLUM_TEST_BIN": "/bin/sh"]
+        )
+        try assertInv(resolvedEnv == "/bin/sh", "Expected /bin/sh from envOverrideKey, got \(String(describing: resolvedEnv))")
+    }
+
+    // MARK: - Phase 8 (Wave 2): ResearchDocumentIndexer Formal-Over-Inline Precedence & Properties (Bug W2-B4)
+
+    static func testResearchIndexerFormalPrecedenceAndProperties() throws {
+        let manuscript: [String] = [
+            """
+            1. Introduction
+            Figure 2 shows that effluent ammonia spikes under winter shock loads.
+            Table 1 lists the stoichiometric coefficients calibrated in prior work.
+            As derived in Eq. (5), the nitrification rate saturates monotonically, whereas Eq. (9) defines auxiliary flux.
+            """,
+            """
+            2. Model Formulation & Validation
+            Figure 2: Dynamic effluent ammonia prediction under winter shock load regimes.
+            Table 1: Calibrated ASM3-NODE stoichiometric and kinetic parameters.
+            Table II: Cross-plant generalization metrics across four municipal WWTPs.
+            r_N = mu_max * S_NH / (K_NH + S_NH)    (5)
+            """
+        ]
+
+        let idx = ResearchDocumentIndexer.buildIndex(pageTexts: manuscript)
+        let fig2 = idx.assets.first { $0.kind == .figure && $0.label == "Figure 2" }
+        let tab1 = idx.assets.first { $0.kind == .table && $0.label == "Table 1" }
+        let tabII = idx.assets.first { $0.kind == .table && $0.label == "Table II" }
+        let eq5 = idx.assets.first { $0.kind == .equation && $0.label == "Eq. (5)" }
+        let eq9 = idx.assets.first { $0.kind == .equation && $0.label == "Eq. (9)" }
+
+        try assertInv(fig2?.pageIndex == 1, "Wrapped prose 'Figure 2 shows...' hijacked formal Figure 2 caption: \(String(describing: fig2))")
+        try assertInv(tab1?.pageIndex == 1, "Wrapped prose 'Table 1 lists...' hijacked formal Table 1 caption: \(String(describing: tab1))")
+        try assertInv(tabII?.pageIndex == 1, "Roman numeral Table II must be indexed on page 1: \(String(describing: tabII))")
+        try assertInv(eq5?.pageIndex == 1, "Inline 'Eq. (5)' mention on page 0 hijacked displayed tag (5) on page 1: \(String(describing: eq5))")
+        try assertInv(eq9?.pageIndex == 0, "Standalone 'Eq. (9)' with no displayed tag must survive as fallback on page 0")
+
+        try assertInv(
+            ResearchDocumentIndexer.matchesExactBoundaries(
+                leadingText: "Measured DO concentration",
+                leadingRange: NSRange(location: 9, length: 2),
+                trailingText: "Measured DO concentration",
+                trailingRange: NSRange(location: 9, length: 2),
+                query: "DO"
+            ),
+            "Whole-word ASCII 'DO' must match"
+        )
+        try assertInv(
+            !ResearchDocumentIndexer.matchesExactBoundaries(
+                leadingText: "Hybrid MODEL calibration",
+                leadingRange: NSRange(location: 9, length: 2),
+                trailingText: "Hybrid MODEL calibration",
+                trailingRange: NSRange(location: 9, length: 2),
+                query: "DE"
+            ),
+            "Substring 'DE' inside 'MODEL' must fail exact boundary check"
+        )
+        try assertInv(
+            ResearchDocumentIndexer.matchesExactBoundaries(
+                leadingText: "冬季出水DO浓度曲线",
+                leadingRange: NSRange(location: 4, length: 2),
+                trailingText: "冬季出水DO浓度曲线",
+                trailingRange: NSRange(location: 4, length: 2),
+                query: "DO"
+            ),
+            "ASCII acronym adjacent to CJK characters must pass exact boundary check"
+        )
+
+        var rng = InvariantRNG(seed: 0x2026_1220_84)
+        for trial in 0..<200 {
+            let a = rng.nextInt(in: 0...40)
+            let b = rng.nextInt(in: 0...80)
+            let expanded = ResearchDocumentIndexer.expandCitationNumbers("\(a)-\(b), 999, 1005")
+            if a >= 1 && b >= a && (b - a) <= 25 {
+                try assertInv(expanded == Array(a...b) + [999], "Valid span expansion mismatch on trial \(trial): \(expanded)")
+            } else {
+                try assertInv(expanded == [999], "Out-of-bounds citation span \(a)-\(b) must be rejected fail-closed, got \(expanded)")
+            }
+
+            let tag = "SYS\(trial % 17)"
+            let p0 = "We introduce System Dynamics Model \(trial) (\(tag)) and Portable Document Format (PDF) [1-3]."
+            let p1 = "Later Alternative System Meaning \(trial) (\(tag)) reappears with Hypertext Transfer Protocol (HTTP)."
+            let subIdx = ResearchDocumentIndexer.buildIndex(pageTexts: [p0, p1])
+            let matchingAcros = subIdx.acronyms.filter { $0.acronym == tag }
+            try assertInv(matchingAcros.count == 1 && matchingAcros[0].pageIndex == 0,
+                          "Acronym first-definition uniqueness violated on trial \(trial): \(matchingAcros)")
+            try assertInv(!subIdx.acronyms.contains { $0.acronym == "PDF" || $0.acronym == "HTTP" },
+                          "Stop-word leaked into acronyms on trial \(trial)")
+        }
+    }
+
+    // MARK: - Phase 8 (Wave 2): Single-Page O(1) Token Jump Speedup Benchmark (Bottleneck W2-B3)
+
+    static func testSinglePageTokenJumpSpeedupBenchmark() throws {
+        let pageCount = 120
+        let media = CGRect(x: 0, y: 0, width: 595, height: 794)
+        let doc = PDFDocument()
+        let fontAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10),
+            .foregroundColor: NSColor.black
+        ]
+
+        for p in 0..<pageCount {
+            let data = NSMutableData()
+            var box = media
+            let cons = CGDataConsumer(data: data as CFMutableData)!
+            let ctx = CGContext(consumer: cons, mediaBox: &box, nil)!
+            ctx.beginPDFPage(nil)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            for row in 0..<28 {
+                let y = CGFloat(740 - row * 22)
+                let line = row == 10
+                    ? "Figure \(p + 1): Dynamic ASM3 reactor state trajectory [1] and governing balance (\(p + 1))."
+                    : "Continuous activated sludge mass-balance integration under hydraulic loading regime [1] (1)."
+                (line as NSString).draw(at: NSPoint(x: 48, y: y), withAttributes: fontAttrs)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            ctx.endPDFPage()
+            ctx.closePDF()
+            doc.insert(PDFDocument(data: data as Data)!.page(at: 0)!, at: doc.pageCount)
+        }
+
+        let queries: [(page: Int, token: String)] = (0..<24).map { k in
+            let p = (k * 5) % pageCount
+            let tok = (k % 2 == 0) ? "[1]" : "Figure \(p + 1)"
+            return (p, tok)
+        }
+
+        let tLegacy = CFAbsoluteTimeGetCurrent()
+        var legacyHits = 0
+        for q in queries {
+            let page = doc.page(at: q.page)!
+            if let hit = doc.findString(q.token, withOptions: [.caseInsensitive]).first(where: { $0.pages.contains(page) }) {
+                try assertInv(hit.pages.contains(page), "Legacy hit landed on wrong page")
+                legacyHits += 1
+            }
+        }
+        let legacyMs = (CFAbsoluteTimeGetCurrent() - tLegacy) * 1000.0
+
+        let tFast = CFAbsoluteTimeGetCurrent()
+        var fastHits = 0
+        for q in queries {
+            let page = doc.page(at: q.page)!
+            if let hit = ResearchDocumentIndexer.findFirstSelectionOnPage(in: doc, pageIndex: q.page, token: q.token) {
+                try assertInv(hit.pages.contains(page), "O(1) single-page selection landed on wrong page")
+                try assertInv((hit.string ?? "").localizedCaseInsensitiveContains(q.token),
+                              "Selected text '\(hit.string ?? "")' does not match token '\(q.token)'")
+                fastHits += 1
+            }
+        }
+        let fastMs = max(0.005, (CFAbsoluteTimeGetCurrent() - tFast) * 1000.0)
+        let speedup = legacyMs / fastMs
+
+        print(String(format: "  [BENCHMARK] Single-Page Token Jump (120-page PDF x %d lookups): legacy=%.2fms, O(1)-page=%.3fms, speedup=%.1fx",
+                     queries.count, legacyMs, fastMs, speedup))
+
+        try assertInv(legacyHits == queries.count && fastHits == queries.count,
+                      "Expected \(queries.count) hits, got legacy=\(legacyHits), fast=\(fastHits)")
+        try assertInv(speedup >= 15.0, "Expected >=15x single-page jump speedup, got \(speedup)x")
+    }
 }

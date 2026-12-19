@@ -1,9 +1,8 @@
 import Foundation
 import PDFKit
 
-/// Watches a PDF file AND its parent directory so both in-place overwrites (pdflatex/xelatex)
-/// and atomic temporary-file renames (typst/pandoc/quarto) reliably trigger a debounced reload
-/// once the new PDF is completely written on disk, while ignoring ONLY Vellum's own exact self-written signature.
+/// Watches a PDF file and its parent directory so both in-place overwrites (`pdflatex`/`xelatex`)
+/// and atomic renames (`typst`/`quarto`) trigger reload while suppressing only Vellum's own written signature.
 public final class PDFFileWatcher: @unchecked Sendable {
     public struct FileSignature: Equatable, Sendable {
         public let modTime: TimeInterval
@@ -23,9 +22,9 @@ public final class PDFFileWatcher: @unchecked Sendable {
     private var fileSource: DispatchSourceFileSystemObject?
     private var debounceWork: DispatchWorkItem?
     private var lastSignature: FileSignature?
-    private var selfWriteInProgress: Bool = false
+    private var selfWriteInProgress = false
     private var expectedSelfWrittenSignature: FileSignature?
-    private var isStopped: Bool = false
+    private var isStopped = false
 
     public init(
         url: URL,
@@ -44,83 +43,58 @@ public final class PDFFileWatcher: @unchecked Sendable {
         self.queue = q
     }
 
-    deinit {
-        stop()
+    deinit { stop() }
+
+    private func runSync(_ block: () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { block() }
+        else { queue.sync(execute: block) }
     }
 
     public func start() {
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
             self.lastSignature = Self.readSignature(for: self.fileURL)
-            self.attachDirectoryWatcher()
-            self.attachFileWatcher()
+            self.dirSource = self.makeWatchSource(path: self.fileURL.deletingLastPathComponent().path, mask: [.write, .rename, .extend, .attrib])
+            self.reattachFileWatcher()
         }
     }
 
-    /// Reentrant, idempotent stop safe to invoke from any queue (including deinit on watcher's own queue).
     public func stop() {
-        let cleanup = {
-            guard !self.isStopped else { return }
-            self.isStopped = true
-            self.debounceWork?.cancel()
-            self.debounceWork = nil
-            self.fileSource?.cancel()
-            self.fileSource = nil
-            self.dirSource?.cancel()
-            self.dirSource = nil
-        }
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
-            cleanup()
-        } else {
-            queue.sync(execute: cleanup)
+        runSync {
+            guard !isStopped else { return }
+            isStopped = true
+            debounceWork?.cancel(); debounceWork = nil
+            fileSource?.cancel(); fileSource = nil
+            dirSource?.cancel(); dirSource = nil
         }
     }
 
-    /// Marks the start of a Vellum self-write so interim FS events during atomic replace are paused.
     public func beginSelfWrite() {
-        let work = {
-            self.selfWriteInProgress = true
-            self.debounceWork?.cancel()
-            self.debounceWork = nil
-        }
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
-            work()
-        } else {
-            queue.sync(execute: work)
+        runSync {
+            selfWriteInProgress = true
+            debounceWork?.cancel()
+            debounceWork = nil
         }
     }
 
-    /// Records the exact FileSignature produced by Vellum's self-write so ONLY that exact version
-    /// is skipped, while any subsequent external compiler edit still triggers hot reload.
     public func endSelfWrite(writtenSignature: FileSignature?) {
-        let work = {
-            self.selfWriteInProgress = false
-            if let sig = writtenSignature {
-                let inodeChanged = self.lastSignature?.inode != sig.inode
-                self.expectedSelfWrittenSignature = sig
-                self.lastSignature = sig
-                if inodeChanged && !self.isStopped {
-                    self.attachFileWatcher()
-                }
-            }
-        }
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
-            work()
-        } else {
-            queue.sync(execute: work)
+        runSync {
+            selfWriteInProgress = false
+            guard let sig = writtenSignature else { return }
+            let inodeChanged = lastSignature?.inode != sig.inode
+            expectedSelfWrittenSignature = sig
+            lastSignature = sig
+            if inodeChanged && !isStopped { reattachFileWatcher() }
         }
     }
 
-    /// Synchronizes watcher baseline to a known signature (e.g., when a sibling Split View pane saved the same file).
     public func syncKnownSignature(_ sig: FileSignature) {
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
             let inodeChanged = self.lastSignature?.inode != sig.inode
             self.lastSignature = sig
             self.expectedSelfWrittenSignature = sig
-            if inodeChanged {
-                self.attachFileWatcher()
-            }
+            if inodeChanged { self.reattachFileWatcher() }
         }
     }
 
@@ -131,53 +105,28 @@ public final class PDFFileWatcher: @unchecked Sendable {
         return FileSignature(modTime: mtime, size: UInt64(st.st_size), inode: st.st_ino)
     }
 
-    private func attachDirectoryWatcher() {
-        let dirURL = fileURL.deletingLastPathComponent()
-        let fd = open(dirURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .extend, .attrib],
-            queue: queue
-        )
-        src.setEventHandler { [weak self] in
-            guard let self, !self.isStopped else { return }
-            self.scheduleCheck(delay: max(0.15, self.debounceProvider()), retriesRemaining: 6)
-        }
-        src.setCancelHandler {
-            close(fd)
-        }
-        dirSource = src
-        src.resume()
+    private func reattachFileWatcher() {
+        fileSource?.cancel()
+        fileSource = makeWatchSource(path: fileURL.path, mask: [.write, .extend, .rename, .delete, .attrib])
     }
 
-    private func attachFileWatcher() {
-        fileSource?.cancel()
-        fileSource = nil
-        let fd = open(fileURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename, .delete, .attrib],
-            queue: queue
-        )
+    private func makeWatchSource(path: String, mask: DispatchSource.FileSystemEvent) -> DispatchSourceFileSystemObject? {
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
         src.setEventHandler { [weak self] in
             guard let self, !self.isStopped else { return }
             self.scheduleCheck(delay: max(0.15, self.debounceProvider()), retriesRemaining: 6)
         }
-        src.setCancelHandler {
-            close(fd)
-        }
-        fileSource = src
+        src.setCancelHandler { close(fd) }
         src.resume()
+        return src
     }
 
     private func scheduleCheck(delay: TimeInterval, retriesRemaining: Int) {
         guard !isStopped else { return }
         debounceWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.checkAndTrigger(retriesRemaining: retriesRemaining)
-        }
+        let work = DispatchWorkItem { [weak self] in self?.checkAndTrigger(retriesRemaining: retriesRemaining) }
         debounceWork = work
         queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -185,32 +134,23 @@ public final class PDFFileWatcher: @unchecked Sendable {
     private func checkAndTrigger(retriesRemaining: Int) {
         guard !isStopped, enabledProvider(), !selfWriteInProgress else { return }
         guard let sig = Self.readSignature(for: fileURL) else {
-            if retriesRemaining > 0 {
-                scheduleCheck(delay: 0.25, retriesRemaining: retriesRemaining - 1)
-            }
+            if retriesRemaining > 0 { scheduleCheck(delay: 0.25, retriesRemaining: retriesRemaining - 1) }
             return
         }
-
         if sig == expectedSelfWrittenSignature {
             expectedSelfWrittenSignature = nil
             lastSignature = sig
             return
         }
         guard sig != lastSignature else { return }
-
         guard isCompletePDF(at: fileURL) else {
-            if retriesRemaining > 0 {
-                scheduleCheck(delay: 0.30, retriesRemaining: retriesRemaining - 1)
-            }
+            if retriesRemaining > 0 { scheduleCheck(delay: 0.30, retriesRemaining: retriesRemaining - 1) }
             return
         }
-
         let inodeChanged = lastSignature?.inode != sig.inode
         lastSignature = sig
         expectedSelfWrittenSignature = nil
-        if inodeChanged {
-            attachFileWatcher()
-        }
+        if inodeChanged { reattachFileWatcher() }
         onReload(fileURL, generation)
     }
 
@@ -218,18 +158,12 @@ public final class PDFFileWatcher: @unchecked Sendable {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         guard let header = try? handle.read(upToCount: 8),
-              String(data: header, encoding: .ascii)?.hasPrefix("%PDF-") == true else {
-            return false
-        }
+              String(data: header, encoding: .ascii)?.hasPrefix("%PDF-") == true else { return false }
         let size = (try? handle.seekToEnd()) ?? 0
         guard size > 64 else { return false }
-        let tailLen: UInt64 = min(size, 1024)
-        try? handle.seek(toOffset: size - tailLen)
+        try? handle.seek(toOffset: size - min(size, 1024))
         guard let tail = try? handle.readToEnd(),
-              let tailStr = String(data: tail, encoding: .isoLatin1),
-              tailStr.contains("%%EOF") else {
-            return false
-        }
+              String(data: tail, encoding: .isoLatin1)?.contains("%%EOF") == true else { return false }
         return true
     }
 }

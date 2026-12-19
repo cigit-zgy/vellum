@@ -1,62 +1,38 @@
-import VellumCore
 import AppKit
 import Foundation
 import SwiftUI
+import VellumCore
 
-public enum AppThemeMode: String, CaseIterable, Identifiable {
-    case system
-    case light
-    case dark
-
+public enum AppThemeMode: String, CaseIterable, Identifiable, Sendable {
+    case system, light, dark
     public var id: String { rawValue }
 
-    public func label(english: Bool) -> String {
-        switch self {
-        case .system: return english ? "Follow System" : "跟随系统"
-        case .light: return english ? "Light" : "白天模式"
-        case .dark: return english ? "Dark" : "黑夜模式"
-        }
-    }
-
-    public var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
-
-    public var nsAppearance: NSAppearance? {
-        switch self {
-        case .system: return nil
-        case .light: return NSAppearance(named: .aqua)
-        case .dark: return NSAppearance(named: .darkAqua)
-        }
-    }
+    private static let specs: [Self: (zh: String, en: String, scheme: ColorScheme?, appearanceRaw: String?)] = [
+        .system: ("跟随系统", "Follow System", nil, nil),
+        .light: ("白天模式", "Light", .light, NSAppearance.Name.aqua.rawValue),
+        .dark: ("黑夜模式", "Dark", .dark, NSAppearance.Name.darkAqua.rawValue),
+    ]
+    public func label(english: Bool) -> String { english ? Self.specs[self]!.en : Self.specs[self]!.zh }
+    public var colorScheme: ColorScheme? { Self.specs[self]!.scheme }
+    public var nsAppearance: NSAppearance? { Self.specs[self]!.appearanceRaw.flatMap { NSAppearance(named: NSAppearance.Name($0)) } }
 }
 
-public enum AppLanguage: String, CaseIterable, Identifiable {
-    case system
-    case zhHans
-    case en
-
+public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
+    case system, zhHans, en
     public var id: String { rawValue }
 
-    public func label(english: Bool) -> String {
-        switch self {
-        case .system: return english ? "Follow System" : "跟随系统"
-        case .zhHans: return english ? "Chinese (Simplified)" : "简体中文"
-        case .en: return english ? "English" : "英文"
-        }
-    }
+    private static let labels: [Self: (zh: String, en: String)] = [
+        .system: ("跟随系统", "Follow System"),
+        .zhHans: ("简体中文", "Chinese (Simplified)"),
+        .en: ("英文", "English"),
+    ]
+    public func label(english: Bool) -> String { english ? Self.labels[self]!.en : Self.labels[self]!.zh }
 
     public var isEnglishEffective: Bool {
         switch self {
         case .en: return true
         case .zhHans: return false
-        case .system:
-            let preferred = Locale.preferredLanguages.first?.lowercased() ?? "zh"
-            return !preferred.hasPrefix("zh")
+        case .system: return !(Locale.preferredLanguages.first?.lowercased() ?? "zh").hasPrefix("zh")
         }
     }
 
@@ -69,157 +45,94 @@ public enum AppLanguage: String, CaseIterable, Identifiable {
     }
 }
 
-public enum FullScreenBackgroundStyle: String, CaseIterable, Identifiable {
-    case pureInk
-    case warmCharcoal
-    case matchAppearance
-
+public enum FullScreenBackgroundStyle: String, CaseIterable, Identifiable, Sendable {
+    case pureInk, warmCharcoal, matchAppearance
     public var id: String { rawValue }
 
-    public func label(english: Bool) -> String {
-        switch self {
-        case .pureInk: return english ? "Pure Obsidian" : "纯黑沉浸"
-        case .warmCharcoal: return english ? "Warm Charcoal" : "暖炭护眼"
-        case .matchAppearance: return english ? "Match Paper Mode" : "跟随纸张外观"
-        }
-    }
+    private static let labels: [Self: (zh: String, en: String)] = [
+        .pureInk: ("纯黑沉浸", "Pure Obsidian"),
+        .warmCharcoal: ("暖炭护眼", "Warm Charcoal"),
+        .matchAppearance: ("跟随纸张外观", "Match Paper Mode"),
+    ]
+    public func label(english: Bool) -> String { english ? Self.labels[self]!.en : Self.labels[self]!.zh }
 }
 
-public enum SyncTeXEditorChoice: String, CaseIterable, Identifiable {
-    case auto
-    case cursor
-    case vscode
-    case zed
-    case system
-
+public enum SyncTeXEditorChoice: String, CaseIterable, Identifiable, Sendable {
+    case auto, cursor, vscode, zed, system
     public var id: String { rawValue }
 
-    public func label(english: Bool) -> String {
-        switch self {
-        case .auto: return english ? "Auto Detect" : "自动检测"
-        case .cursor: return "Cursor"
-        case .vscode: return "VS Code"
-        case .zed: return "Zed"
-        case .system: return english ? "System Default" : "系统默认编辑器"
-        }
-    }
+    private static let labels: [Self: (zh: String, en: String)] = [
+        .auto: ("自动检测", "Auto Detect"),
+        .cursor: ("Cursor", "Cursor"),
+        .vscode: ("VS Code", "VS Code"),
+        .zed: ("Zed", "Zed"),
+        .system: ("系统默认编辑器", "System Default"),
+    ]
+    public func label(english: Bool) -> String { english ? Self.labels[self]!.en : Self.labels[self]!.zh }
 }
 
-public enum DefaultZoomPreset: String, CaseIterable, Identifiable {
-    case fitWidth
-    case p100
-    case p125
-    case p150
-
+public enum DefaultZoomPreset: String, CaseIterable, Identifiable, Sendable {
+    case fitWidth, p100, p125, p150
     public var id: String { rawValue }
 
-    public func label(english: Bool) -> String {
-        switch self {
-        case .fitWidth: return english ? "Fit Window" : "适应窗口"
-        case .p100: return "100%"
-        case .p125: return "125%"
-        case .p150: return "150%"
-        }
-    }
-
-    public var scaleFactor: CGFloat? {
-        switch self {
-        case .fitWidth: return nil
-        case .p100: return 1.0
-        case .p125: return 1.25
-        case .p150: return 1.50
-        }
-    }
+    private static let specs: [Self: (zh: String, en: String, scale: CGFloat?)] = [
+        .fitWidth: ("适应窗口", "Fit Window", nil),
+        .p100: ("100%", "100%", 1.0),
+        .p125: ("125%", "125%", 1.25),
+        .p150: ("150%", "150%", 1.50),
+    ]
+    public func label(english: Bool) -> String { english ? Self.specs[self]!.en : Self.specs[self]!.zh }
+    public var scaleFactor: CGFloat? { Self.specs[self]!.scale }
 }
 
-/// 4-color PDF Expert-style highlighter palette with customizable HEX overrides persisted in UserDefaults.
-/// Default order & HEX values per Vellum spec: #73FDFF, #FFFC79, #04E472, #FF8AD8.
+/// 4-color highlighter palette backed directly by `VellumCore.AnnotationPaletteSlot` & `AnnotationPaletteCodec` (SSOT).
 public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendable {
-    case cyan
-    case yellow
-    case green
-    case pink
-
+    case cyan, yellow, green, pink
     public var id: String { rawValue }
 
-    public func label(english: Bool) -> String {
-        switch self {
-        case .cyan:   return english ? "Cyan" : "冰青"
-        case .yellow: return english ? "Yellow" : "亮黄"
-        case .green:  return english ? "Green" : "翠绿"
-        case .pink:   return english ? "Pink" : "粉红"
-        }
-    }
+    private static let labels: [Self: (zh: String, en: String)] = [
+        .cyan: ("冰青", "Cyan"), .yellow: ("亮黄", "Yellow"), .green: ("翠绿", "Green"), .pink: ("粉红", "Pink")
+    ]
+    private var slot: AnnotationPaletteSlot { AnnotationPaletteSlot(rawValue: rawValue)! }
+    fileprivate var customDefaultsKey: String { "vellum.annotationColorHex.\(rawValue)" }
 
-    public var defaultHex: String {
-        switch self {
-        case .cyan:   return "73FDFF"
-        case .yellow: return "FFFC79"
-        case .green:  return "04E472"
-        case .pink:   return "FF8AD8"
-        }
-    }
-
-    private var customDefaultsKey: String { "vellum.annotationColorHex.\(rawValue)" }
+    public func label(english: Bool) -> String { english ? Self.labels[self]!.en : Self.labels[self]!.zh }
+    public var defaultHex: String { slot.defaultHex }
 
     public var hexString: String {
         if let saved = UserDefaults.standard.string(forKey: customDefaultsKey),
-           Self.parseHex(saved) != nil {
-            return saved.uppercased()
+           let parsed = AnnotationPaletteCodec.parseHex(saved) {
+            return AnnotationPaletteCodec.formatHex(parsed)
         }
         return defaultHex
     }
 
     public var rgb: (r: CGFloat, g: CGFloat, b: CGFloat) {
-        Self.parseHex(hexString) ?? Self.parseHex(defaultHex)!
+        let t = AnnotationPaletteCodec.parseHex(hexString) ?? slot.defaultRGB
+        return (CGFloat(t.r), CGFloat(t.g), CGFloat(t.b))
     }
 
     public static func parseHex(_ hex: String) -> (r: CGFloat, g: CGFloat, b: CGFloat)? {
-        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
-        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return nil }
-        let r = CGFloat((value >> 16) & 0xFF) / 255.0
-        let g = CGFloat((value >> 8) & 0xFF) / 255.0
-        let b = CGFloat(value & 0xFF) / 255.0
-        return (r, g, b)
+        AnnotationPaletteCodec.parseHex(hex).map { (CGFloat($0.r), CGFloat($0.g), CGFloat($0.b)) }
     }
 
     public static func hexFromNSColor(_ color: NSColor) -> String? {
         guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
-        let r = Int((max(0, min(1, srgb.redComponent)) * 255).rounded())
-        let g = Int((max(0, min(1, srgb.greenComponent)) * 255).rounded())
-        let b = Int((max(0, min(1, srgb.blueComponent)) * 255).rounded())
-        return String(format: "%02X%02X%02X", r, g, b)
+        return AnnotationPaletteCodec.formatHex(RGBTuple(r: Double(srgb.redComponent), g: Double(srgb.greenComponent), b: Double(srgb.blueComponent)))
     }
 
-    public var swiftUIColor: Color {
-        let c = rgb
-        return Color(red: c.r, green: c.g, blue: c.b)
-    }
-
-    public func nsColor(alpha: CGFloat = 1.0) -> NSColor {
-        let c = rgb
-        return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: alpha)
-    }
+    public var swiftUIColor: Color { let c = rgb; return Color(red: c.r, green: c.g, blue: c.b) }
+    public func nsColor(alpha: CGFloat = 1.0) -> NSColor { let c = rgb; return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: alpha) }
 
     public static func nearest(to color: NSColor?) -> AnnotationColor {
         guard let srgb = color?.usingColorSpace(.sRGB) else { return .cyan }
-        let r = srgb.redComponent
-        let g = srgb.greenComponent
-        let b = srgb.blueComponent
-        var best: AnnotationColor = .cyan
-        var bestDist = CGFloat.greatestFiniteMagnitude
-        for candidate in AnnotationColor.allCases {
-            let c = candidate.rgb
-            let dr = r - c.r
-            let dg = g - c.g
-            let db = b - c.b
-            let dist = dr * dr + dg * dg + db * db
-            if dist < bestDist {
-                bestDist = dist
-                best = candidate
-            }
-        }
-        return best
+        let (r, g, b) = (srgb.redComponent, srgb.greenComponent, srgb.blueComponent)
+        return allCases.min { lhs, rhs in
+            let lc = lhs.rgb, rc = rhs.rgb
+            let dl = (r - lc.r) * (r - lc.r) + (g - lc.g) * (g - lc.g) + (b - lc.b) * (b - lc.b)
+            let dr = (r - rc.r) * (r - rc.r) + (g - rc.g) * (g - rc.g) + (b - rc.b) * (b - rc.b)
+            return dl < dr
+        } ?? .cyan
     }
 }
 
@@ -227,29 +140,44 @@ public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendab
 public final class AppSettings: ObservableObject {
     public static let shared = AppSettings()
 
-    private let defaults = UserDefaults.standard
+    private enum DefaultsSpec {
+        static let language: AppLanguage = .system
+        static let appTheme: AppThemeMode = .system
+        static let appearance: ReadingAppearance = .original
+        static let warmthIntensity: Double = 1.0
+        static let darkContrast: Double = 0.88
+        static let enableLiquidGlass: Bool = true
+        static let glassTintOpacity: Double = 0.82
+        static let showStatusToast: Bool = true
+        static let fullScreenBackground: FullScreenBackgroundStyle = .pureInk
+        static let annotationColor: AnnotationColor = .cyan
+        static let highlightOpacity: Double = 0.50
+        static let autoSaveAnnotations: Bool = true
+        static let defaultLayout: DisplayLayoutMode = .continuous
+        static let defaultZoomPreset: DefaultZoomPreset = .fitWidth
+        static let rememberPosition: Bool = true
+        static let rememberWindowSize: Bool = false
+    }
 
-    // Language & Theme
+    private let defaults = UserDefaults.standard
+    @Published public var needsRelaunchForSystemMenus: Bool = false
+    public var isResettingDefaults: Bool = false
+    @Published public var annotationPaletteVersion: Int = 0
+
+    public let autoHotReload: Bool = true
+    public let hotReloadDebounce: Double = 0.15
+    public let syncTeXEditor: SyncTeXEditorChoice = .auto
+
     @Published public var language: AppLanguage {
         didSet {
             defaults.set(language.rawValue, forKey: "vellum.language")
             syncAppleLanguages()
-            if language != oldValue {
-                needsRelaunchForSystemMenus = true
-            }
+            if language != oldValue { needsRelaunchForSystemMenus = true }
         }
     }
-    @Published public var needsRelaunchForSystemMenus: Bool = false
-    public var isResettingDefaults: Bool = false
-
     @Published public var appTheme: AppThemeMode {
-        didSet {
-            defaults.set(appTheme.rawValue, forKey: "vellum.appTheme")
-            applyAppTheme()
-        }
+        didSet { defaults.set(appTheme.rawValue, forKey: "vellum.appTheme"); applyAppTheme() }
     }
-
-    // Appearance & Liquid Glass (explicit toggle + macOS-style opacity/frost slider)
     @Published public var defaultAppearance: ReadingAppearance {
         didSet { defaults.set(defaultAppearance.rawValue, forKey: "vellum.appearance") }
     }
@@ -262,7 +190,6 @@ public final class AppSettings: ObservableObject {
     @Published public var enableLiquidGlass: Bool {
         didSet { defaults.set(enableLiquidGlass, forKey: "vellum.enableLiquidGlass") }
     }
-    /// Controls frosted tint opacity over Liquid Glass (0.15 = pure macOS clear glass ... 0.92 = high-contrast frosted mask).
     @Published public var glassTintOpacity: Double {
         didSet { defaults.set(glassTintOpacity, forKey: "vellum.glassTintOpacity") }
     }
@@ -272,25 +199,15 @@ public final class AppSettings: ObservableObject {
     @Published public var fullScreenBackground: FullScreenBackgroundStyle {
         didSet { defaults.set(fullScreenBackground.rawValue, forKey: "vellum.fullScreenBackground") }
     }
-
-    // Annotations
     @Published public var defaultAnnotationColor: AnnotationColor {
         didSet { defaults.set(defaultAnnotationColor.rawValue, forKey: "vellum.defaultAnnotationColorV3") }
     }
-    @Published public var annotationPaletteVersion: Int = 0
     @Published public var highlightOpacity: Double {
         didSet { defaults.set(highlightOpacity, forKey: "vellum.highlightOpacityV2") }
     }
     @Published public var autoSaveAnnotations: Bool {
         didSet { defaults.set(autoSaveAnnotations, forKey: "vellum.autoSaveAnnotations") }
     }
-
-    // Hot Reload & SyncTeX — locked per spec (ON, 0.15s debounce, auto-detect editor)
-    public let autoHotReload: Bool = true
-    public let hotReloadDebounce: Double = 0.15
-    public let syncTeXEditor: SyncTeXEditorChoice = .auto
-
-    // Reading Defaults
     @Published public var defaultLayout: DisplayLayoutMode {
         didSet { defaults.set(defaultLayout.rawValue, forKey: "vellum.defaultLayout") }
     }
@@ -306,103 +223,88 @@ public final class AppSettings: ObservableObject {
 
     public var isEnglish: Bool { language.isEnglishEffective }
     public var effectiveLocale: Locale { language.locale }
-
-    public func t(_ zh: String, _ en: String) -> String {
-        isEnglish ? en : zh
-    }
+    public func t(_ zh: String, _ en: String) -> String { isEnglish ? en : zh }
 
     public func setCustomColor(_ color: Color, for swatch: AnnotationColor) {
-        let nsColor = NSColor(color)
-        guard let hex = AnnotationColor.hexFromNSColor(nsColor) else { return }
-        defaults.set(hex, forKey: "vellum.annotationColorHex.\(swatch.rawValue)")
+        guard let hex = AnnotationColor.hexFromNSColor(NSColor(color)) else { return }
+        defaults.set(hex, forKey: swatch.customDefaultsKey)
         annotationPaletteVersion += 1
     }
 
     public func resetAnnotationColors() {
-        for swatch in AnnotationColor.allCases {
-            defaults.removeObject(forKey: "vellum.annotationColorHex.\(swatch.rawValue)")
-        }
+        for swatch in AnnotationColor.allCases { defaults.removeObject(forKey: swatch.customDefaultsKey) }
         annotationPaletteVersion += 1
     }
 
     private init() {
-        self.language = AppLanguage(rawValue: defaults.string(forKey: "vellum.language") ?? "") ?? .system
-        self.appTheme = AppThemeMode(rawValue: defaults.string(forKey: "vellum.appTheme") ?? "") ?? .system
-        self.defaultAppearance = ReadingAppearance(rawValue: defaults.string(forKey: "vellum.appearance") ?? "") ?? .original
-        let savedWarmth = defaults.object(forKey: "vellum.warmthIntensity") as? Double
-        self.warmthIntensity = savedWarmth ?? 1.0
-        let savedContrast = defaults.object(forKey: "vellum.darkContrast") as? Double
-        self.darkContrast = savedContrast ?? 0.88
-        self.enableLiquidGlass = (defaults.object(forKey: "vellum.enableLiquidGlass") as? Bool) ?? true
-        let savedGlassOpacity = defaults.object(forKey: "vellum.glassTintOpacity") as? Double
-        self.glassTintOpacity = savedGlassOpacity ?? 0.82
-        self.showStatusToast = (defaults.object(forKey: "vellum.showStatusToast") as? Bool) ?? true
-        self.fullScreenBackground = FullScreenBackgroundStyle(rawValue: defaults.string(forKey: "vellum.fullScreenBackground") ?? "") ?? .pureInk
+        let ud = UserDefaults.standard
+        func rawEnum<T: RawRepresentable>(_ key: String, _ fallback: T) -> T where T.RawValue == String {
+            guard let raw = ud.string(forKey: key), let parsed = T(rawValue: raw) else { return fallback }
+            return parsed
+        }
+        language = rawEnum("vellum.language", DefaultsSpec.language)
+        appTheme = rawEnum("vellum.appTheme", DefaultsSpec.appTheme)
+        defaultAppearance = rawEnum("vellum.appearance", DefaultsSpec.appearance)
+        warmthIntensity = (ud.object(forKey: "vellum.warmthIntensity") as? Double) ?? DefaultsSpec.warmthIntensity
+        darkContrast = (ud.object(forKey: "vellum.darkContrast") as? Double) ?? DefaultsSpec.darkContrast
+        enableLiquidGlass = (ud.object(forKey: "vellum.enableLiquidGlass") as? Bool) ?? DefaultsSpec.enableLiquidGlass
+        glassTintOpacity = (ud.object(forKey: "vellum.glassTintOpacity") as? Double) ?? DefaultsSpec.glassTintOpacity
+        showStatusToast = (ud.object(forKey: "vellum.showStatusToast") as? Bool) ?? DefaultsSpec.showStatusToast
+        fullScreenBackground = rawEnum("vellum.fullScreenBackground", DefaultsSpec.fullScreenBackground)
+        defaultAnnotationColor = rawEnum("vellum.defaultAnnotationColorV3", DefaultsSpec.annotationColor)
+        highlightOpacity = (ud.object(forKey: "vellum.highlightOpacityV2") as? Double) ?? DefaultsSpec.highlightOpacity
+        autoSaveAnnotations = (ud.object(forKey: "vellum.autoSaveAnnotations") as? Bool) ?? DefaultsSpec.autoSaveAnnotations
+        defaultLayout = rawEnum("vellum.defaultLayout", DefaultsSpec.defaultLayout)
+        defaultZoomPreset = rawEnum("vellum.defaultZoomPreset", DefaultsSpec.defaultZoomPreset)
+        rememberPosition = (ud.object(forKey: "vellum.rememberPosition") as? Bool) ?? DefaultsSpec.rememberPosition
+        rememberWindowSize = (ud.object(forKey: "vellum.rememberWindowSize") as? Bool) ?? DefaultsSpec.rememberWindowSize
 
-        self.defaultAnnotationColor = AnnotationColor(rawValue: defaults.string(forKey: "vellum.defaultAnnotationColorV3") ?? "") ?? .cyan
-        let savedOpacity = defaults.object(forKey: "vellum.highlightOpacityV2") as? Double
-        self.highlightOpacity = savedOpacity ?? 0.50
-        self.autoSaveAnnotations = (defaults.object(forKey: "vellum.autoSaveAnnotations") as? Bool) ?? true
-
-        defaults.set(true, forKey: "vellum.autoHotReload")
-        defaults.set(0.15, forKey: "vellum.hotReloadDebounce")
-
-        self.defaultLayout = DisplayLayoutMode(rawValue: defaults.string(forKey: "vellum.defaultLayout") ?? "") ?? .continuous
-        self.defaultZoomPreset = DefaultZoomPreset(rawValue: defaults.string(forKey: "vellum.defaultZoomPreset") ?? "") ?? .fitWidth
-        self.rememberPosition = (defaults.object(forKey: "vellum.rememberPosition") as? Bool) ?? true
-        self.rememberWindowSize = (defaults.object(forKey: "vellum.rememberWindowSize") as? Bool) ?? false
-
+        ud.set(true, forKey: "vellum.autoHotReload")
+        ud.set(0.15, forKey: "vellum.hotReloadDebounce")
         syncAppleLanguages()
     }
 
     public func syncAppleLanguages() {
         switch language {
-        case .system:
-            defaults.removeObject(forKey: "AppleLanguages")
-        case .zhHans:
-            defaults.set(["zh-Hans"], forKey: "AppleLanguages")
-        case .en:
-            defaults.set(["en"], forKey: "AppleLanguages")
+        case .system: defaults.removeObject(forKey: "AppleLanguages")
+        case .zhHans: defaults.set(["zh-Hans"], forKey: "AppleLanguages")
+        case .en: defaults.set(["en"], forKey: "AppleLanguages")
         }
     }
 
     public func relaunchApplication() {
         syncAppleLanguages()
         defaults.synchronize()
-        let bundleURL = Bundle.main.bundleURL
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { app, error in
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, error in
             DispatchQueue.main.async {
-                guard app != nil, error == nil else { return }
-                NSApp.terminate(nil)
+                if app != nil, error == nil { NSApp.terminate(nil) }
             }
         }
     }
 
-    public func applyAppTheme() {
-        NSApp?.appearance = appTheme.nsAppearance
-    }
+    public func applyAppTheme() { NSApp?.appearance = appTheme.nsAppearance }
 
     public func resetToDefaults() {
         isResettingDefaults = true
         defer { isResettingDefaults = false }
-        language = .system
-        appTheme = .system
-        warmthIntensity = 1.0
-        darkContrast = 0.88
-        defaultAppearance = .original
-        enableLiquidGlass = true
-        glassTintOpacity = 0.82
-        showStatusToast = true
-        fullScreenBackground = .pureInk
-        defaultAnnotationColor = .cyan
+        language = DefaultsSpec.language
+        appTheme = DefaultsSpec.appTheme
+        warmthIntensity = DefaultsSpec.warmthIntensity
+        darkContrast = DefaultsSpec.darkContrast
+        defaultAppearance = DefaultsSpec.appearance
+        enableLiquidGlass = DefaultsSpec.enableLiquidGlass
+        glassTintOpacity = DefaultsSpec.glassTintOpacity
+        showStatusToast = DefaultsSpec.showStatusToast
+        fullScreenBackground = DefaultsSpec.fullScreenBackground
+        defaultAnnotationColor = DefaultsSpec.annotationColor
         resetAnnotationColors()
-        highlightOpacity = 0.50
-        autoSaveAnnotations = true
-        defaultLayout = .continuous
-        defaultZoomPreset = .fitWidth
-        rememberPosition = true
-        rememberWindowSize = false
+        highlightOpacity = DefaultsSpec.highlightOpacity
+        autoSaveAnnotations = DefaultsSpec.autoSaveAnnotations
+        defaultLayout = DefaultsSpec.defaultLayout
+        defaultZoomPreset = DefaultsSpec.defaultZoomPreset
+        rememberPosition = DefaultsSpec.rememberPosition
+        rememberWindowSize = DefaultsSpec.rememberWindowSize
     }
 }

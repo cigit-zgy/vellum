@@ -16,6 +16,7 @@ since: 2026-12-06
 | [`vellum-ux-fixes`](topics/vellum-ux-fixes.md) | Vellum 交互与视觉精修 | 搜索精确匹配、Contact Sheet 缩放过渡、侧栏满宽圆角高亮与无边框页码浮层 | 已结束 | [261209](261209.md) |
 | [`liquid-glass-reflow`](topics/liquid-glass-reflow.md) | 液态玻璃与实动重排 | 统一液态玻璃顶栏、下拉自动收起、滚动联动缩略图、实时避让重排与零水平边距画布 | 已结束 | [261210](261210.md) |
 | [`coreml-hover-peek`](topics/coreml-hover-peek.md) | 端侧 CoreML 与 MinerU 矢量悬停预览 | 内置 INT8 DocLayout-YOLO 模型与 MinerU CGPDFScanner 矢量吸附内核，支持 300 DPI 超采样及多图表并列网格预览 | 活跃 | [261219](261219.md) |
+| [`indexer-and-state-architecture`](topics/indexer-and-state-architecture.md) | 学术索引、原子安全与状态机架构收敛 | 统一零回溯 UTF-16 单遍学术索引、直立双射页面切片代数、失败闭合原子落盘沙箱与显式阅读器状态流转机 | 活跃 | [261220](261220.md) |
 | [`repo-governance`](topics/repo-governance.md) | 仓库目录树与协作治理 | 按 skill-zgy 规范统一七目录结构、登记 SwiftPM 根目录例外、收拢构建产物并无损归档工作与运行日志 | 活跃 | [261220](261220.md) |
 
 ## 月度索引

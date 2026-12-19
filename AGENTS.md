@@ -9,7 +9,7 @@ Vellum 是面向科研人员与 LaTeX / Typst 作者的 macOS 原生（`Swift 6`
 
 1. 编译 Release 应用包（输出至 `tmp/build/Vellum.app`，可选跳过 `/Applications` 安装）：
    `./scripts/build_app.sh --skip-install`
-2. 运行 `VellumCore` 确定性属性、安全边界与性能基准测试套件（23 组）：
+2. 运行 `VellumCore` 确定性属性、安全边界与性能基准测试套件（28 组）：
    `swift build --disable-sandbox -c release --product VellumTestRunner && ./.build/release/VellumTestRunner`
 3. 打包自包含压缩磁盘镜像（输出至 `tmp/build/Vellum-<version>-macOS-arm64.dmg`）：
    `./scripts/package_dmg.sh --skip-build --no-install`

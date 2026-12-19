@@ -1,56 +1,28 @@
-import VellumCore
 import AppKit
 import Foundation
 import PDFKit
+import VellumCore
 
-/// Supported PDF Expert-style annotation types.
 public enum AnnotationKind: String, CaseIterable, Identifiable, Sendable {
-    case highlight
-    case underline
-    case strikeOut
-    case rectangle
-
+    case highlight, underline, strikeOut, rectangle
     public var id: String { rawValue }
 
-    public var pdfSubtype: PDFAnnotationSubtype {
-        switch self {
-        case .highlight: return .highlight
-        case .underline: return .underline
-        case .strikeOut: return .strikeOut
-        case .rectangle: return .square
-        }
-    }
+    private static let specs: [Self: (subtypeRaw: String, pdfType: String, icon: String, zh: String, en: String)] = [
+        .highlight: (PDFAnnotationSubtype.highlight.rawValue, "Highlight", "highlighter", "荧光高亮", "Highlight"),
+        .underline: (PDFAnnotationSubtype.underline.rawValue, "Underline", "underline", "下划线", "Underline"),
+        .strikeOut: (PDFAnnotationSubtype.strikeOut.rawValue, "StrikeOut", "strikethrough", "删除线", "Strikethrough"),
+        .rectangle: (PDFAnnotationSubtype.square.rawValue, "Square", "rectangle.dashed", "区域框选", "Area Box"),
+    ]
 
-    public var iconName: String {
-        switch self {
-        case .highlight: return "highlighter"
-        case .underline: return "underline"
-        case .strikeOut: return "strikethrough"
-        case .rectangle: return "rectangle.dashed"
-        }
-    }
-
-    public func label(english: Bool) -> String {
-        switch self {
-        case .highlight: return english ? "Highlight" : "荧光高亮"
-        case .underline: return english ? "Underline" : "下划线"
-        case .strikeOut: return english ? "Strikethrough" : "删除线"
-        case .rectangle: return english ? "Area Box" : "区域框选"
-        }
-    }
-
-    public var isTextMarkup: Bool {
-        self != .rectangle
-    }
+    public var pdfSubtype: PDFAnnotationSubtype { PDFAnnotationSubtype(rawValue: Self.specs[self]!.subtypeRaw) }
+    public var pdfTypeName: String { Self.specs[self]!.pdfType }
+    public var iconName: String { Self.specs[self]!.icon }
+    public func label(english: Bool) -> String { english ? Self.specs[self]!.en : Self.specs[self]!.zh }
+    public var isTextMarkup: Bool { self != .rectangle }
 
     public static func from(annotation: PDFAnnotation) -> AnnotationKind? {
-        switch annotation.type {
-        case "Highlight": return .highlight
-        case "Underline": return .underline
-        case "StrikeOut": return .strikeOut
-        case "Square": return .rectangle
-        default: return nil
-        }
+        guard let t = annotation.type else { return nil }
+        return allCases.first { specs[$0]!.pdfType == t }
     }
 }
 
@@ -78,12 +50,9 @@ public struct ExistingAnnotationContext {
     public let kind: AnnotationKind
     public let color: AnnotationColor
     public let anchorPoint: CGPoint
-    /// Opens the note editor immediately (used by "Highlight & add note").
     public var openNoteEditor: Bool = false
 }
 
-/// Unified chronological undo entry covering both annotations and page structure edits,
-/// tagged with `documentGeneration` so external hot-reloads cleanly invalidate stale history.
 public struct DocumentUndoEntry {
     public let generation: Int
     public let payload: Payload
@@ -91,31 +60,15 @@ public struct DocumentUndoEntry {
     public enum Payload {
         case addedAnnotation(page: PDFPage, annotation: PDFAnnotation)
         case removedAnnotation(page: PDFPage, annotation: PDFAnnotation)
-        case modifiedAnnotation(
-            annotation: PDFAnnotation,
-            oldColor: NSColor,
-            oldInterior: NSColor?,
-            oldType: String?,
-            oldContents: String?
-        )
-        /// Whole-document snapshot taken before a destructive page edit. `bookmarkIndexMap` records where each
-        /// bookmark was before the edit, so bookmarks can follow their pages when the edit is undone.
+        case modifiedAnnotation(annotation: PDFAnnotation, oldColor: NSColor, oldInterior: NSColor?, oldType: String?, oldContents: String?)
         case documentSnapshot(Data, bookmarkIndexMap: [UUID: Int])
-        /// Lightweight structural undo for page insertion/paste (avoids full-PDF serialization on MainActor).
         case insertedPages(indices: [Int])
-        /// Lightweight structural undo for page rotation.
         case rotatedPages(indices: [Int], deltaDegrees: Int)
-        /// Venn-merged text markup replacement (restores absorbed annotations and removes merged one).
         case replacedAnnotations(page: PDFPage, added: PDFAnnotation, removed: [PDFAnnotation])
     }
 }
 
-/// Custom PDF markup renderer for newly created Vellum Highlight/Underline/StrikeOut annotations:
-/// - Preserves exact text-line quads (no vertical bloat baked into quads, so switching
-///   Highlight <-> Underline <-> StrikeOut always uses exact consistent geometry!)
-/// - Properly transforms into displayBox coordinates (handles non-zero CropBox origins accurately!)
-/// - Draws crisp 5pt rounded-rect multiply highlights with snug PDF Expert padding, and 1.5pt underline/strikeout lines.
-/// Loaded pre-existing PDF annotations are left untouched so their original flags/metadata are never rewritten.
+/// Custom PDF markup renderer preserving exact text-line quads and non-zero CropBox origin translation.
 public final class VellumMarkupAnnotation: PDFAnnotation {
     public override func draw(with box: PDFDisplayBox, in context: CGContext) {
         let rects = AnnotationEngine.quadRectsInPageSpace(for: self)
@@ -123,14 +76,9 @@ public final class VellumMarkupAnnotation: PDFAnnotation {
             super.draw(with: box, in: context)
             return
         }
-
         context.saveGState()
-        // Account for non-zero displayBox origin (e.g., PDFs with shifted CropBox)
-        if let page {
-            let boxOrigin = page.bounds(for: box).origin
-            if boxOrigin != .zero {
-                context.translateBy(x: -boxOrigin.x, y: -boxOrigin.y)
-            }
+        if let origin = page?.bounds(for: box).origin, origin != .zero {
+            context.translateBy(x: -origin.x, y: -origin.y)
         }
 
         switch type {
@@ -139,102 +87,71 @@ public final class VellumMarkupAnnotation: PDFAnnotation {
             context.setFillColor(color.cgColor)
             let crop = page?.bounds(for: box)
             for raw in rects {
-                let padY = max(1.0, raw.height * 0.08)
-                let padX: CGFloat = 1.4
-                var rect = raw.insetBy(dx: -padX, dy: -padY)
+                var rect = raw.insetBy(dx: -1.4, dy: -max(1.0, raw.height * 0.08))
                 if let crop { rect = rect.intersection(crop) }
                 let radius = min(5.0, min(rect.width, rect.height) * 0.35)
-                let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-                context.addPath(path)
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
                 context.fillPath()
             }
-
-        case "Underline":
+        case "Underline", "StrikeOut":
+            let isUnderline = (type == "Underline")
             context.setStrokeColor(color.cgColor)
             context.setLineWidth(1.5)
             context.setLineCap(.round)
             for rect in rects {
-                let y = rect.minY + 1.0
+                let y = isUnderline ? (rect.minY + 1.0) : rect.midY
                 context.move(to: CGPoint(x: rect.minX, y: y))
                 context.addLine(to: CGPoint(x: rect.maxX, y: y))
             }
             context.strokePath()
-
-        case "StrikeOut":
-            context.setStrokeColor(color.cgColor)
-            context.setLineWidth(1.5)
-            context.setLineCap(.round)
-            for rect in rects {
-                let y = rect.midY
-                context.move(to: CGPoint(x: rect.minX, y: y))
-                context.addLine(to: CGPoint(x: rect.maxX, y: y))
-            }
-            context.strokePath()
-
         default:
             context.restoreGState()
             super.draw(with: box, in: context)
             return
         }
-
         context.restoreGState()
     }
 }
 
-/// Factory & utilities for ISO 32000-compliant PDFKit annotations.
 public enum AnnotationEngine {
-    /// Extracts individual line bounding boxes in page space from an annotation's quadrilateralPoints.
     public static func quadRectsInPageSpace(for annot: PDFAnnotation) -> [CGRect] {
-        if let quads = annot.quadrilateralPoints, quads.count >= 4 {
-            var result: [CGRect] = []
-            var idx = 0
-            while idx + 3 < quads.count {
-                let pts = (0..<4).map { quads[idx + $0].pointValue }
-                let minX = pts.map(\.x).min() ?? 0
-                let maxX = pts.map(\.x).max() ?? 0
-                let minY = pts.map(\.y).min() ?? 0
-                let maxY = pts.map(\.y).max() ?? 0
-                result.append(CGRect(
-                    x: annot.bounds.minX + minX,
-                    y: annot.bounds.minY + minY,
-                    width: max(1, maxX - minX),
-                    height: max(1, maxY - minY)
-                ))
-                idx += 4
-            }
-            return result
+        guard let quads = annot.quadrilateralPoints, quads.count >= 4 else { return [annot.bounds] }
+        var result: [CGRect] = []
+        var idx = 0
+        while idx + 3 < quads.count {
+            let pts = (0..<4).map { quads[idx + $0].pointValue }
+            let xs = pts.map(\.x), ys = pts.map(\.y)
+            let minX = xs.min() ?? 0, maxX = xs.max() ?? 0, minY = ys.min() ?? 0, maxY = ys.max() ?? 0
+            result.append(CGRect(x: annot.bounds.minX + minX, y: annot.bounds.minY + minY, width: max(1, maxX - minX), height: max(1, maxY - minY)))
+            idx += 4
         }
-        return [annot.bounds]
+        return result
     }
 
-    /// Accurate per-quad hit test so clicking whitespace between lines of a multi-line annotation
-    /// does not falsely select the annotation.
+    /// Unified per-quad quoted-text extractor shared across sidebar index and copy-annotation actions.
+    public static func extractQuotedText(for annot: PDFAnnotation, on page: PDFPage) -> String {
+        let quads = quadRectsInPageSpace(for: annot)
+        let pieces = quads.isEmpty
+            ? [page.selection(for: annot.bounds)?.string].compactMap { $0 }
+            : quads.compactMap { page.selection(for: $0.insetBy(dx: 0, dy: $0.height * 0.2))?.string }
+        return pieces.joined(separator: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static func hitTest(annotation: PDFAnnotation, atPagePoint pt: NSPoint, tolerance: CGFloat = 4.0) -> Bool {
         guard let kind = AnnotationKind.from(annotation: annotation) else { return false }
-        if kind.isTextMarkup {
-            let lineRects = quadRectsInPageSpace(for: annotation)
-            return lineRects.contains { $0.insetBy(dx: -tolerance, dy: -tolerance).contains(pt) }
-        }
-        return annotation.bounds.insetBy(dx: -tolerance, dy: -tolerance).contains(pt)
-    }
-
-    /// Merges overlapping or adjacent same-line rects into clean non-overlapping Venn-union intervals.
-    private static func mergeLineRects(_ rects: [CGRect]) -> [CGRect] {
-        AnnotationGeometry.mergeLineRects(rects)
+        let targets = kind.isTextMarkup ? quadRectsInPageSpace(for: annotation) : [annotation.bounds]
+        return targets.contains { $0.insetBy(dx: -tolerance, dy: -tolerance).contains(pt) }
     }
 
     private static func rectsOverlapOrTouch(_ a: [CGRect], _ b: [CGRect]) -> Bool {
-        for ra in a {
+        a.contains { ra in
             let expanded = ra.insetBy(dx: -4.0, dy: -1.5)
-            for rb in b {
-                if expanded.intersects(rb) { return true }
-            }
+            return b.contains { expanded.intersects($0) }
         }
-        return false
     }
 
-    /// Creates text markup with Venn-diagram union merging: overlapping/touching annotations of the same kind
-    /// on the same page fuse into a single clean annotation instead of stacking duplicates.
     public static func createTextMarkup(
         from selection: PDFSelection,
         kind: AnnotationKind,
@@ -242,11 +159,9 @@ public enum AnnotationEngine {
         highlightOpacity: Double
     ) -> [(page: PDFPage, annotation: PDFAnnotation, removed: [PDFAnnotation])] {
         guard kind.isTextMarkup else { return [] }
-        let lineSelections = selection.selectionsByLine()
-        let effectiveLines = lineSelections.isEmpty ? [selection] : lineSelections
-
+        let lines = selection.selectionsByLine()
         var rectsByPage: [(page: PDFPage, rects: [CGRect])] = []
-        for line in effectiveLines {
+        for line in (lines.isEmpty ? [selection] : lines) {
             for page in line.pages {
                 let raw = line.bounds(for: page)
                 guard !raw.isNull, !raw.isEmpty, raw.width > 0.5, raw.height > 0.5 else { continue }
@@ -259,64 +174,42 @@ public enum AnnotationEngine {
         }
 
         var created: [(page: PDFPage, annotation: PDFAnnotation, removed: [PDFAnnotation])] = []
-        for group in rectsByPage {
-            guard !group.rects.isEmpty else { continue }
-            var combinedRects = group.rects
+        for group in rectsByPage where !group.rects.isEmpty {
+            var combined = group.rects
             var absorbed: [PDFAnnotation] = []
-            var preservedNotes: [String] = []
+            var notes: [String] = []
 
-            for existing in group.page.annotations {
-                guard AnnotationKind.from(annotation: existing) == kind else { continue }
-                let existingQuads = quadRectsInPageSpace(for: existing)
-                if rectsOverlapOrTouch(combinedRects, existingQuads) {
+            for existing in group.page.annotations where AnnotationKind.from(annotation: existing) == kind {
+                let quads = quadRectsInPageSpace(for: existing)
+                if rectsOverlapOrTouch(combined, quads) {
                     absorbed.append(existing)
-                    combinedRects.append(contentsOf: existingQuads)
+                    combined.append(contentsOf: quads)
                     if let note = existing.contents?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                        preservedNotes.append(note)
+                        notes.append(note)
                     }
                 }
             }
 
-            let mergedRects = mergeLineRects(combinedRects)
-            guard let first = mergedRects.first else { continue }
-            let textUnion = mergedRects.dropFirst().reduce(first) { $0.union($1) }
-            let drawBounds = textUnion.insetBy(dx: -2.0, dy: -3.0)
+            let merged = AnnotationGeometry.mergeLineRects(combined)
+            guard let first = merged.first else { continue }
+            let drawBounds = merged.dropFirst().reduce(first, { $0.union($1) }).insetBy(dx: -2.0, dy: -3.0)
             let annot = VellumMarkupAnnotation(bounds: drawBounds, forType: kind.pdfSubtype, withProperties: nil)
-
-            var quadValues: [NSValue] = []
-            for r in mergedRects {
-                let x0 = r.minX - drawBounds.minX
-                let x1 = r.maxX - drawBounds.minX
-                let y0 = r.minY - drawBounds.minY
-                let y1 = r.maxY - drawBounds.minY
-                quadValues.append(NSValue(point: NSPoint(x: x0, y: y1)))
-                quadValues.append(NSValue(point: NSPoint(x: x1, y: y1)))
-                quadValues.append(NSValue(point: NSPoint(x: x0, y: y0)))
-                quadValues.append(NSValue(point: NSPoint(x: x1, y: y0)))
+            annot.quadrilateralPoints = merged.flatMap { r -> [NSValue] in
+                let x0 = r.minX - drawBounds.minX, x1 = r.maxX - drawBounds.minX
+                let y0 = r.minY - drawBounds.minY, y1 = r.maxY - drawBounds.minY
+                return [NSPoint(x: x0, y: y1), NSPoint(x: x1, y: y1), NSPoint(x: x0, y: y0), NSPoint(x: x1, y: y0)].map(NSValue.init(point:))
             }
-            annot.quadrilateralPoints = quadValues
-            if !preservedNotes.isEmpty {
-                annot.contents = preservedNotes.joined(separator: "\n")
-            }
+            if !notes.isEmpty { annot.contents = notes.joined(separator: "\n") }
             applyStyle(to: annot, kind: kind, color: color, highlightOpacity: highlightOpacity)
-
-            for old in absorbed {
-                group.page.removeAnnotation(old)
-            }
+            for old in absorbed { group.page.removeAnnotation(old) }
             group.page.addAnnotation(annot)
-            created.append((page: group.page, annotation: annot, removed: absorbed))
+            created.append((group.page, annot, absorbed))
         }
         return created
     }
 
-    public static func createRectangle(
-        on page: PDFPage,
-        rect: CGRect,
-        color: AnnotationColor,
-        highlightOpacity: Double
-    ) -> PDFAnnotation {
-        let normalized = rect.standardized
-        let annot = PDFAnnotation(bounds: normalized, forType: .square, withProperties: nil)
+    public static func createRectangle(on page: PDFPage, rect: CGRect, color: AnnotationColor, highlightOpacity: Double) -> PDFAnnotation {
+        let annot = PDFAnnotation(bounds: rect.standardized, forType: .square, withProperties: nil)
         let border = PDFBorder()
         border.lineWidth = 2.0
         border.style = .dashed
@@ -327,24 +220,14 @@ public enum AnnotationEngine {
         return annot
     }
 
-    public static func applyStyle(
-        to annot: PDFAnnotation,
-        kind: AnnotationKind,
-        color: AnnotationColor,
-        highlightOpacity: Double
-    ) {
+    public static func applyStyle(to annot: PDFAnnotation, kind: AnnotationKind, color: AnnotationColor, highlightOpacity: Double) {
+        annot.type = kind.pdfTypeName
         switch kind {
         case .highlight:
-            annot.type = "Highlight"
             annot.color = color.nsColor(alpha: CGFloat(max(0.30, min(0.92, highlightOpacity))))
-        case .underline:
-            annot.type = "Underline"
-            annot.color = color.nsColor(alpha: 0.96)
-        case .strikeOut:
-            annot.type = "StrikeOut"
+        case .underline, .strikeOut:
             annot.color = color.nsColor(alpha: 0.96)
         case .rectangle:
-            annot.type = "Square"
             annot.color = color.nsColor(alpha: 0.96)
             annot.interiorColor = color.nsColor(alpha: CGFloat(max(0.10, min(0.32, highlightOpacity * 0.30))))
         }
@@ -354,32 +237,17 @@ public enum AnnotationEngine {
         var result: [AnnotationItem] = []
         for pageIdx in 0..<doc.pageCount {
             guard let page = doc.page(at: pageIdx) else { continue }
-            let physicalLabel = "\(pageIdx + 1)"
             for (aIdx, annot) in page.annotations.enumerated() {
                 guard let kind = AnnotationKind.from(annotation: annot) else { continue }
-                let color = AnnotationColor.nearest(to: annot.color)
-                let note = (annot.contents ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                var quoted = ""
-                if kind.isTextMarkup {
-                    // Per-line quads avoid pulling in neighbouring text that the padded bounds overlap.
-                    let quads = quadRectsInPageSpace(for: annot)
-                    let pieces = quads.isEmpty
-                        ? [page.selection(for: annot.bounds)?.string].compactMap { $0 }
-                        : quads.compactMap { page.selection(for: $0.insetBy(dx: 0, dy: $0.height * 0.2))?.string }
-                    quoted = pieces.joined(separator: " ")
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                let uid = "\(pageIdx)-\(aIdx)-\(ObjectIdentifier(annot).hashValue)"
+                let quoted = kind.isTextMarkup ? extractQuotedText(for: annot, on: page) : ""
                 result.append(AnnotationItem(
-                    id: uid,
+                    id: "\(pageIdx)-\(aIdx)-\(ObjectIdentifier(annot).hashValue)",
                     pageIndex: pageIdx,
-                    pageLabel: physicalLabel,
+                    pageLabel: "\(pageIdx + 1)",
                     kind: kind,
-                    color: color,
+                    color: AnnotationColor.nearest(to: annot.color),
                     quotedText: String(quoted.prefix(240)),
-                    noteText: note,
+                    noteText: (annot.contents ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     bounds: annot.bounds,
                     annotation: annot,
                     page: page
@@ -389,14 +257,8 @@ public enum AnnotationEngine {
         return result
     }
 
-    public static func exportMarkdown(
-        title: String,
-        items: [AnnotationItem],
-        english: Bool
-    ) -> String {
-        var lines: [String] = []
-        lines.append("# \(title)")
-        lines.append("")
+    public static func exportMarkdown(title: String, items: [AnnotationItem], english: Bool) -> String {
+        var lines = ["# \(title)", ""]
         let grouped = Dictionary(grouping: items, by: \.pageIndex)
         for pageIdx in grouped.keys.sorted() {
             guard let pageItems = grouped[pageIdx], let first = pageItems.first else { continue }
@@ -404,11 +266,7 @@ public enum AnnotationEngine {
             lines.append("")
             for item in pageItems {
                 let tag = "[\(item.kind.label(english: english)) · \(item.color.label(english: english))]"
-                if !item.quotedText.isEmpty {
-                    lines.append("- \(tag) > \(item.quotedText)")
-                } else {
-                    lines.append("- \(tag)")
-                }
+                lines.append(item.quotedText.isEmpty ? "- \(tag)" : "- \(tag) > \(item.quotedText)")
                 if !item.noteText.isEmpty {
                     lines.append("  - \(english ? "Note" : "笔记"): \(item.noteText)")
                 }

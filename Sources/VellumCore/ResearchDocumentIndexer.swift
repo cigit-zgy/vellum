@@ -2,10 +2,7 @@ import Foundation
 import PDFKit
 
 public enum AcademicAssetKind: String, Sendable, CaseIterable, Identifiable {
-    case figure
-    case table
-    case equation
-
+    case figure, table, equation
     public var id: String { rawValue }
 }
 
@@ -65,14 +62,7 @@ public struct ReferenceBacklinkEntry: Sendable, Identifiable, Equatable {
     public let referencePageIndex: Int
     public let citations: [CitationOccurrence]
 
-    public init(
-        id: String,
-        refNumber: Int?,
-        label: String,
-        referenceText: String,
-        referencePageIndex: Int,
-        citations: [CitationOccurrence]
-    ) {
+    public init(id: String, refNumber: Int?, label: String, referenceText: String, referencePageIndex: Int, citations: [CitationOccurrence]) {
         self.id = id
         self.refNumber = refNumber
         self.label = label
@@ -89,21 +79,9 @@ public struct ResearchDocumentIndex: Sendable, Equatable {
     public let scannedPageCount: Int
     public let elapsedMs: Double
 
-    public static let empty = ResearchDocumentIndex(
-        assets: [],
-        acronyms: [],
-        references: [],
-        scannedPageCount: 0,
-        elapsedMs: 0
-    )
+    public static let empty = ResearchDocumentIndex(assets: [], acronyms: [], references: [], scannedPageCount: 0, elapsedMs: 0)
 
-    public init(
-        assets: [AcademicAssetEntry],
-        acronyms: [AcronymEntry],
-        references: [ReferenceBacklinkEntry],
-        scannedPageCount: Int,
-        elapsedMs: Double
-    ) {
+    public init(assets: [AcademicAssetEntry], acronyms: [AcronymEntry], references: [ReferenceBacklinkEntry], scannedPageCount: Int, elapsedMs: Double) {
         self.assets = assets
         self.acronyms = acronyms
         self.references = references
@@ -112,53 +90,18 @@ public struct ResearchDocumentIndex: Sendable, Equatable {
     }
 }
 
-/// High-performance, single-pass academic PDF indexer:
-/// - Pre-compiled static regular expressions (zero per-call compilation)
-/// - Single linear pass over page texts for Figures/Tables/Equations, Acronyms, and Reference Backlinks
-/// - O(1) hash-bucket citation grouping (eliminates O(R * P) nested scanning)
+/// Zero-backtracking UTF-16 single-pass academic PDF indexer sharing `AcademicLayoutGrammar` (SSOT).
 public enum ResearchDocumentIndexer {
-    private static let refHeadingRegex = try! NSRegularExpression(
-        pattern: #"(?im)^[ \t]*(?:\d+\.?\s*)?(?:references|bibliography|works\s+cited|参考文献)[ \t]*$"#
+    private static let inlineEquationRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:\b(?:equations?|eqs?\.?)|公式|式)[ \t]*\(?([A-Z]?\d+(?:\.\d+)?[a-z]?)\)?"#
     )
-
-    // Matches captions like "Figure 1:", "Fig. S2.", "Table 3 —", "图 1", "表 2："
-    private static let figureTableCaptionRegex = try! NSRegularExpression(
-        pattern: #"(?m)^[ \t]*(?:(Figure|Fig\.?|Table|Tab\.?|图|表)[ \t]*([A-Z]?\d+(?:\.\d+)?[a-z]?)[ \t]*([:.\-—–：]|(?=\s+\S)))([^\n]{0,160})"#
+    private static let authorYearInnerRegex = try! NSRegularExpression(
+        pattern: #"^([A-Z][A-Za-z\-]{2,24})(?:[ \t]+(?:et[ \t]+al\.|&[ \t]+[A-Z][A-Za-z\-]{2,20}|and[ \t]+[A-Z][A-Za-z\-]{2,20}))?,[ \t]*((?:19|20)\d{2}[a-z]?)$"#
     )
-
-    // Matches displayed equation numbers like "(1)", "(2.3)", "Eq. (4)", "式 (2)"
-    private static let equationRegex = try! NSRegularExpression(
-        pattern: #"(?m)(?:(?:Equation|Eq\.?|式)[ \t]*\(?([A-Z]?\d+(?:\.\d+)?)\)?|^[ \t]*[^\n]{4,120}?[ \t]{2,}\(([A-Z]?\d+(?:\.\d+)?)\)[ \t]*$)"#
+    private static let captionPrefixStripRegex = try! NSRegularExpression(
+        pattern: #"(?i)^(?:[•▪\-\*\s])*(?:extended\s+data\s+|supplementary\s+)?(?:figures?|figs?\.?|schemes?|tables?|tabs?\.?|附图|图|附表|表)[ \t]*(?:[A-Za-z]?(?:\.\d+|\d+(?:\.\d+)?)|[IVX]{1,4}\b)[ \t]*[\|:\.\-—–：]?[ \t]*"#
     )
-
-    // Matches "Full Expansion Name (ACRONYM)" where ACRONYM is 2..10 uppercase/digit/hyphen tokens
-    private static let acronymDefRegex = try! NSRegularExpression(
-        pattern: #"([A-Za-z][A-Za-z0-9\-/.]*(?:[ \t]+[A-Za-z0-9\-/.]+){1,7})[ \t]*\(([A-Z][A-Z0-9\-]{1,9})\)"#
-    )
-
-    // Matches reverse definition "ACRONYM (full expansion name)"
-    private static let acronymRevRegex = try! NSRegularExpression(
-        pattern: #"\b([A-Z][A-Z0-9\-]{1,9})[ \t]*\(([A-Za-z][A-Za-z0-9\-/.]*(?:[ \t]+[A-Za-z0-9\-/.]+){1,7})\)"#
-    )
-
-    // Matches numeric citation groups like [1], [1, 3], [2-5], [1, 4–6]
-    private static let numericCitationRegex = try! NSRegularExpression(
-        pattern: #"\[(\d{1,3}(?:[ \t]*[,;–\-][ \t]*\d{1,3})*)\]"#
-    )
-
-    // Matches numbered reference entries at start of line: "[1] Author..." or "1. Author..."
-    private static let numberedRefEntryRegex = try! NSRegularExpression(
-        pattern: #"(?m)^[ \t]*(?:\[(\d{1,3})\]|(\d{1,3})\.)[ \t]+([^\n]{12,240})"#
-    )
-
-    // Matches author-year citations like (Smith et al., 2023) or (Zhang & Li, 2022)
-    private static let authorYearCitationRegex = try! NSRegularExpression(
-        pattern: #"\(([A-Z][A-Za-z\-]{2,24})(?:[ \t]+(?:et[ \t]+al\.|&[ \t]+[A-Z][A-Za-z\-]{2,20}|and[ \t]+[A-Z][A-Za-z\-]{2,20}))?,[ \t]*((?:19|20)\d{2}[a-z]?)\)"#
-    )
-
-    private static let yearRegex = try! NSRegularExpression(
-        pattern: #"\b((?:19|20)\d{2}[a-z]?)\b"#
-    )
+    private static let yearRegex = try! NSRegularExpression(pattern: #"\b((?:19|20)\d{2}[a-z]?)\b"#)
 
     private static let acronymStopWords: Set<String> = [
         "PDF", "URL", "HTTP", "HTTPS", "USA", "UK", "EU", "DOI", "ISSN", "ISBN",
@@ -166,318 +109,437 @@ public enum ResearchDocumentIndexer {
         "CO", "VOL", "PP", "ED", "EDS", "MAX", "MIN", "AVG", "SD", "SE", "CI",
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"
     ]
+    private static let mathHintUnits: Set<UInt16> = [61, 43, 0x2212, 0x2211, 0x220F, 0x222B, 0x2202, 0x2207, 0x221A, 0x00B1, 0x00D7, 0x00F7, 0x2264, 0x2265, 0x2260, 0x2248, 0x221D]
 
-    /// Extracts plain text strings from a `PDFDocument` (designed to be called on a background queue).
     public static func extractPageTexts(from document: PDFDocument) -> [String] {
-        let count = document.pageCount
-        var texts: [String] = []
-        texts.reserveCapacity(count)
-        for i in 0..<count {
-            texts.append(document.page(at: i)?.string ?? "")
-        }
-        return texts
+        (0..<document.pageCount).map { document.page(at: $0)?.string ?? "" }
     }
 
-    /// Single-pass academic indexer over pre-extracted page texts.
+    @inline(__always)
+    public static func isASCIIWordUnit(_ u: UInt16) -> Bool {
+        (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 95
+    }
+
+    public static func matchesExactBoundaries(
+        leadingText: String,
+        leadingRange: NSRange,
+        trailingText: String,
+        trailingRange: NSRange,
+        query: String
+    ) -> Bool {
+        guard let firstUnit = query.utf16.first, let lastUnit = query.utf16.last else { return false }
+        let nsLead = leadingText as NSString
+        if isASCIIWordUnit(firstUnit), leadingRange.location != NSNotFound, leadingRange.location > 0, leadingRange.location <= nsLead.length,
+           isASCIIWordUnit(nsLead.character(at: leadingRange.location - 1)) { return false }
+        let nsTrail = trailingText as NSString
+        if isASCIIWordUnit(lastUnit), trailingRange.location != NSNotFound {
+            let endPos = trailingRange.location + trailingRange.length
+            if endPos >= 0, endPos < nsTrail.length, isASCIIWordUnit(nsTrail.character(at: endPos)) { return false }
+        }
+        return true
+    }
+
+    public static func findFirstSelectionOnPage(in document: PDFDocument, pageIndex: Int, token: String) -> PDFSelection? {
+        guard pageIndex >= 0, pageIndex < document.pageCount, let page = document.page(at: pageIndex) else { return nil }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let pageText = page.string, !pageText.isEmpty else { return nil }
+        let range = (pageText as NSString).range(of: trimmed, options: [.caseInsensitive])
+        guard range.location != NSNotFound, range.length > 0 else { return nil }
+        return page.selection(for: range)
+    }
+
     public static func buildIndex(pageTexts: [String]) -> ResearchDocumentIndex {
         let t0 = CFAbsoluteTimeGetCurrent()
         let pageCount = pageTexts.count
         guard pageCount > 0 else { return .empty }
 
-        // Step 1: Detect the first page where the References / Bibliography section starts
-        let refStartSearchFrom = max(0, pageCount / 3)
         var refSectionStartPage = pageCount
-        for pageIdx in refStartSearchFrom..<pageCount {
-            let text = pageTexts[pageIdx]
-            let nsRange = NSRange(location: 0, length: (text as NSString).length)
-            if refHeadingRegex.firstMatch(in: text, options: [], range: nsRange) != nil {
+        for pageIdx in max(0, pageCount / 3)..<pageCount {
+            if pageTexts[pageIdx].split(omittingEmptySubsequences: true, whereSeparator: \.isNewline).contains(where: { line in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && t.count <= 40 && AcademicLayoutGrammar.matches(AcademicLayoutGrammar.referencesHeadingRegex, in: t)
+            }) {
                 refSectionStartPage = pageIdx
                 break
             }
         }
 
         var assets: [AcademicAssetEntry] = []
-        var seenAssetKeys: Set<String> = []
-
+        var seenAssetKeys = Set<String>()
+        var formalEquationKeys = Set<String>()
+        var provisionalEquationIndex: [String: Int] = [:]
         var acronyms: [AcronymEntry] = []
-        var seenAcronyms: Set<String> = []
-
-        var numericCitationBuckets: [Int: [CitationOccurrence]] = [:]
-        var authorYearCitationBuckets: [String: [CitationOccurrence]] = [:]
+        var seenAcronyms = Set<String>()
+        var numericBuckets: [Int: [CitationOccurrence]] = [:]
+        var authorYearBuckets: [String: [CitationOccurrence]] = [:]
         var rawReferences: [(num: Int?, label: String, text: String, pageIdx: Int, authorYearKey: String?)] = []
-        var seenRefNumbers: Set<Int> = []
+        var seenRefNumbers = Set<Int>()
 
         for pageIdx in 0..<pageCount {
             let rawText = pageTexts[pageIdx]
             if rawText.isEmpty { continue }
-            let nsText = rawText as NSString
-            let fullRange = NSRange(location: 0, length: nsText.length)
-            let isReferencePage = pageIdx >= refSectionStartPage
-
-            // A) Figures & Tables (skip reference section)
-            if !isReferencePage {
-                for m in figureTableCaptionRegex.matches(in: rawText, options: [], range: fullRange) {
-                    guard m.numberOfRanges >= 5 else { continue }
-                    let prefixRaw = nsText.substring(with: m.range(at: 1))
-                    let numRaw = nsText.substring(with: m.range(at: 2))
-                    let captionRaw = nsText.substring(with: m.range(at: 4))
-                        .replacingOccurrences(of: "\r", with: " ")
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    let lowerPrefix = prefixRaw.lowercased()
-                    let kind: AcademicAssetKind = (lowerPrefix.hasPrefix("tab") || prefixRaw == "表") ? .table : .figure
-                    let normKey = "\(kind.rawValue):\(numRaw.uppercased())"
-                    if seenAssetKeys.contains(normKey) { continue }
-                    seenAssetKeys.insert(normKey)
-
-                    let displayLabel: String
-                    if prefixRaw == "图" || prefixRaw == "表" {
-                        displayLabel = "\(prefixRaw) \(numRaw)"
-                    } else {
-                        displayLabel = kind == .table ? "Table \(numRaw)" : "Figure \(numRaw)"
-                    }
-                    let token = "\(prefixRaw) \(numRaw)"
-                    assets.append(AcademicAssetEntry(
-                        id: "\(normKey)@\(pageIdx)",
-                        kind: kind,
-                        label: displayLabel,
-                        caption: String(captionRaw.prefix(120)),
-                        pageIndex: pageIdx,
-                        searchToken: token
-                    ))
-                }
-
-                // B) Equations (bounded per page to avoid noisy parenthetical numbers)
-                var eqFoundOnPage = 0
-                for m in equationRegex.matches(in: rawText, options: [], range: fullRange) {
-                    if eqFoundOnPage >= 15 { break }
-                    let r1 = m.range(at: 1)
-                    let r2 = m.range(at: 2)
-                    let numRange = r1.location != NSNotFound ? r1 : r2
-                    guard numRange.location != NSNotFound else { continue }
-                    let eqNum = nsText.substring(with: numRange)
-                    let normKey = "equation:\(eqNum.uppercased())"
-                    if seenAssetKeys.contains(normKey) { continue }
-                    seenAssetKeys.insert(normKey)
-                    eqFoundOnPage += 1
-
-                    let snippet = extractSnippet(nsText: nsText, range: m.range, maxRadius: 48)
-                    assets.append(AcademicAssetEntry(
-                        id: "\(normKey)@\(pageIdx)",
-                        kind: .equation,
-                        label: "Eq. (\(eqNum))",
-                        caption: snippet,
-                        pageIndex: pageIdx,
-                        searchToken: "(\(eqNum))"
-                    ))
-                }
-
-                // C) Acronyms (first definition wins)
-                for m in acronymDefRegex.matches(in: rawText, options: [], range: fullRange) {
-                    guard m.numberOfRanges >= 3 else { continue }
-                    let expansion = nsText.substring(with: m.range(at: 1))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let acronym = nsText.substring(with: m.range(at: 2))
-                    if isValidAcronymDefinition(acronym: acronym, expansion: expansion),
-                       seenAcronyms.insert(acronym).inserted {
-                        let ctx = extractSnippet(nsText: nsText, range: m.range, maxRadius: 64)
-                        acronyms.append(AcronymEntry(
-                            id: "\(acronym)@\(pageIdx)",
-                            acronym: acronym,
-                            expansion: expansion,
-                            contextSentence: ctx,
-                            pageIndex: pageIdx
-                        ))
-                    }
-                }
-                for m in acronymRevRegex.matches(in: rawText, options: [], range: fullRange) {
-                    guard m.numberOfRanges >= 3 else { continue }
-                    let acronym = nsText.substring(with: m.range(at: 1))
-                    let expansion = nsText.substring(with: m.range(at: 2))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if isValidAcronymDefinition(acronym: acronym, expansion: expansion),
-                       seenAcronyms.insert(acronym).inserted {
-                        let ctx = extractSnippet(nsText: nsText, range: m.range, maxRadius: 64)
-                        acronyms.append(AcronymEntry(
-                            id: "\(acronym)@\(pageIdx)",
-                            acronym: acronym,
-                            expansion: expansion,
-                            contextSentence: ctx,
-                            pageIndex: pageIdx
-                        ))
-                    }
-                }
-
-                // D) Body-text citations -> O(1) hash buckets
-                for m in numericCitationRegex.matches(in: rawText, options: [], range: fullRange) {
-                    guard m.numberOfRanges >= 2 else { continue }
-                    let inner = nsText.substring(with: m.range(at: 1))
-                    let nums = expandCitationNumbers(inner)
-                    if nums.isEmpty { continue }
-                    let token = nsText.substring(with: m.range)
-                    let snippet = extractSnippet(nsText: nsText, range: m.range, maxRadius: 56)
-                    for n in nums {
-                        var list = numericCitationBuckets[n] ?? []
-                        if list.count < 24 {
-                            list.append(CitationOccurrence(
-                                id: "num-\(n)-\(pageIdx)-\(m.range.location)",
-                                pageIndex: pageIdx,
-                                snippet: snippet,
-                                matchedToken: token
-                            ))
-                            numericCitationBuckets[n] = list
-                        }
-                    }
-                }
-
-                for m in authorYearCitationRegex.matches(in: rawText, options: [], range: fullRange) {
-                    guard m.numberOfRanges >= 3 else { continue }
-                    let surname = nsText.substring(with: m.range(at: 1)).lowercased()
-                    let year = nsText.substring(with: m.range(at: 2))
-                    let key = "\(surname):\(year)"
-                    var list = authorYearCitationBuckets[key] ?? []
-                    if list.count < 24 {
-                        let token = nsText.substring(with: m.range)
-                        let snippet = extractSnippet(nsText: nsText, range: m.range, maxRadius: 56)
-                        list.append(CitationOccurrence(
-                            id: "ay-\(key)-\(pageIdx)-\(m.range.location)",
-                            pageIndex: pageIdx,
-                            snippet: snippet,
-                            matchedToken: token
-                        ))
-                        authorYearCitationBuckets[key] = list
-                    }
-                }
+            if pageIdx < refSectionStartPage {
+                scanBodyPageUTF16(
+                    rawText: rawText,
+                    pageIdx: pageIdx,
+                    assets: &assets,
+                    seenAssetKeys: &seenAssetKeys,
+                    formalEquationKeys: &formalEquationKeys,
+                    provisionalEquationIndex: &provisionalEquationIndex,
+                    acronyms: &acronyms,
+                    seenAcronyms: &seenAcronyms,
+                    numericBuckets: &numericBuckets,
+                    authorYearBuckets: &authorYearBuckets
+                )
             } else {
-                // E) Reference section parsing
-                let matches = numberedRefEntryRegex.matches(in: rawText, options: [], range: fullRange)
-                if !matches.isEmpty {
-                    for m in matches {
-                        let rBracket = m.range(at: 1)
-                        let rDot = m.range(at: 2)
-                        let numRange = rBracket.location != NSNotFound ? rBracket : rDot
-                        guard numRange.location != NSNotFound,
-                              let num = Int(nsText.substring(with: numRange)),
-                              num >= 1, num <= 999,
-                              seenRefNumbers.insert(num).inserted else { continue }
-                        let body = nsText.substring(with: m.range(at: 3))
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let ayKey = inferAuthorYearKey(from: body)
-                        rawReferences.append((num: num, label: "[\(num)]", text: body, pageIdx: pageIdx, authorYearKey: ayKey))
-                    }
-                } else {
-                    // Fallback for unnumbered Author (Year) reference lists
-                    for line in rawText.split(separator: "\n") {
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.count < 24 { continue }
-                        if let ayKey = inferAuthorYearKey(from: trimmed) {
-                            let parts = ayKey.split(separator: ":")
-                            let display = parts.count == 2 ? "\(parts[0].capitalized) (\(parts[1]))" : String(trimmed.prefix(24))
-                            rawReferences.append((num: nil, label: display, text: String(trimmed.prefix(200)), pageIdx: pageIdx, authorYearKey: ayKey))
-                        }
-                    }
-                }
+                scanReferencePage(rawText: rawText, pageIdx: pageIdx, seenRefNumbers: &seenRefNumbers, rawReferences: &rawReferences)
             }
         }
 
-        // Step 2: Join references with O(1) hash lookup of body citations
-        var references: [ReferenceBacklinkEntry] = []
-        references.reserveCapacity(rawReferences.count)
-        for (idx, ref) in rawReferences.enumerated() {
-            var hits: [CitationOccurrence] = []
-            if let n = ref.num, let numHits = numericCitationBuckets[n] {
-                hits.append(contentsOf: numHits)
-            }
-            if let ayKey = ref.authorYearKey, let ayHits = authorYearCitationBuckets[ayKey] {
-                hits.append(contentsOf: ayHits)
-            }
-            references.append(ReferenceBacklinkEntry(
+        var references: [ReferenceBacklinkEntry] = rawReferences.enumerated().map { idx, ref in
+            let numHits = ref.num.flatMap { numericBuckets[$0] } ?? []
+            let ayHits = ref.authorYearKey.flatMap { authorYearBuckets[$0] } ?? []
+            return ReferenceBacklinkEntry(
                 id: "ref-\(idx)-\(ref.label)",
                 refNumber: ref.num,
                 label: ref.label,
                 referenceText: ref.text,
                 referencePageIndex: ref.pageIdx,
-                citations: hits
-            ))
+                citations: numHits + ayHits
+            )
         }
-
-        // If no formal References heading was detected, still surface cited numeric/author-year buckets
-        if references.isEmpty && (!numericCitationBuckets.isEmpty || !authorYearCitationBuckets.isEmpty) {
-            for n in numericCitationBuckets.keys.sorted().prefix(100) {
-                let hits = numericCitationBuckets[n] ?? []
-                references.append(ReferenceBacklinkEntry(
+        if references.isEmpty && !numericBuckets.isEmpty {
+            references = numericBuckets.keys.sorted().prefix(100).map { n in
+                let hits = numericBuckets[n] ?? []
+                return ReferenceBacklinkEntry(
                     id: "cited-num-\(n)",
                     refNumber: n,
                     label: "[\(n)]",
                     referenceText: "Cited \(hits.count) time(s) in manuscript",
                     referencePageIndex: hits.first?.pageIndex ?? 0,
                     citations: hits
-                ))
+                )
             }
         }
-
         acronyms.sort { $0.acronym.localizedCaseInsensitiveCompare($1.acronym) == .orderedAscending }
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         return ResearchDocumentIndex(
             assets: assets,
             acronyms: acronyms,
             references: references,
             scannedPageCount: pageCount,
-            elapsedMs: elapsedMs
+            elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         )
     }
 
-    /// Expands citation lists like `"1, 3-5, 8"` into `[1, 3, 4, 5, 8]` with bounded span guard (`<= 25`).
     public static func expandCitationNumbers(_ raw: String) -> [Int] {
         var result: [Int] = []
-        let normalized = raw.replacingOccurrences(of: "–", with: "-")
-            .replacingOccurrences(of: ";", with: ",")
-        for part in normalized.split(separator: ",") {
-            let trimmed = part.trimmingCharacters(in: .whitespaces)
-            if trimmed.contains("-") {
-                let bounds = trimmed.split(separator: "-").map { $0.trimmingCharacters(in: .whitespaces) }
-                if bounds.count == 2, let a = Int(bounds[0]), let b = Int(bounds[1]), a >= 1, b >= a, (b - a) <= 25 {
-                    for n in a...b { result.append(n) }
+        for part in raw.replacingOccurrences(of: "–", with: "-").replacingOccurrences(of: ";", with: ",").split(separator: ",") {
+            let t = part.trimmingCharacters(in: .whitespaces)
+            if let dash = t.firstIndex(of: "-"), dash != t.startIndex {
+                if let a = Int(t[..<dash].trimmingCharacters(in: .whitespaces)),
+                   let b = Int(t[t.index(after: dash)...].trimmingCharacters(in: .whitespaces)),
+                   a >= 1, b >= a, (b - a) <= 25 {
+                    result.append(contentsOf: a...b)
                 }
-            } else if let single = Int(trimmed), single >= 1, single <= 999 {
+            } else if let single = Int(t), (1...999).contains(single) {
                 result.append(single)
             }
         }
         return result
     }
 
+    // MARK: - Unified Single-Pass UTF-16 Body & Reference Scanners
+
+    @inline(__always) private static func lowerASCII(_ u: UInt16) -> UInt16 { (u >= 65 && u <= 90) ? (u + 32) : u }
+    @inline(__always) private static func isUpperASCII(_ u: UInt16) -> Bool { u >= 65 && u <= 90 }
+    @inline(__always) private static func isDigitASCII(_ u: UInt16) -> Bool { u >= 48 && u <= 57 }
+    @inline(__always) private static func isAcroUnit(_ u: UInt16) -> Bool { isUpperASCII(u) || isDigitASCII(u) || u == 45 }
+
+    private static func hasFloatPrefix(_ u: [UInt16], _ s: Int, _ e: Int) -> Bool {
+        var p = s
+        while p < e && (u[p] == 32 || u[p] == 9 || u[p] == 0x2022 || u[p] == 0x25AA || u[p] == 45 || u[p] == 42) { p += 1 }
+        guard p < e else { return false }
+        let c0 = u[p]
+        if c0 == 0x56FE || c0 == 0x8868 || c0 == 0x9644 { return true } // 图 / 表 / 附
+        guard p + 2 < e else { return false }
+        let a = lowerASCII(c0), b = lowerASCII(u[p + 1]), c = lowerASCII(u[p + 2])
+        return (a == 102 && b == 105 && c == 103) // fig
+            || (a == 116 && b == 97 && c == 98)   // tab
+            || (a == 115 && b == 99 && c == 104)  // sch
+            || (a == 115 && b == 117 && c == 112) // sup
+            || (a == 101 && b == 120 && c == 116) // ext
+    }
+
+    private static func extractFastRightEquationTag(_ u: [UInt16], _ s: Int, _ e: Int) -> String? {
+        guard e - s >= 5, (u[e - 1] == 0x29 || u[e - 1] == 0x00DE) else { return nil }
+        var openPos = e - 2
+        let minOpen = max(s + 2, e - 12)
+        while openPos >= minOpen && u[openPos] != 0x28 && u[openPos] != 0x00F0 { openPos -= 1 }
+        guard openPos >= minOpen, (u[openPos] == 0x28 || u[openPos] == 0x00F0) else { return nil }
+
+        var t0 = openPos + 1, t1 = e - 1
+        while t0 < t1 && u[t0] == 32 { t0 += 1 }
+        while t1 > t0 && u[t1 - 1] == 32 { t1 -= 1 }
+        let len = t1 - t0
+        guard (1...8).contains(len) else { return nil }
+        var k = t0
+        if (u[k] >= 65 && u[k] <= 90) || (u[k] >= 97 && u[k] <= 122) { k += 1 }
+        var digits = 0
+        while k < t1 && isDigitASCII(u[k]) { k += 1; digits += 1 }
+        guard digits >= 1 else { return nil }
+        if k < t1 && u[k] == 46 {
+            k += 1
+            var subDigits = 0
+            while k < t1 && isDigitASCII(u[k]) { k += 1; subDigits += 1 }
+            guard subDigits >= 1 else { return nil }
+        }
+        if k < t1 && u[k] >= 97 && u[k] <= 122 { k += 1 }
+        guard k == t1 else { return nil }
+        if (len == 4 || len == 5), digits == 4, (u[t0] == 49 && u[t0 + 1] == 57) || (u[t0] == 50 && u[t0 + 1] == 48) {
+            return nil // 19xx / 20xx year
+        }
+
+        let hasTwoSpaceGap = openPos >= s + 2 && ((u[openPos - 1] == 32 && u[openPos - 2] == 32) || u[openPos - 1] == 9)
+        let hasMath = hasTwoSpaceGap || u[s..<openPos].contains(where: { mathHintUnits.contains($0) })
+        guard hasMath else { return nil }
+        return String(decoding: u[t0..<t1], as: UTF16.self)
+    }
+
+    private static func scanBodyPageUTF16(
+        rawText: String,
+        pageIdx: Int,
+        assets: inout [AcademicAssetEntry],
+        seenAssetKeys: inout Set<String>,
+        formalEquationKeys: inout Set<String>,
+        provisionalEquationIndex: inout [String: Int],
+        acronyms: inout [AcronymEntry],
+        seenAcronyms: inout Set<String>,
+        numericBuckets: inout [Int: [CitationOccurrence]],
+        authorYearBuckets: inout [String: [CitationOccurrence]]
+    ) {
+        let nsText = rawText as NSString
+        let u = Array(rawText.utf16)
+        let n = u.count
+        var eqFoundOnPage = 0
+
+        // Pass A: Zero-allocation line-boundary inspection
+        var lineStart = 0
+        while lineStart < n {
+            var lineEnd = lineStart
+            var hasEqKeywordHint = false
+            while lineEnd < n && u[lineEnd] != 10 && u[lineEnd] != 13 {
+                let c = u[lineEnd]
+                if c == 0x5F0F || ((c == 69 || c == 101) && lineEnd + 1 < n && (u[lineEnd + 1] == 81 || u[lineEnd + 1] == 113)) {
+                    hasEqKeywordHint = true
+                }
+                lineEnd += 1
+            }
+            var s = lineStart, e = lineEnd
+            while s < e && (u[s] == 32 || u[s] == 9) { s += 1 }
+            while e > s && (u[e - 1] == 32 || u[e - 1] == 9) { e -= 1 }
+
+            if e > s {
+                if hasFloatPrefix(u, s, e) {
+                    let trimmed = nsText.substring(with: NSRange(location: s, length: e - s))
+                    for targetKind in [HoverPeekTargetKind.figure, .table] {
+                        guard let numRaw = AcademicLayoutGrammar.formalCaptionHeader(trimmed, kind: targetKind) else { continue }
+                        let kind: AcademicAssetKind = (targetKind == .table) ? .table : .figure
+                        let normKey = "\(kind.rawValue):\(numRaw.uppercased())"
+                        guard seenAssetKeys.insert(normKey).inserted else { break }
+                        let displayLabel = trimmed.hasPrefix("附图") ? "附图 \(numRaw)"
+                            : (trimmed.hasPrefix("附表") ? "附表 \(numRaw)"
+                            : (trimmed.hasPrefix("图") ? "图 \(numRaw)"
+                            : (trimmed.hasPrefix("表") ? "表 \(numRaw)"
+                            : (kind == .table ? "Table \(numRaw)" : "Figure \(numRaw)"))))
+                        let nsLine = trimmed as NSString
+                        let hEnd = captionPrefixStripRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: nsLine.length)).map(\.range.length) ?? 0
+                        let caption = nsLine.substring(from: min(nsLine.length, hEnd)).trimmingCharacters(in: .whitespaces)
+                        let token = hEnd > 0 ? nsLine.substring(to: hEnd).trimmingCharacters(in: CharacterSet(charactersIn: " \t|:.-—–：")) : displayLabel
+                        assets.append(AcademicAssetEntry(
+                            id: "\(normKey)@\(pageIdx)", kind: kind, label: displayLabel,
+                            caption: String(caption.prefix(120)), pageIndex: pageIdx,
+                            searchToken: token.isEmpty ? displayLabel : token
+                        ))
+                        break
+                    }
+                }
+
+                if eqFoundOnPage < 15, let eqNum = extractFastRightEquationTag(u, s, e) {
+                    let normKey = "equation:\(eqNum.uppercased())"
+                    if formalEquationKeys.insert(normKey).inserted {
+                        eqFoundOnPage += 1
+                        let lineStr = nsText.substring(with: NSRange(location: s, length: min(110, e - s)))
+                        let entry = AcademicAssetEntry(id: "\(normKey)@\(pageIdx)", kind: .equation, label: "Eq. (\(eqNum))", caption: lineStr, pageIndex: pageIdx, searchToken: "(\(eqNum))")
+                        if let oldIdx = provisionalEquationIndex.removeValue(forKey: normKey) {
+                            assets[oldIdx] = entry
+                        } else {
+                            seenAssetKeys.insert(normKey)
+                            assets.append(entry)
+                        }
+                    }
+                } else if eqFoundOnPage < 15 && hasEqKeywordHint {
+                    let trimmed = nsText.substring(with: NSRange(location: s, length: e - s))
+                    let nsLine = trimmed as NSString
+                    for m in inlineEquationRegex.matches(in: trimmed, range: NSRange(location: 0, length: nsLine.length)) where m.range(at: 1).location != NSNotFound {
+                        guard eqFoundOnPage < 15 else { break }
+                        let eqNum = nsLine.substring(with: m.range(at: 1))
+                        guard !AcademicLayoutGrammar.isFourDigitYear(eqNum) else { continue }
+                        let normKey = "equation:\(eqNum.uppercased())"
+                        guard !formalEquationKeys.contains(normKey), seenAssetKeys.insert(normKey).inserted else { continue }
+                        eqFoundOnPage += 1
+                        provisionalEquationIndex[normKey] = assets.count
+                        assets.append(AcademicAssetEntry(
+                            id: "\(normKey)@\(pageIdx)", kind: .equation, label: "Eq. (\(eqNum))",
+                            caption: String(trimmed.prefix(110)), pageIndex: pageIdx, searchToken: "(\(eqNum))"
+                        ))
+                    }
+                }
+            }
+            lineStart = lineEnd + 1
+        }
+
+        // Pass B: Anchor-triggered `[` & `(` scan for Citations and Acronyms
+        var i = 0
+        while i < n {
+            let ch = u[i]
+            if ch == 0x5B {
+                var j = i + 1
+                let lim = min(n, i + 40)
+                while j < lim && u[j] != 0x5D && (isDigitASCII(u[j]) || u[j] == 32 || u[j] == 9 || u[j] == 44 || u[j] == 59 || u[j] == 45 || u[j] == 0x2013) { j += 1 }
+                if j > i + 1 && j < lim && u[j] == 0x5D {
+                    let nums = expandCitationNumbers(nsText.substring(with: NSRange(location: i + 1, length: j - i - 1)))
+                    if !nums.isEmpty {
+                        let span = NSRange(location: i, length: j - i + 1)
+                        let tok = nsText.substring(with: span)
+                        let snip = extractSnippet(nsText: nsText, range: span, maxRadius: 56)
+                        for num in nums where (numericBuckets[num]?.count ?? 0) < 24 {
+                            numericBuckets[num, default: []].append(CitationOccurrence(id: "num-\(num)-\(pageIdx)-\(i)", pageIndex: pageIdx, snippet: snip, matchedToken: tok))
+                        }
+                    }
+                    i = j + 1
+                    continue
+                }
+            } else if ch == 0x28 {
+                var j = i + 1, hasComma = false
+                let lim = min(n, i + 92)
+                while j < lim && u[j] != 0x29 && u[j] != 0x28 && u[j] != 10 && u[j] != 13 {
+                    if u[j] == 0x2C { hasComma = true }
+                    j += 1
+                }
+                if j >= i + 3 && j < lim && u[j] == 0x29 {
+                    let innerLen = j - i - 1
+                    if (2...10).contains(innerLen) && isUpperASCII(u[i + 1]) && u[(i + 1)..<j].allSatisfy(isAcroUnit) {
+                        let acro = nsText.substring(with: NSRange(location: i + 1, length: innerLen))
+                        if !acronymStopWords.contains(acro) && !seenAcronyms.contains(acro) {
+                            var p = i - 1
+                            while p >= 0 && (u[p] == 32 || u[p] == 9) { p -= 1 }
+                            let endExp = p + 1, minStart = max(0, endExp - 96)
+                            while p >= minStart && ![10, 13, 44, 59, 58, 40, 41, 91, 93].contains(u[p]) { p -= 1 }
+                            let startExp = p + 1
+                            if endExp > startExp,
+                               let exp = extractAlignedExpansion(from: nsText.substring(with: NSRange(location: startExp, length: endExp - startExp)), acronym: acro),
+                               seenAcronyms.insert(acro).inserted {
+                                let span = NSRange(location: startExp, length: j - startExp + 1)
+                                acronyms.append(AcronymEntry(id: "\(acro)@\(pageIdx)", acronym: acro, expansion: exp, contextSentence: extractSnippet(nsText: nsText, range: span, maxRadius: 64), pageIndex: pageIdx))
+                            }
+                        }
+                    } else {
+                        var p = i - 1
+                        while p >= 0 && (u[p] == 32 || u[p] == 9) { p -= 1 }
+                        let endAcro = p + 1
+                        while p >= 0 && isAcroUnit(u[p]) { p -= 1 }
+                        let startAcro = p + 1, acroLen = endAcro - startAcro
+                        if (2...10).contains(acroLen) && isUpperASCII(u[startAcro]) && (startAcro == 0 || !isASCIIWordUnit(u[startAcro - 1])) {
+                            let acro = nsText.substring(with: NSRange(location: startAcro, length: acroLen))
+                            let inner = nsText.substring(with: NSRange(location: i + 1, length: innerLen)).trimmingCharacters(in: .whitespaces)
+                            if isValidAcronymDefinition(acronym: acro, expansion: inner), seenAcronyms.insert(acro).inserted {
+                                let span = NSRange(location: startAcro, length: j - startAcro + 1)
+                                acronyms.append(AcronymEntry(id: "\(acro)@\(pageIdx)", acronym: acro, expansion: inner, contextSentence: extractSnippet(nsText: nsText, range: span, maxRadius: 64), pageIndex: pageIdx))
+                            }
+                        } else if hasComma && (8...64).contains(innerLen) && isUpperASCII(u[i + 1]) {
+                            let inner = nsText.substring(with: NSRange(location: i + 1, length: innerLen))
+                            let nsInner = inner as NSString
+                            if let m = authorYearInnerRegex.firstMatch(in: inner, range: NSRange(location: 0, length: nsInner.length)) {
+                                let key = "\(nsInner.substring(with: m.range(at: 1)).lowercased()):\(nsInner.substring(with: m.range(at: 2)))"
+                                if (authorYearBuckets[key]?.count ?? 0) < 24 {
+                                    let span = NSRange(location: i, length: j - i + 1)
+                                    authorYearBuckets[key, default: []].append(CitationOccurrence(id: "ay-\(key)-\(pageIdx)-\(i)", pageIndex: pageIdx, snippet: extractSnippet(nsText: nsText, range: span, maxRadius: 56), matchedToken: nsText.substring(with: span)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    private static func scanReferencePage(
+        rawText: String,
+        pageIdx: Int,
+        seenRefNumbers: inout Set<Int>,
+        rawReferences: inout [(num: Int?, label: String, text: String, pageIdx: Int, authorYearKey: String?)]
+    ) {
+        var parsedNumbered = false
+        for line in rawText.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t.count >= 14 else { continue }
+            var num: Int? = nil
+            var bodySlice: Substring? = nil
+            if t.first == "[", let close = t.firstIndex(of: "]") {
+                num = Int(t[t.index(after: t.startIndex)..<close])
+                bodySlice = t[t.index(after: close)...]
+            } else if let dot = t.firstIndex(of: "."), dot != t.startIndex {
+                num = Int(t[..<dot])
+                bodySlice = t[t.index(after: dot)...]
+            }
+            if let n = num, (1...999).contains(n), let b = bodySlice?.trimmingCharacters(in: .whitespaces), b.count >= 12, seenRefNumbers.insert(n).inserted {
+                rawReferences.append((n, "[\(n)]", String(b.prefix(240)), pageIdx, inferAuthorYearKey(from: b)))
+                parsedNumbered = true
+            }
+        }
+        guard !parsedNumbered else { return }
+        for line in rawText.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t.count >= 24, let ayKey = inferAuthorYearKey(from: t) else { continue }
+            let parts = ayKey.split(separator: ":")
+            let label = parts.count == 2 ? "\(parts[0].capitalized) (\(parts[1]))" : String(t.prefix(24))
+            rawReferences.append((nil, label, String(t.prefix(200)), pageIdx, ayKey))
+        }
+    }
+
+    private static func extractAlignedExpansion(from rawPreceding: String, acronym: String) -> String? {
+        let words = Array(rawPreceding.split(whereSeparator: \.isWhitespace).suffix(8))
+        guard words.count >= 2, let targetInit = acronym.first?.lowercased() else { return nil }
+        let slice = words.firstIndex(where: { $0.first?.lowercased() == targetInit }).flatMap { (words.count - $0) >= 2 ? Array(words[$0...]) : nil } ?? words
+        let candidate = slice.joined(separator: " ")
+        return isValidAcronymDefinition(acronym: acronym, expansion: candidate) ? candidate : nil
+    }
+
     private static func isValidAcronymDefinition(acronym: String, expansion: String) -> Bool {
-        guard acronym.count >= 2, acronym.count <= 10 else { return false }
-        guard !acronymStopWords.contains(acronym) else { return false }
-        guard acronym.contains(where: { $0.isLetter }) else { return false }
-        let words = expansion.split(whereSeparator: { $0.isWhitespace })
-        guard words.count >= 2, words.count <= 9 else { return false }
-        // Heuristic: first letter of acronym must appear as an initial of one of the expansion words
-        guard let firstChar = acronym.first?.lowercased() else { return false }
+        guard (2...10).contains(acronym.count), !acronymStopWords.contains(acronym),
+              acronym.contains(where: \.isLetter), let firstChar = acronym.first?.lowercased() else { return false }
+        let words = expansion.split(whereSeparator: \.isWhitespace)
+        guard (2...9).contains(words.count),
+              words.allSatisfy({ $0.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "/" || $0 == "." } }) else {
+            return false
+        }
         return words.contains { $0.first?.lowercased() == firstChar }
     }
 
-    private static func inferAuthorYearKey(from referenceText: String) -> String? {
-        let words = referenceText.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "." })
-        guard let firstWord = words.first, firstWord.count >= 3, firstWord.first?.isUppercase == true else {
-            return nil
-        }
-        let surname = String(firstWord).lowercased()
-        let ns = referenceText as NSString
-        if let m = yearRegex.firstMatch(in: referenceText, range: NSRange(location: 0, length: ns.length)) {
-            let year = ns.substring(with: m.range(at: 1))
-            return "\(surname):\(year)"
-        }
-        return nil
+    private static func inferAuthorYearKey(from text: String) -> String? {
+        let words = text.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "." })
+        guard let first = words.first, first.count >= 3, first.first?.isUppercase == true else { return nil }
+        let ns = text as NSString
+        guard let m = yearRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return "\(first.lowercased()):\(ns.substring(with: m.range(at: 1)))"
     }
 
     private static func extractSnippet(nsText: NSString, range: NSRange, maxRadius: Int) -> String {
         let start = max(0, range.location - maxRadius)
         let end = min(nsText.length, range.location + range.length + maxRadius)
         let sub = nsText.substring(with: NSRange(location: start, length: max(0, end - start)))
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (start > 0 ? "…" : "") + sub + (end < nsText.length ? "…" : "")
     }

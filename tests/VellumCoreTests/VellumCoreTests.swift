@@ -98,6 +98,11 @@ struct VellumTestRunner {
             ("Phase7/GridPartitionBijectionAndClassifierIdempotency(300 trials)", testGridPartitionAndClassifierProperties),
             ("Phase7/SingleFlightConcurrencyAndRotationCacheCoherence(16 threads)", testLayoutEngineConcurrencyAndCacheCoherence),
             ("Phase7/CrossPageAnchorRouterO1SpeedupBenchmark", testCrossPageAnchorRouterSpeedupBenchmark),
+            ("Phase8/PageAlgebraPermutationAndGroupHomomorphism(300 trials)", testPageAlgebraPermutationAndGroupHomomorphism),
+            ("Phase8/UprightSliceExportCropBoxAndRotationInvariance", testUprightSliceExportCropBoxAndRotationInvariance),
+            ("Phase8/FileSafetyAtomicExportsAndSyncTeXSandbox", testFileSafetyAtomicExportsAndSyncTeXSandbox),
+            ("Phase8/ResearchIndexerFormalPrecedenceAndProperties(200 trials)", testResearchIndexerFormalPrecedenceAndProperties),
+            ("Phase8/SinglePageTokenJumpO1SpeedupBenchmark", testSinglePageTokenJumpSpeedupBenchmark),
         ]
 
         var passed = 0
