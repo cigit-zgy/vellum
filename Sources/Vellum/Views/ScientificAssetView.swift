@@ -29,9 +29,7 @@ private struct OfflineSVGWebView: NSViewRepresentable {
             context.coordinator.lastHTML = html
             webView.loadHTMLString(html, baseURL: nil)
         }
-        if abs(webView.magnification - zoom) > 0.01 {
-            webView.magnification = zoom
-        }
+        if abs(webView.magnification - zoom) > 0.01 { webView.magnification = zoom }
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
@@ -42,7 +40,6 @@ private struct OfflineSVGWebView: NSViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
-            // Fail-closed offline sandbox: allow only initial loadHTMLString (`about:blank`), block all external URLs.
             if navigationAction.navigationType == .other,
                let url = navigationAction.request.url,
                url.scheme == "about" || url.absoluteString == "about:blank" {
@@ -54,13 +51,11 @@ private struct OfflineSVGWebView: NSViewRepresentable {
     }
 }
 
-/// Multi-format Scientific Asset Viewer for PSD, SVG, TIFF, PNG, JPEG, and WebP
-/// with a collapsible Journal-Submission Preflight Pill (dimensions, DPI, color model, alpha, size).
+/// Multi-format Scientific Asset Viewer for PSD, SVG, TIFF, PNG, JPEG, and WebP.
 public struct ScientificAssetView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
-
     @State private var zoom: CGFloat = 1.0
     @State private var showPreflightDetails: Bool = false
     @State private var cachedSVGHTML: String = ""
@@ -81,15 +76,9 @@ public struct ScientificAssetView: View {
                     .padding(.bottom, 18)
             }
         }
-        .onAppear {
-            refreshSanitizedSVG()
-        }
-        .onChange(of: state.svgSourceText) { _, _ in
-            refreshSanitizedSVG()
-        }
-        .onChange(of: colorScheme) { _, _ in
-            refreshSanitizedSVG()
-        }
+        .onAppear { refreshSanitizedSVG() }
+        .onChange(of: state.svgSourceText) { _, _ in refreshSanitizedSVG() }
+        .onChange(of: colorScheme) { _, _ in refreshSanitizedSVG() }
     }
 
     private func refreshSanitizedSVG() {
@@ -97,10 +86,7 @@ public struct ScientificAssetView: View {
             cachedSVGHTML = ""
             return
         }
-        cachedSVGHTML = ScientificAssetInspector.sanitizeSVGForOfflinePreview(
-            rawSVG,
-            isDarkBackground: colorScheme == .dark
-        ).html
+        cachedSVGHTML = ScientificAssetInspector.sanitizeSVGForOfflinePreview(rawSVG, isDarkBackground: colorScheme == .dark).html
     }
 
     @ViewBuilder
@@ -113,61 +99,63 @@ public struct ScientificAssetView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(
-                        width: max(64, nsImage.size.width * zoom),
-                        height: max(64, nsImage.size.height * zoom)
-                    )
+                    .frame(width: max(64, nsImage.size.width * zoom), height: max(64, nsImage.size.height * zoom))
                     .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
                     .padding(48)
             }
         } else {
             VStack(spacing: 10) {
-                Image(systemName: "photo.badge.exclamationmark")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.secondary)
+                Image(systemName: "photo.badge.exclamationmark").font(.system(size: 32)).foregroundStyle(.secondary)
                 Text(settings.t("无法解析该科研素材文件", "Unable to render scientific asset"))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
             }
         }
     }
 
+    private func preflightRows(meta: ScientificAssetMetadata) -> [(String, String)] {
+        var rows: [(String, String)] = []
+        if let w = meta.pixelWidth, let h = meta.pixelHeight {
+            rows.append((settings.t("尺寸", "Dimensions"), "\(w) × \(h) px"))
+        }
+        if let dx = meta.dpiX, let dy = meta.dpiY {
+            rows.append(("DPI", String(format: "%.0f × %.0f", dx, dy)))
+        } else if meta.kind == .svg {
+            rows.append((settings.t("分辨率", "Resolution"), settings.t("无限矢量", "Infinite Vector")))
+        }
+        if let model = meta.colorModel { rows.append((settings.t("色彩空间", "Color Space"), model)) }
+        if let depth = meta.bitDepth { rows.append((settings.t("位深", "Bit Depth"), "\(depth)-bit")) }
+        if let alpha = meta.hasAlpha {
+            rows.append((settings.t("透明通道", "Alpha"), alpha ? settings.t("包含", "Yes") : settings.t("无", "No")))
+        }
+        rows.append((settings.t("文件大小", "File Size"), ByteCountFormatter.string(fromByteCount: meta.fileSizeBytes, countStyle: .file)))
+        return rows
+    }
+
     private func preflightPill(meta: ScientificAssetMetadata) -> some View {
-        VStack(alignment: .trailing, spacing: 8) {
+        let ready = meta.isJournalPrintReady
+        return VStack(alignment: .trailing, spacing: 8) {
             if showPreflightDetails {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(settings.t("期刊素材预检", "Journal Asset Preflight"))
-                            .font(.system(size: 12, weight: .semibold))
+                        Text(settings.t("期刊素材预检", "Journal Asset Preflight")).font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        statusBadge(meta: meta)
+                        Text(ready ? settings.t("满足印刷", "Print Ready") : settings.t("低于 300 DPI", "< 300 DPI"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background((ready ? Color.green : Color.orange).opacity(0.18), in: Capsule())
+                            .foregroundStyle(ready ? .green : .orange)
                     }
                     Divider()
-                    if let w = meta.pixelWidth, let h = meta.pixelHeight {
-                        metaRow(settings.t("尺寸", "Dimensions"), "\(w) × \(h) px")
+                    ForEach(preflightRows(meta: meta), id: \.0) { label, val in
+                        HStack {
+                            Text(label).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(val).font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        }
                     }
-                    if let dx = meta.dpiX, let dy = meta.dpiY {
-                        metaRow("DPI", String(format: "%.0f × %.0f", dx, dy))
-                    } else if meta.kind == .svg {
-                        metaRow(settings.t("分辨率", "Resolution"), settings.t("无限矢量", "Infinite Vector"))
-                    }
-                    if let model = meta.colorModel {
-                        metaRow(settings.t("色彩空间", "Color Space"), model)
-                    }
-                    if let depth = meta.bitDepth {
-                        metaRow(settings.t("位深", "Bit Depth"), "\(depth)-bit")
-                    }
-                    if let alpha = meta.hasAlpha {
-                        metaRow(settings.t("透明通道", "Alpha"), alpha ? settings.t("包含", "Yes") : settings.t("无", "No"))
-                    }
-                    metaRow(settings.t("文件大小", "File Size"), ByteCountFormatter.string(fromByteCount: meta.fileSizeBytes, countStyle: .file))
                     if meta.svgStrippedScriptCount > 0 {
-                        Text(settings.t(
-                            "离线沙盒已拦截 \(meta.svgStrippedScriptCount) 处脚本/事件",
-                            "Offline sandbox stripped \(meta.svgStrippedScriptCount) script/event(s)"
-                        ))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.orange)
+                        Text(settings.t("离线沙盒已拦截 \(meta.svgStrippedScriptCount) 处脚本/事件", "Offline sandbox stripped \(meta.svgStrippedScriptCount) script/event(s)"))
+                            .font(.system(size: 10.5)).foregroundStyle(.orange)
                     }
                 }
                 .padding(12)
@@ -176,55 +164,24 @@ public struct ScientificAssetView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
-                    zoom = max(0.25, zoom / 1.2)
-                } label: {
-                    Image(systemName: "minus.magnifyingglass")
+                Button { zoom = max(0.25, zoom / 1.2) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
+                Button { zoom = 1.0 } label: {
+                    Text("\(Int((zoom * 100).rounded()))%").font(.system(size: 11.5, design: .monospaced)).frame(minWidth: 40)
                 }
                 .buttonStyle(.plain)
-
-                Button {
-                    zoom = 1.0
-                } label: {
-                    Text("\(Int((zoom * 100).rounded()))%")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .frame(minWidth: 40)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    zoom = min(8.0, zoom * 1.2)
-                } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                }
-                .buttonStyle(.plain)
-
+                Button { zoom = min(8.0, zoom * 1.2) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)
                 Divider().frame(height: 14)
-
                 if state.assetImage != nil {
-                    Button {
-                        state.copyScientificAssetToPasteboard()
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .buttonStyle(.plain)
-                    .help(settings.t("复制图像到剪贴板", "Copy image to clipboard"))
+                    Button { state.copyScientificAssetToPasteboard() } label: { Image(systemName: "doc.on.doc") }
+                        .buttonStyle(.plain)
+                        .help(settings.t("复制图像到剪贴板", "Copy image to clipboard"))
                 }
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showPreflightDetails.toggle()
-                    }
-                } label: {
+                Button { withAnimation(.easeInOut(duration: 0.16)) { showPreflightDetails.toggle() } } label: {
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(meta.isJournalPrintReady ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(compactSummary(meta: meta))
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        Circle().fill(ready ? Color.green : Color.orange).frame(width: 7, height: 7)
+                        Text(compactSummary(meta: meta)).font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         Image(systemName: showPreflightDetails ? "chevron.down" : "chevron.up")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.secondary)
                     }
                 }
                 .buttonStyle(.plain)
@@ -236,44 +193,11 @@ public struct ScientificAssetView: View {
     }
 
     private func compactSummary(meta: ScientificAssetMetadata) -> String {
-        var parts: [String] = []
-        parts.append(meta.kind.rawValue.uppercased())
-        if let w = meta.pixelWidth, let h = meta.pixelHeight {
-            parts.append("\(w)×\(h)")
-        }
-        if let dx = meta.dpiX {
-            parts.append("\(Int(dx.rounded())) DPI")
-        } else if meta.kind == .svg {
-            parts.append("Vector")
-        }
-        if let model = meta.colorModel, meta.kind != .svg {
-            parts.append(model)
-        }
+        var parts = [meta.kind.rawValue.uppercased()]
+        if let w = meta.pixelWidth, let h = meta.pixelHeight { parts.append("\(w)×\(h)") }
+        if let dx = meta.dpiX { parts.append("\(Int(dx.rounded())) DPI") }
+        else if meta.kind == .svg { parts.append("Vector") }
+        if let model = meta.colorModel, meta.kind != .svg { parts.append(model) }
         return parts.joined(separator: " · ")
-    }
-
-    private func statusBadge(meta: ScientificAssetMetadata) -> some View {
-        Text(meta.isJournalPrintReady
-             ? settings.t("满足印刷", "Print Ready")
-             : settings.t("低于 300 DPI", "< 300 DPI"))
-            .font(.system(size: 10.5, weight: .semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(
-                (meta.isJournalPrintReady ? Color.green : Color.orange).opacity(0.18),
-                in: Capsule()
-            )
-            .foregroundStyle(meta.isJournalPrintReady ? .green : .orange)
-    }
-
-    private func metaRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-        }
     }
 }

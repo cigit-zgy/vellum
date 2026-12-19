@@ -103,6 +103,11 @@ struct VellumTestRunner {
             ("Phase8/FileSafetyAtomicExportsAndSyncTeXSandbox", testFileSafetyAtomicExportsAndSyncTeXSandbox),
             ("Phase8/ResearchIndexerFormalPrecedenceAndProperties(200 trials)", testResearchIndexerFormalPrecedenceAndProperties),
             ("Phase8/SinglePageTokenJumpO1SpeedupBenchmark", testSinglePageTokenJumpSpeedupBenchmark),
+            ("Phase9/PageDragAlgebraAndLayoutIndexBijection(300 trials)", testPageDragAlgebraAndLayoutIndexProperties),
+            ("Phase9/ViewportOverlayClampingAndScrollHysteresis(300 trials)", testViewportOverlayClampingAndScrollHysteresisProperties),
+            ("Phase9/PreflightFlattenAndVisualDiffCropBoxRotationInvariance", testPreflightFlattenAndVisualDiffCropBoxRotationInvariance),
+            ("Phase9/OutlineSyncAndPageDragIndexSpeedupBenchmarks", testOutlineSyncAndPageDragIndexSpeedupBenchmarks),
+            ("Phase9/PreparedCommandPaletteCatalogEquivalenceAndSpeedup", testPreparedCommandPaletteCatalogEquivalenceAndSpeedup),
         ]
 
         var passed = 0

@@ -42,7 +42,6 @@ public struct ScientificAssetMetadata: Equatable, Sendable {
         self.svgStrippedScriptCount = svgStrippedScriptCount
     }
 
-    /// Journals typically require vector (SVG/PDF) or >= 300 DPI raster figures for print submission.
     public var isJournalPrintReady: Bool {
         if kind == .svg || kind == .pdf { return true }
         guard let dx = dpiX, let dy = dpiY else { return false }
@@ -50,14 +49,17 @@ public struct ScientificAssetMetadata: Equatable, Sendable {
     }
 }
 
-/// Pure inspector & SVG offline sanitizer for multi-format scientific assets (PSD / SVG / TIFF / PNG / JPEG / WebP).
-///
-/// Formal Invariants:
-/// - `inspect(url:)` validates the file path fail-closed via `VellumFileSafety.validateDocumentURL`.
-/// - `sanitizeSVGForOfflinePreview(_:)` strips all `<script>` blocks, inline `on*=` event attributes,
-///   `javascript:` URIs, and `<foreignObject>` elements, and wraps output with a strict offline CSP
-///   (`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`).
+/// Pure inspector & precompiled SVG offline sanitizer for scientific assets (PSD / SVG / TIFF / PNG / JPEG / WebP).
 public enum ScientificAssetInspector {
+    private static let dangerousSVGRegexes: [NSRegularExpression] = [
+        #"(?is)<script\b[^>]*>.*?</script>"#,
+        #"(?is)<foreignObject\b[^>]*>.*?</foreignObject>"#,
+        #"(?is)<(?:iframe|object|embed)\b[^>]*>(?:.*?</(?:iframe|object|embed)>)*"#,
+        #"(?i)\son[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)"#,
+        #"(?i)javascript\s*:"#,
+        #"(?i)data\s*:\s*text/html"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     public static func inspect(url: URL, allowedRoot: URL? = nil) throws -> ScientificAssetMetadata {
         let (safeURL, kind) = try VellumFileSafety.validateDocumentURL(url, allowedRoot: allowedRoot)
         let attrs = try? FileManager.default.attributesOfItem(atPath: safeURL.path)
@@ -66,20 +68,17 @@ public enum ScientificAssetInspector {
         if kind == .svg {
             let raw = (try? String(contentsOf: safeURL, encoding: .utf8)) ?? ""
             let sanitized = sanitizeSVGForOfflinePreview(raw)
-            let viewBox = extractSVGAttribute(named: "viewBox", from: raw)
-            let widthVal = extractSVGDimension(named: "width", from: raw)
-            let heightVal = extractSVGDimension(named: "height", from: raw)
             return ScientificAssetMetadata(
                 kind: .svg,
-                pixelWidth: widthVal,
-                pixelHeight: heightVal,
+                pixelWidth: extractSVGDimension(named: "width", from: raw),
+                pixelHeight: extractSVGDimension(named: "height", from: raw),
                 dpiX: nil,
                 dpiY: nil,
                 colorModel: "Vector (SVG)",
                 bitDepth: nil,
                 hasAlpha: true,
                 fileSizeBytes: fileSize,
-                svgViewBox: viewBox,
+                svgViewBox: extractSVGAttribute(named: "viewBox", from: raw),
                 svgStrippedScriptCount: sanitized.strippedCount
             )
         }
@@ -99,40 +98,30 @@ public enum ScientificAssetInspector {
             )
         }
 
-        let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
-        let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
-        let dpiX = (props[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue
-        let dpiY = (props[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue
-        let model = props[kCGImagePropertyColorModel] as? String
-        let depth = (props[kCGImagePropertyDepth] as? NSNumber)?.intValue
-        let alpha = (props[kCGImagePropertyHasAlpha] as? NSNumber)?.boolValue
-
         return ScientificAssetMetadata(
             kind: kind,
-            pixelWidth: pw,
-            pixelHeight: ph,
-            dpiX: dpiX,
-            dpiY: dpiY,
-            colorModel: model,
-            bitDepth: depth,
-            hasAlpha: alpha,
+            pixelWidth: (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+            pixelHeight: (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+            dpiX: (props[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue,
+            dpiY: (props[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue,
+            colorModel: props[kCGImagePropertyColorModel] as? String,
+            bitDepth: (props[kCGImagePropertyDepth] as? NSNumber)?.intValue,
+            hasAlpha: (props[kCGImagePropertyHasAlpha] as? NSNumber)?.boolValue,
             fileSizeBytes: fileSize
         )
     }
 
-    /// Loads a raster `CGImage` for PSD / TIFF / PNG / JPEG / WebP using ImageIO (`CGImageSource`).
     public static func loadRasterCGImage(from url: URL, allowedRoot: URL? = nil) throws -> CGImage? {
         let (safeURL, kind) = try VellumFileSafety.validateDocumentURL(url, allowedRoot: allowedRoot)
-        guard kind == .psd || kind == .rasterImage else { return nil }
-        guard let source = CGImageSourceCreateWithURL(safeURL as CFURL, nil) else { return nil }
+        guard kind == .psd || kind == .rasterImage,
+              let source = CGImageSourceCreateWithURL(safeURL as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceShouldAllowFloat: true
+            kCGImageSourceShouldAllowFloat: true,
         ]
         return CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
     }
 
-    /// Sanitizes raw SVG markup and embeds it in a strictly offline, zero-JS HTML container.
     public static func sanitizeSVGForOfflinePreview(
         _ rawSVG: String,
         isDarkBackground: Bool = false
@@ -140,20 +129,12 @@ public enum ScientificAssetInspector {
         var cleaned = rawSVG
         var stripped = 0
 
-        let patterns = [
-            #"(?is)<script\b[^>]*>.*?</script>"#,
-            #"(?is)<foreignObject\b[^>]*>.*?</foreignObject>"#,
-            #"(?i)\son[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)"#,
-            #"(?i)javascript\s*:"#
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-                let range = NSRange(cleaned.startIndex..., in: cleaned)
-                let matches = regex.numberOfMatches(in: cleaned, options: [], range: range)
-                if matches > 0 {
-                    stripped += matches
-                    cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
-                }
+        for regex in dangerousSVGRegexes {
+            let range = NSRange(cleaned.startIndex..., in: cleaned)
+            let matches = regex.numberOfMatches(in: cleaned, range: range)
+            if matches > 0 {
+                stripped += matches
+                cleaned = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
             }
         }
 
@@ -186,8 +167,8 @@ public enum ScientificAssetInspector {
 
     private static func extractSVGAttribute(named name: String, from svg: String) -> String? {
         let pattern = #"(?i)\b"# + NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*[\"']([^\"']+)[\"']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []),
-              let match = regex.firstMatch(in: svg, options: [], range: NSRange(svg.startIndex..., in: svg)),
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: svg, range: NSRange(svg.startIndex..., in: svg)),
               let range = Range(match.range(at: 1), in: svg) else {
             return nil
         }

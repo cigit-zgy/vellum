@@ -50,24 +50,37 @@ public struct OutlineNode: Identifiable {
     public let id: String
     public let rawLabel: String
     public let destination: PDFDestination?
+    public let pageIndex: Int?
     public let children: [OutlineNode]?
 
     public func displayLabel(english: Bool) -> String {
         rawLabel.isEmpty ? (english ? "(Untitled)" : "（无标题）") : rawLabel
     }
 
-    public static func buildTree(from root: PDFOutline?) -> [OutlineNode] {
+    public static func buildTree(from root: PDFOutline?, in doc: PDFDocument? = nil) -> [OutlineNode] {
         guard let root else { return [] }
-        var nodes = (0..<root.numberOfChildren).compactMap { idx in root.child(at: idx).map { makeNode($0, path: "\(idx)") } }
+        var pageMap: [ObjectIdentifier: Int] = [:]
+        if let doc {
+            pageMap.reserveCapacity(doc.pageCount)
+            for idx in 0..<doc.pageCount {
+                if let p = doc.page(at: idx) { pageMap[ObjectIdentifier(p)] = idx }
+            }
+        }
+        var nodes = (0..<root.numberOfChildren).compactMap { idx in
+            root.child(at: idx).map { makeNode($0, path: "\(idx)", pageMap: pageMap) }
+        }
         while nodes.count == 1, let kids = nodes[0].children, !kids.isEmpty { nodes = kids }
         return nodes
     }
 
-    private static func makeNode(_ item: PDFOutline, path: String) -> OutlineNode {
+    private static func makeNode(_ item: PDFOutline, path: String, pageMap: [ObjectIdentifier: Int]) -> OutlineNode {
         let title = (item.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = item.destination ?? (item.action as? PDFActionGoTo)?.destination
-        let kids = (0..<item.numberOfChildren).compactMap { idx in item.child(at: idx).map { makeNode($0, path: "\(path)/\(idx)") } }
-        return OutlineNode(id: path, rawLabel: title, destination: dest, children: kids.isEmpty ? nil : kids)
+        let resolvedPage = dest?.page.flatMap { pageMap[ObjectIdentifier($0)] }
+        let kids = (0..<item.numberOfChildren).compactMap { idx in
+            item.child(at: idx).map { makeNode($0, path: "\(path)/\(idx)", pageMap: pageMap) }
+        }
+        return OutlineNode(id: path, rawLabel: title, destination: dest, pageIndex: resolvedPage, children: kids.isEmpty ? nil : kids)
     }
 }
 
@@ -143,6 +156,9 @@ public final class ReaderState: ObservableObject {
     @Published public var appearance: ReadingAppearance
     @Published public var sidebarTab: SidebarTab = .thumbnails
     @Published public var outlineNodes: [OutlineNode] = []
+    public private(set) var outlineSyncIndex = OutlineSyncIndex(entries: [])
+    public private(set) var flattenedOutline: [(node: OutlineNode, depth: Int)] = []
+    private var outlineNodesByID: [String: OutlineNode] = [:]
 
     @Published public var searchQuery: String = ""
     @Published public var searchExactMatch: Bool = false
@@ -266,7 +282,7 @@ public final class ReaderState: ObservableObject {
         }
         pageCount = doc.pageCount
         currentPageIndex = max(0, min(doc.pageCount - 1, restorePosition?.pageIndex ?? currentPageIndex))
-        outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
+        rebuildOutlineIndex(for: doc)
         editHistory = []
         canUndo = false
         clearThumbnailSelection()
@@ -347,7 +363,7 @@ public final class ReaderState: ObservableObject {
             document = nil
             pageCount = 1
             currentPageIndex = 0
-            outlineNodes = []
+            rebuildOutlineIndex(for: nil)
             annotations = []
             searchHits = []
             editHistory = []
@@ -888,7 +904,7 @@ public final class ReaderState: ObservableObject {
         let keepSidebar = selectedPageIndices.count > 1
         selectedPageIndices = (showPageThumbnails || keepSidebar) ? newSelection.filter { $0 >= 0 && $0 < doc.pageCount } : []
         lastSelectedPageIndex = selectedPageIndices.sorted().last
-        outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
+        rebuildOutlineIndex(for: doc)
         refreshAnnotationsIndex()
         pageMutationToken += 1
         invalidateResearchIndex()
@@ -1107,5 +1123,49 @@ public final class ReaderState: ObservableObject {
         }
         statusDismissTask = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: item)
+    }
+
+    private func rebuildOutlineIndex(for doc: PDFDocument?) {
+        guard let doc else {
+            outlineNodes = []
+            flattenedOutline = []
+            outlineNodesByID = [:]
+            outlineSyncIndex = OutlineSyncIndex(entries: [])
+            return
+        }
+        let tree = OutlineNode.buildTree(from: doc.outlineRoot, in: doc)
+        var flat: [(node: OutlineNode, depth: Int)] = []
+        var byID: [String: OutlineNode] = [:]
+        var syncEntries: [OutlineSyncEntry] = []
+        func walk(_ nodes: [OutlineNode], depth: Int) {
+            for node in nodes {
+                flat.append((node, depth))
+                byID[node.id] = node
+                if let idx = node.pageIndex {
+                    syncEntries.append(OutlineSyncEntry(id: node.id, pageIndex: idx, depth: depth))
+                }
+                if let kids = node.children { walk(kids, depth: depth + 1) }
+            }
+        }
+        walk(tree, depth: 0)
+        outlineNodes = tree
+        flattenedOutline = flat
+        outlineNodesByID = byID
+        outlineSyncIndex = OutlineSyncIndex(entries: syncEntries)
+    }
+
+    public func outlineNode(id: String) -> OutlineNode? {
+        outlineNodesByID[id]
+    }
+
+    public func navigateToDestination(_ rawDest: PDFDestination, recordHistory: Bool = true) {
+        guard let targetPage = rawDest.page, targetPage.document === document, let view = pdfView else { return }
+        if recordHistory { recordJumpAnchorBeforeNavigation() }
+        let safePt = ViewportOverlayGeometry.sanitizeDestinationPoint(
+            rawPoint: rawDest.point,
+            pageBounds: targetPage.bounds(for: view.displayBox)
+        )
+        view.go(to: PDFDestination(page: targetPage, at: safePt))
+        (view as? InteractivePDFView)?.updateScrollHUDImmediate()
     }
 }

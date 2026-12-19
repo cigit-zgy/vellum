@@ -760,4 +760,518 @@ extension VellumTestRunner {
                       "Expected \(queries.count) hits, got legacy=\(legacyHits), fast=\(fastHits)")
         try assertInv(speedup >= 15.0, "Expected >=15x single-page jump speedup, got \(speedup)x")
     }
+
+    // MARK: - Phase 9 (Wave 3): Page Drag Algebra, Binary-Search Layout Index & Scroll Cancellation (300 trials)
+
+    static func testPageDragAlgebraAndLayoutIndexProperties() throws {
+        var rng = InvariantRNG(seed: 0x2026_1220_91)
+
+        // Linear reference implementation for vertical & 2D grid hit-testing with shifted frames dictionary.
+        func legacyVerticalSlot(at point: CGPoint, frames: [Int: CGRect], pageCount: Int) -> VerticalDropTarget? {
+            let sorted = frames.filter { $0.key >= 0 && $0.key < pageCount && $0.value.height > 1 }.sorted { $0.key < $1.key }
+            guard let first = sorted.first, let last = sorted.last else { return nil }
+            if point.y < first.value.midY { return VerticalDropTarget(slot: first.key, indicatorY: first.value.minY) }
+            for i in 0..<(sorted.count - 1) where point.y < sorted[i + 1].value.midY {
+                return VerticalDropTarget(slot: sorted[i].key + 1, indicatorY: (sorted[i].value.maxY + sorted[i + 1].value.minY) * 0.5)
+            }
+            return VerticalDropTarget(slot: min(pageCount, last.key + 1), indicatorY: last.value.maxY)
+        }
+
+        for trial in 0..<300 {
+            // 1. Sidebar width clamping idempotency & bounds
+            let reqW = rng.nextCGFloat(in: -50...600)
+            let availW = rng.nextCGFloat(in: -20...800)
+            let clamped1 = ReaderSidebarMetrics.width(for: reqW, availableWidth: availW)
+            let clamped2 = ReaderSidebarMetrics.width(for: clamped1, availableWidth: availW)
+            try assertInv(abs(clamped1 - clamped2) < 1e-6, "Sidebar clamping not idempotent on trial \(trial)")
+            try assertInv(clamped1 >= ReaderSidebarMetrics.minimumWidth && clamped1 <= ReaderSidebarMetrics.maximumWidth,
+                          "Sidebar width \(clamped1) escaped [min, max] on trial \(trial)")
+
+            // 2. Permutation bijection & exact SSOT equivalence between PageDragReflow.previewOrder and PageStructuralOps
+            let n = rng.nextInt(in: 1...45)
+            var moving: [Int] = []
+            for idx in 0..<n where rng.nextInt(in: 0...3) == 0 {
+                moving.append(idx)
+            }
+            let slot = rng.nextInt(in: -5...(n + 5))
+            let preview = PageDragReflow.previewOrder(pageCount: n, moving: moving, to: slot)
+            try assertInv(preview.count == n && Set(preview) == Set(0..<n),
+                          "previewOrder is not a bijection on 0..<\(n) on trial \(trial)")
+            let changes = PageStructuralOps.moveChangesOrder(pageCount: n, selectedIndices: moving, to: slot)
+            try assertInv(changes == (preview != Array(0..<n)),
+                          "moveChangesOrder diverged from previewOrder on trial \(trial)")
+
+            // 3. 1D Vertical binary-search layout index & scroll-delta cancellation equivalence
+            var vFrames: [Int: CGRect] = [:]
+            var curY: CGFloat = 16
+            for idx in 0..<n {
+                let h = rng.nextCGFloat(in: 140...220)
+                vFrames[idx] = CGRect(x: 10, y: curY, width: 132, height: h)
+                curY += h + 12
+            }
+            let deltaY = rng.nextCGFloat(in: -600...600)
+            let queryPt = CGPoint(x: 66, y: rng.nextCGFloat(in: -120...(curY + 120)))
+            let shiftedFrames = vFrames.mapValues { $0.offsetBy(dx: 0, dy: -deltaY) }
+
+            let vIndex = PageDragLayoutIndex(pageCount: n, frames: vFrames, isGrid: false)
+            let fastV = vIndex.verticalSlot(at: queryPt, scrollDeltaY: deltaY)
+            let refV = legacyVerticalSlot(at: queryPt, frames: shiftedFrames, pageCount: n)
+            try assertInv(fastV?.slot == refV?.slot,
+                          "Vertical binary-search slot \(String(describing: fastV)) != ref \(String(describing: refV)) on trial \(trial)")
+            if let fv = fastV, let rv = refV {
+                try assertInv(abs(fv.indicatorY - rv.indicatorY) < 1e-4, "Vertical indicatorY mismatch on trial \(trial)")
+            }
+
+            let offsetsUnshifted = PageDragReflow.liveOffsets(pageCount: n, moving: moving, to: slot, baseFrames: vFrames, isGrid: false)
+            let offsetsShifted = PageDragReflow.liveOffsets(pageCount: n, moving: moving, to: slot, baseFrames: shiftedFrames, isGrid: false)
+            try assertInv(offsetsUnshifted.keys == offsetsShifted.keys, "Scroll-delta keys mismatch on trial \(trial)")
+            for (k, u) in offsetsUnshifted {
+                let s = offsetsShifted[k]!
+                try assertInv(abs(u.width - s.width) < 1e-4 && abs(u.height - s.height) < 1e-4,
+                              "Scroll-delta cancellation violated in liveOffsets on trial \(trial): \(u) vs \(s)")
+            }
+
+            // 4. 2D Grid binary-search slot monotonicity across X within each row
+            let cols = rng.nextInt(in: 2...5)
+            var gFrames: [Int: CGRect] = [:]
+            for idx in 0..<n {
+                let r = idx / cols
+                let c = idx % cols
+                gFrames[idx] = CGRect(x: 24 + CGFloat(c) * 184, y: 24 + CGFloat(r) * 244, width: 164, height: 220)
+            }
+            let gIndex = PageDragLayoutIndex(pageCount: n, frames: gFrames, isGrid: true)
+            let testRowY = 24 + CGFloat(rng.nextInt(in: 0...max(0, (n - 1) / cols))) * 244 + 90 - deltaY
+            var prevGridSlot = -1
+            for stepX in stride(from: CGFloat(0), through: CGFloat(cols * 190 + 40), by: 45) {
+                if let gs = gIndex.gridSlot(at: CGPoint(x: stepX, y: testRowY), scrollDeltaY: deltaY) {
+                    try assertInv(gs.slot >= 0 && gs.slot <= n, "Grid slot \(gs.slot) out of bounds 0...\(n)")
+                    try assertInv(gs.slot >= prevGridSlot, "Grid horizontal slot monotonicity violated: \(gs.slot) < \(prevGridSlot)")
+                    prevGridSlot = gs.slot
+                }
+            }
+        }
+    }
+
+    // MARK: - Phase 9 (Wave 3): Viewport Overlay Clamping, Narrow Split Symmetry & Scroll Hysteresis (300 trials)
+
+    static func testViewportOverlayClampingAndScrollHysteresisProperties() throws {
+        var rng = InvariantRNG(seed: 0x2026_1220_92)
+
+        // Regression W3-BUG4: 340pt/360pt annotation bubble inside a 280pt Split View pane must center symmetrically at 140pt (not clip right at 182pt/194pt!).
+        let narrowPane = CGSize(width: 280, height: 620)
+        let selCenter = ViewportOverlayGeometry.clampOverlayCenter(
+            anchor: CGPoint(x: 20, y: 300),
+            overlaySize: CGSize(width: 340, height: 46),
+            containerSize: narrowPane,
+            edgeMargin: 12
+        )
+        try assertInv(abs(selCenter.x - 140.0) < 1e-5,
+                      "Expected symmetric centering x=140 in 280pt narrow Split View pane, got \(selCenter.x)")
+
+        for trial in 0..<300 {
+            let container = CGSize(width: rng.nextCGFloat(in: 220...1600), height: rng.nextCGFloat(in: 200...1100))
+            let overlay = CGSize(width: rng.nextCGFloat(in: 120...720), height: rng.nextCGFloat(in: 44...520))
+            let topInset = rng.nextCGFloat(in: 0...42)
+            let margin: CGFloat = 12
+            let anchor = CGPoint(x: rng.nextCGFloat(in: -100...1700), y: rng.nextCGFloat(in: -100...1200))
+
+            let center = ViewportOverlayGeometry.clampOverlayCenter(
+                anchor: anchor,
+                overlaySize: overlay,
+                containerSize: container,
+                topInset: topInset,
+                edgeMargin: margin
+            )
+
+            if overlay.width + 2 * margin <= container.width {
+                try assertInv(center.x - overlay.width * 0.5 >= margin - 1e-4,
+                              "Left edge overflowed margin on trial \(trial)")
+                try assertInv(center.x + overlay.width * 0.5 <= container.width - margin + 1e-4,
+                              "Right edge overflowed container on trial \(trial)")
+            } else {
+                try assertInv(abs(center.x - container.width * 0.5) < 1e-4,
+                              "Oversized overlay must center horizontally on trial \(trial)")
+            }
+
+            if overlay.height + 2 * margin <= container.height - topInset {
+                try assertInv(center.y - overlay.height * 0.5 >= topInset + margin - 1e-4,
+                              "Top edge invaded topInset chrome on trial \(trial)")
+                try assertInv(center.y + overlay.height * 0.5 <= container.height - margin + 1e-4,
+                              "Bottom edge overflowed container on trial \(trial)")
+            } else {
+                try assertInv(abs(center.y - (topInset + container.height) * 0.5) < 1e-4,
+                              "Oversized vertical overlay must center inside [topInset, height] on trial \(trial)")
+            }
+
+            // Destination point sanitizer fail-closed bounds under non-zero cropBox.origin & NaN/Inf
+            let cropBox = CGRect(
+                x: rng.nextCGFloat(in: -40...80),
+                y: rng.nextCGFloat(in: -40...80),
+                width: rng.nextCGFloat(in: 200...800),
+                height: rng.nextCGFloat(in: 200...1000)
+            )
+            let nanDest = ViewportOverlayGeometry.sanitizeDestinationPoint(
+                rawPoint: CGPoint(x: CGFloat.nan, y: CGFloat.infinity),
+                pageBounds: cropBox
+            )
+            try assertInv(nanDest.x == cropBox.minX && nanDest.y == cropBox.maxY,
+                          "/XYZ null NaN/Inf destination must land at top-left (minX, maxY) of cropBox")
+            let arbPt = CGPoint(x: rng.nextCGFloat(in: -500...1500), y: rng.nextCGFloat(in: -500...1500))
+            let cleanPt = ViewportOverlayGeometry.sanitizeDestinationPoint(rawPoint: arbPt, pageBounds: cropBox)
+            try assertInv(cropBox.insetBy(dx: -1e-5, dy: -1e-5).contains(cleanPt),
+                          "Sanitized destination escaped cropBox on trial \(trial)")
+
+            // LinkPhraseWindowGeometry translation covariance under cropBox.origin shift
+            let shift = CGPoint(x: rng.nextCGFloat(in: 15...65), y: rng.nextCGFloat(in: 15...65))
+            let basePage = CGRect(x: 0, y: 0, width: 595, height: 842)
+            let linkRect = CGRect(x: rng.nextCGFloat(in: 36...520), y: rng.nextCGFloat(in: 60...760), width: 32, height: 11)
+            let emptyMid = (trial % 2 == 0)
+            let w0 = LinkPhraseWindowGeometry.compute(linkBounds: linkRect, pageBounds: basePage, hasEmptyMidGutter: emptyMid)
+            let wShift = LinkPhraseWindowGeometry.compute(
+                linkBounds: linkRect.offsetBy(dx: shift.x, dy: shift.y),
+                pageBounds: basePage.offsetBy(dx: shift.x, dy: shift.y),
+                hasEmptyMidGutter: emptyMid
+            )
+            try assertInv(abs((wShift.expandedPhraseRect.minX - shift.x) - w0.expandedPhraseRect.minX) < 1e-4
+                          && abs((wShift.expandedPhraseRect.width) - w0.expandedPhraseRect.width) < 1e-4,
+                          "LinkPhraseWindowGeometry violated cropBox translation covariance on trial \(trial)")
+        }
+
+        // ScrollChromeTracker flipped vs unflipped equivalence & hysteresis verification
+        var flipped = ScrollChromeTracker()
+        var unflipped = ScrollChromeTracker()
+        let docH: CGFloat = 2400
+        let visH: CGFloat = 800
+        let topIn: CGFloat = 38
+        let span = docH - visH + topIn
+        let distances: [CGFloat] = [0, 30, 55, 85, 95, 82, 70, 15]
+        var states: [Bool?] = []
+        for d in distances {
+            let fOut = flipped.update(docHeight: docH, visHeight: visH, topInset: topIn, isFlipped: true, originY: d - topIn)
+            let uOut = unflipped.update(docHeight: docH, visHeight: visH, topInset: topIn, isFlipped: false, originY: span - d)
+            try assertInv(fOut == uOut, "Flipped (\(String(describing: fOut))) != unflipped (\(String(describing: uOut))) at distance \(d)")
+            states.append(fOut)
+        }
+        try assertInv(states.first == false, "Near top (d=0) must force reveal (false)")
+        try assertInv(states.contains(true), "Sustained downward scroll past 64pt must hide chrome (true)")
+        try assertInv(states.last == false, "Upward scroll / top return must reveal chrome (false)")
+    }
+
+    // MARK: - Phase 9 (Wave 3): Preflight Flatten & VisualDiff Non-Zero CropBox / Rotation Invariance (Bug W3-BUG7)
+
+    static func testPreflightFlattenAndVisualDiffCropBoxRotationInvariance() throws {
+        // Build two visually identical upright pages:
+        // - Page A: standard origin (0, 0), cropBox 500x700, rotation 0, dark corner block near upright bottom-left (20, 20, 60, 60).
+        // - Page B: shifted mediaBox/cropBox origin (48, 64, 500, 700), dark corner block at (48+20, 64+20, 60, 60).
+        func makeCroppedPage(origin: CGPoint, addRevisionInk: Bool) -> PDFPage {
+            let media = CGRect(x: 0, y: 0, width: origin.x + 540, height: origin.y + 740)
+            let data = NSMutableData()
+            var box = media
+            let cons = CGDataConsumer(data: data as CFMutableData)!
+            let ctx = CGContext(consumer: cons, mediaBox: &box, nil)!
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(media)
+            // Corner fiducial inside cropBox at local (+20, +20)
+            ctx.setFillColor(CGColor(red: 0.08, green: 0.12, blue: 0.20, alpha: 1))
+            ctx.fill(CGRect(x: origin.x + 20, y: origin.y + 20, width: 64, height: 64))
+            if addRevisionInk {
+                ctx.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1))
+                ctx.fill(CGRect(x: origin.x + 220, y: origin.y + 340, width: 120, height: 48))
+            }
+            ctx.endPDFPage()
+            ctx.closePDF()
+            let p = PDFDocument(data: data as Data)!.page(at: 0)!
+            p.setBounds(CGRect(x: origin.x, y: origin.y, width: 500, height: 700), for: .cropBox)
+            return p
+        }
+
+        let cleanOriginPage = makeCroppedPage(origin: .zero, addRevisionInk: false)
+        let shiftedCleanPage = makeCroppedPage(origin: CGPoint(x: 48, y: 64), addRevisionInk: false)
+        let shiftedRevisedPage = makeCroppedPage(origin: CGPoint(x: 48, y: 64), addRevisionInk: true)
+
+        // 1. VisualDiffEngine must NOT produce double-translation ghost diffs when cropBox.origin != (0, 0)!
+        let identicalDiff = VisualDiffEngine.computePageDiff(leftPage: cleanOriginPage, rightPage: shiftedCleanPage)
+        try assertInv(identicalDiff.changedRatio < 0.002,
+                      "Non-zero cropBox.origin caused false double-translation diff ratio \(identicalDiff.changedRatio)")
+        let revisionDiff = VisualDiffEngine.computePageDiff(leftPage: cleanOriginPage, rightPage: shiftedRevisedPage)
+        try assertInv(revisionDiff.changedPixelCount > 400 && revisionDiff.diffImage != nil,
+                      "Expected localized revision diff pixels, got \(revisionDiff.changedPixelCount)")
+
+        // 2. PDFPreflightEngine rotated paper classification & lossless non-zero cropBox flattening
+        let doc = PDFDocument()
+        doc.insert(shiftedCleanPage, at: 0)
+        let rotA4 = PageStructuralOps.makeBlankPage(matching: nil)!
+        rotA4.rotation = 90
+        doc.insert(rotA4, at: 1)
+        doc.documentAttributes = [
+            PDFDocumentAttribute.authorAttribute: "Author Name",
+            PDFDocumentAttribute.creatorAttribute: "LaTeX",
+        ]
+        let annot = PDFAnnotation(bounds: CGRect(x: 70, y: 90, width: 80, height: 20), forType: .highlight, withProperties: nil)
+        shiftedCleanPage.addAnnotation(annot)
+
+        let reportBefore = PDFPreflightEngine.inspect(document: doc)
+        try assertInv(reportBefore.pageSizeGroups.contains { $0.paperLabel == "A4 (Landscape)" },
+                      "90-degree rotated A4 page must classify as A4 (Landscape), got \(reportBefore.pageSizeGroups.map(\.paperLabel))")
+        try assertInv(reportBefore.annotationCount == 1 && reportBefore.metadata.hasIdentifyingMetadata,
+                      "Expected pre-flatten warnings")
+
+        let flatData = PDFPreflightEngine.buildAnonymizedFlattenedPDFData(from: doc)
+        try assertInv(flatData != nil, "Failed to build flattened anonymized PDF")
+        let flatDoc = PDFDocument(data: flatData!)!
+        let reportAfter = PDFPreflightEngine.inspect(document: flatDoc)
+        try assertInv(reportAfter.pageCount == 2 && reportAfter.annotationCount == 0 && !reportAfter.metadata.hasIdentifyingMetadata,
+                      "Flattened PDF leaked annotations or metadata: \(reportAfter)")
+
+        // Verify the flattened page 0 preserved the fiducial block at local (20, 20) without non-zero cropBox clipping!
+        let flatPage0 = flatDoc.page(at: 0)!
+        let flatDiff = VisualDiffEngine.computePageDiff(leftPage: cleanOriginPage, rightPage: flatPage0)
+        // Only the yellow highlight annotation differs slightly if drawn; disable annotations check by comparing fiducial dimensions:
+        try assertInv(abs(flatPage0.bounds(for: .cropBox).width - 500) < 1 && abs(flatPage0.bounds(for: .cropBox).height - 700) < 1,
+                      "Flattened page 0 dimensions corrupted: \(flatPage0.bounds(for: .cropBox))")
+        try assertInv(flatDiff.changedRatio < 0.05, "Flattened cropped page shifted or clipped content (diff=\(flatDiff.changedRatio))")
+
+        let flatPage1 = flatDoc.page(at: 1)!
+        try assertInv(flatPage1.bounds(for: .cropBox).width > flatPage1.bounds(for: .cropBox).height,
+                      "Flattened 90-degree rotated page lost landscape orientation: \(flatPage1.bounds(for: .cropBox))")
+    }
+
+    // MARK: - Phase 9 (Wave 3): O(log N) Outline Sync & PageDragLayoutIndex Speedup Benchmarks (W3-B1 & W3-B2)
+
+    static func testOutlineSyncAndPageDragIndexSpeedupBenchmarks() throws {
+        // 1. W3-B1: 180-page PDF with 120 TOC nodes across 200 scroll ticks
+        let pageCount = 180
+        let doc = PDFDocument()
+        let blankTemplate = PageStructuralOps.makeBlankPage(matching: nil)!
+        for _ in 0..<pageCount {
+            doc.insert(blankTemplate.copy() as! PDFPage, at: doc.pageCount)
+        }
+
+        var tocDestinations: [(id: String, dest: PDFDestination, pageIdx: Int, depth: Int)] = []
+        for k in 0..<120 {
+            let pIdx = min(pageCount - 1, (k * pageCount) / 120)
+            let dest = PDFDestination(page: doc.page(at: pIdx)!, at: CGPoint(x: 0, y: 800))
+            tocDestinations.append(("sec-\(k / 4)/\(k % 4)", dest, pIdx, k % 3))
+        }
+
+        // Legacy per-scroll-tick flatten + doc.index(for: page) + OutlineSyncIndex rebuild
+        let tLegacyTOC = CFAbsoluteTimeGetCurrent()
+        var legacyIDs: [String?] = []
+        legacyIDs.reserveCapacity(200)
+        for tick in 0..<200 {
+            let curPage = tick % pageCount
+            var entries: [OutlineSyncEntry] = []
+            entries.reserveCapacity(tocDestinations.count)
+            for node in tocDestinations {
+                if let p = node.dest.page {
+                    let idx = doc.index(for: p)
+                    if idx != NSNotFound {
+                        entries.append(OutlineSyncEntry(id: node.id, pageIndex: idx, depth: node.depth))
+                    }
+                }
+            }
+            legacyIDs.append(OutlineSyncIndex(entries: entries).activeNodeID(for: curPage))
+        }
+        let legacyTOCMs = (CFAbsoluteTimeGetCurrent() - tLegacyTOC) * 1000.0
+
+        // Wave 3 pre-indexed O(1) pageMap + cached OutlineSyncIndex O(log |T|) binary search
+        let tFastTOC = CFAbsoluteTimeGetCurrent()
+        var pageMap: [ObjectIdentifier: Int] = [:]
+        pageMap.reserveCapacity(doc.pageCount)
+        for i in 0..<doc.pageCount {
+            if let p = doc.page(at: i) { pageMap[ObjectIdentifier(p)] = i }
+        }
+        let cachedEntries = tocDestinations.compactMap { node -> OutlineSyncEntry? in
+            guard let p = node.dest.page, let idx = pageMap[ObjectIdentifier(p)] else { return nil }
+            return OutlineSyncEntry(id: node.id, pageIndex: idx, depth: node.depth)
+        }
+        let cachedIndex = OutlineSyncIndex(entries: cachedEntries)
+        var fastIDs: [String?] = []
+        fastIDs.reserveCapacity(200)
+        for tick in 0..<200 {
+            fastIDs.append(cachedIndex.activeNodeID(for: tick % pageCount))
+        }
+        let fastTOCMs = max(0.002, (CFAbsoluteTimeGetCurrent() - tFastTOC) * 1000.0)
+        let tocSpeedup = legacyTOCMs / fastTOCMs
+
+        print(String(format: "  [BENCHMARK] Scroll-to-TOC Sync (180p, 120 nodes x 200 ticks): legacy=%.2fms, pre-indexed O(log N)=%.3fms, speedup=%.1fx",
+                     legacyTOCMs, fastTOCMs, tocSpeedup))
+        try assertInv(legacyIDs == fastIDs, "Pre-indexed TOC sync diverged from legacy resolution")
+        try assertInv(tocSpeedup >= 25.0, "Expected >=25x TOC sync speedup, got \(tocSpeedup)x")
+
+        // 2. W3-B2: 240-page Contact Sheet 2D grid across 400 drag ticks with edge auto-scroll
+        let gridPageCount = 240
+        let cols = 5
+        var baseFrames: [Int: CGRect] = [:]
+        for idx in 0..<gridPageCount {
+            baseFrames[idx] = CGRect(
+                x: 24 + CGFloat(idx % cols) * 184,
+                y: 24 + CGFloat(idx / cols) * 244,
+                width: 164,
+                height: 220
+            )
+        }
+
+        func legacyGridSlot(at point: CGPoint, shifted: [Int: CGRect], count: Int) -> Int? {
+            let items = shifted
+                .filter { $0.key >= 0 && $0.key < count && $0.value.width > 1 && $0.value.height > 1 }
+                .map { (index: $0.key, rect: $0.value) }
+                .sorted { $0.index < $1.index }
+            guard !items.isEmpty else { return nil }
+            var rows: [[(index: Int, rect: CGRect)]] = []
+            for item in items {
+                if var last = rows.last, let ref = last.first, abs(item.rect.midY - ref.rect.midY) < max(28, ref.rect.height * 0.45) {
+                    last.append(item)
+                    rows[rows.count - 1] = last
+                } else {
+                    rows.append([item])
+                }
+            }
+            for r in rows.indices { rows[r].sort { $0.rect.minX < $1.rect.minX } }
+            rows.sort { ($0.first?.rect.midY ?? 0) < ($1.first?.rect.midY ?? 0) }
+            let sel = rows.min { a, b in
+                let ay = a.reduce(CGFloat(0)) { $0 + $1.rect.midY } / CGFloat(a.count)
+                let by = b.reduce(CGFloat(0)) { $0 + $1.rect.midY } / CGFloat(b.count)
+                return abs(point.y - ay) < abs(point.y - by)
+            } ?? rows[0]
+            for item in sel where point.x < item.rect.midX { return item.index }
+            return min(count, (sel.last?.index ?? 0) + 1)
+        }
+
+        let tLegacyDrag = CFAbsoluteTimeGetCurrent()
+        var legacySlots: [Int?] = []
+        legacySlots.reserveCapacity(400)
+        for tick in 0..<400 {
+            let scrollDelta = CGFloat(tick * 18)
+            let pt = CGPoint(x: CGFloat(40 + (tick * 73) % 880), y: CGFloat(80 + (tick * 41) % 640))
+            let shifted = baseFrames.mapValues { $0.offsetBy(dx: 0, dy: -scrollDelta) }
+            legacySlots.append(legacyGridSlot(at: pt, shifted: shifted, count: gridPageCount))
+        }
+        let legacyDragMs = (CFAbsoluteTimeGetCurrent() - tLegacyDrag) * 1000.0
+
+        let tFastDrag = CFAbsoluteTimeGetCurrent()
+        let layoutIdx = PageDragLayoutIndex(pageCount: gridPageCount, frames: baseFrames, isGrid: true)
+        var fastSlots: [Int?] = []
+        fastSlots.reserveCapacity(400)
+        for tick in 0..<400 {
+            let scrollDelta = CGFloat(tick * 18)
+            let pt = CGPoint(x: CGFloat(40 + (tick * 73) % 880), y: CGFloat(80 + (tick * 41) % 640))
+            fastSlots.append(layoutIdx.gridSlot(at: pt, scrollDeltaY: scrollDelta)?.slot)
+        }
+        let fastDragMs = max(0.002, (CFAbsoluteTimeGetCurrent() - tFastDrag) * 1000.0)
+        let dragSpeedup = legacyDragMs / fastDragMs
+
+        print(String(format: "  [BENCHMARK] 2D Contact Sheet Drag Hit-Test (240p x 400 ticks): legacy=%.2fms, PageDragLayoutIndex=%.3fms, speedup=%.1fx",
+                     legacyDragMs, fastDragMs, dragSpeedup))
+        try assertInv(legacySlots == fastSlots, "PageDragLayoutIndex 2D slots diverged from legacy reference")
+        try assertInv(dragSpeedup >= 20.0, "Expected >=20x 2D drag hit-test speedup, got \(dragSpeedup)x")
+    }
+
+    // MARK: - Phase 9 (Wave 3): PreparedCommandPaletteCatalog Equivalence & Keystroke Speedup Benchmark (W3-B3)
+
+    static func testPreparedCommandPaletteCatalogEquivalenceAndSpeedup() throws {
+        let pageCount = 120
+        let doc = PDFDocument()
+        let blank = PageStructuralOps.makeBlankPage(matching: nil)!
+        for _ in 0..<pageCount {
+            doc.insert(blank.copy() as! PDFPage, at: doc.pageCount)
+        }
+        let tocNodes: [(id: String, title: String, dest: PDFDestination)] = (0..<120).map { i in
+            ("toc:\(i)", "Section \(i + 1): Activated Sludge Nitrification & Neural ODE Coupling", PDFDestination(page: doc.page(at: i)!, at: .zero))
+        }
+
+        let staticCommands: [CommandPaletteItem] = [
+            CommandPaletteItem(id: "cmd:split", title: "Same-Document Split View", subtitle: "Split current PDF", keywords: ["split", "分屏"], category: .view),
+            CommandPaletteItem(id: "cmd:diff", title: "Enable Split Visual Diff", subtitle: "Highlight pixel differences", keywords: ["diff", "对比", "差异"], category: .research),
+            CommandPaletteItem(id: "cmd:preflight", title: "Pre-Submission Preflight & Anonymize", subtitle: "Strip metadata", keywords: ["preflight", "预检", "匿名"], category: .research),
+            CommandPaletteItem(id: "cmd:area", title: "Toggle Area Box Selection", subtitle: "Copy 300 DPI PNG", keywords: ["formula", "公式", "框选"], category: .research),
+        ]
+
+        let queries = ["", "s", "sp", "spl", "split", "diff", "nitr", "neural", "ode", "sec 4", "公式", "分屏", "匿名", "s12a", "coupling"]
+
+        func legacyFilter(query rawQuery: String, items: [CommandPaletteItem], limit: Int) -> [CommandPaletteItem] {
+            let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !query.isEmpty else { return Array(items.prefix(limit)) }
+            var scored: [(item: CommandPaletteItem, score: Int, idx: Int)] = []
+            for (index, item) in items.enumerated() {
+                let title = item.title.lowercased()
+                let subtitle = item.subtitle.lowercased()
+                var matchedScore: Int?
+                if title == query { matchedScore = 1200 }
+                else if title.hasPrefix(query) { matchedScore = 1000 - min(200, title.count - query.count) }
+                else if title.contains(" \(query)") || title.contains("-\(query)") || title.contains("/\(query)") { matchedScore = 750 }
+                else if title.contains(query) { matchedScore = 550 }
+                else {
+                    for kw in item.keywords {
+                        let lkw = kw.lowercased()
+                        if lkw == query { matchedScore = 500; break }
+                        if lkw.hasPrefix(query) { matchedScore = 420; break }
+                        if lkw.contains(query) { matchedScore = 320; break }
+                    }
+                    if matchedScore == nil, !subtitle.isEmpty, subtitle.contains(query) { matchedScore = 260 }
+                    if matchedScore == nil {
+                        var qIdx = query.startIndex
+                        var tIdx = title.startIndex
+                        var gaps = 0
+                        var matchedAny = false
+                        while qIdx < query.endIndex && tIdx < title.endIndex {
+                            if query[qIdx] == title[tIdx] {
+                                matchedAny = true
+                                qIdx = query.index(after: qIdx)
+                            } else if matchedAny {
+                                gaps += 1
+                            }
+                            tIdx = title.index(after: tIdx)
+                        }
+                        if qIdx == query.endIndex { matchedScore = max(10, 180 - gaps * 3) }
+                    }
+                }
+                if let s = matchedScore { scored.append((item, s, index)) }
+            }
+            scored.sort { $0.score != $1.score ? ($0.score > $1.score) : ($0.idx < $1.idx) }
+            return scored.prefix(limit).map(\.item)
+        }
+
+        // Legacy per-keystroke catalog rebuild (doc.index(for:)) + Foundation String.contains lowercasing
+        let tLegacy = CFAbsoluteTimeGetCurrent()
+        var legacyResults: [[String]] = []
+        for round in 0..<16 {
+            let q = queries[round % queries.count]
+            var all = staticCommands
+            for n in tocNodes {
+                let pIdx = n.dest.page.map { doc.index(for: $0) } ?? -1
+                let sub = pIdx >= 0 ? "Page \(pIdx + 1)" : ""
+                all.append(CommandPaletteItem(id: n.id, title: n.title, subtitle: sub, keywords: ["toc", "section", "目录"], category: .outline))
+            }
+            legacyResults.append(legacyFilter(query: q, items: all, limit: 16).map(\.id))
+        }
+        let legacyMs = (CFAbsoluteTimeGetCurrent() - tLegacy) * 1000.0
+
+        // Wave 3 one-time PreparedCommandPaletteCatalog + pre-resolved O(1) page indices across 16 keystrokes
+        let tFast = CFAbsoluteTimeGetCurrent()
+        var pageMap: [ObjectIdentifier: Int] = [:]
+        for i in 0..<doc.pageCount {
+            if let p = doc.page(at: i) { pageMap[ObjectIdentifier(p)] = i }
+        }
+        var built = staticCommands
+        for n in tocNodes {
+            let pIdx = n.dest.page.flatMap { pageMap[ObjectIdentifier($0)] } ?? -1
+            let sub = pIdx >= 0 ? "Page \(pIdx + 1)" : ""
+            built.append(CommandPaletteItem(id: n.id, title: n.title, subtitle: sub, keywords: ["toc", "section", "目录"], category: .outline))
+        }
+        let catalog = PreparedCommandPaletteCatalog(items: built)
+        var fastResults: [[String]] = []
+        for round in 0..<16 {
+            let q = queries[round % queries.count]
+            fastResults.append(catalog.filterAndRank(query: q, limit: 16).map(\.id))
+        }
+        let fastMs = max(0.002, (CFAbsoluteTimeGetCurrent() - tFast) * 1000.0)
+        let speedup = legacyMs / fastMs
+
+        print(String(format: "  [BENCHMARK] Command Palette Keystrokes (124 items x 16 keystrokes): legacy=%.2fms, PreparedCatalog=%.3fms, speedup=%.1fx",
+                     legacyMs, fastMs, speedup))
+        try assertInv(legacyResults == fastResults, "PreparedCommandPaletteCatalog ranking diverged from legacy reference")
+        try assertInv(speedup >= 15.0, "Expected >=15x Command Palette keystroke speedup, got \(speedup)x")
+    }
 }

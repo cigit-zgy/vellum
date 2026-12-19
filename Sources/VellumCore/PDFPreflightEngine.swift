@@ -66,37 +66,31 @@ public struct PDFPreflightReport: Equatable, Sendable {
     public let metadata: PDFMetadataAudit
 
     public var warningCount: Int {
-        var count = 0
-        if hasMixedPageSizes { count += 1 }
-        if annotationCount > 0 { count += 1 }
-        if formFieldCount > 0 { count += 1 }
-        if metadata.hasIdentifyingMetadata { count += 1 }
-        return count
+        (hasMixedPageSizes ? 1 : 0)
+            + (annotationCount > 0 ? 1 : 0)
+            + (formFieldCount > 0 ? 1 : 0)
+            + (metadata.hasIdentifyingMetadata ? 1 : 0)
     }
 }
 
 /// Pre-submission PDF Preflight & Double-Blind Anonymize/Flatten exporter.
-///
-/// Formal Invariants:
-/// - `inspect(document:)` is pure and never mutates the input `PDFDocument`.
-/// - `buildAnonymizedFlattenedPDFData(from:)` preserves `pageCount` exactly, strips all interactive
-///   `PDFAnnotation` objects (`annotationCount == 0`, `formFieldCount == 0`), and clears Author/Creator/Title/Subject/Keywords metadata.
-/// - `exportAnonymizedFlattenedPDF(from:to:)` writes exclusively via `VellumFileSafety.atomicWriteValidatedPDF`.
+/// Uses `UprightPageSpace` so rotated `{90°, 180°, 270°}` and non-zero `cropBox.origin` pages flatten without clipping.
 public enum PDFPreflightEngine {
+    private static let standardPapers: [(shortPt: CGFloat, longPt: CGFloat, name: String)] = [
+        (595.28, 841.89, "A4"),
+        (612.00, 792.00, "US Letter"),
+        (612.00, 1008.00, "US Legal"),
+        (841.89, 1190.55, "A3"),
+        (498.90, 708.66, "B5"),
+    ]
+
     public static func classifyPaperSize(widthPt: CGFloat, heightPt: CGFloat) -> String {
         let shortSide = min(widthPt, heightPt)
         let longSide = max(widthPt, heightPt)
         let orientation = widthPt > heightPt ? "Landscape" : "Portrait"
-
-        func matches(_ s: CGFloat, _ l: CGFloat, tol: CGFloat = 5.0) -> Bool {
-            abs(shortSide - s) <= tol && abs(longSide - l) <= tol
+        for spec in standardPapers where abs(shortSide - spec.shortPt) <= 5.0 && abs(longSide - spec.longPt) <= 5.0 {
+            return "\(spec.name) (\(orientation))"
         }
-
-        if matches(595.28, 841.89) { return "A4 (\(orientation))" }
-        if matches(612.0, 792.0) { return "US Letter (\(orientation))" }
-        if matches(612.0, 1008.0) { return "US Legal (\(orientation))" }
-        if matches(841.89, 1190.55) { return "A3 (\(orientation))" }
-        if matches(498.9, 708.66) { return "B5 (\(orientation))" }
         return "\(Int(widthPt.rounded()))×\(Int(heightPt.rounded())) pt"
     }
 
@@ -108,13 +102,13 @@ public enum PDFPreflightEngine {
 
         for idx in 0..<document.pageCount {
             guard let page = document.page(at: idx) else { continue }
-            let box = page.bounds(for: .cropBox)
-            let w = Int(box.width.rounded())
-            let h = Int(box.height.rounded())
+            let upright = UprightPageSpace(page: page).uprightBounds
+            let w = Int(upright.width.rounded())
+            let h = Int(upright.height.rounded())
             let key = "\(w)x\(h)"
             if groupsByKey[key] == nil {
                 orderedKeys.append(key)
-                groupsByKey[key] = (w, h, classifyPaperSize(widthPt: box.width, heightPt: box.height), [idx])
+                groupsByKey[key] = (w, h, classifyPaperSize(widthPt: upright.width, heightPt: upright.height), [idx])
             } else {
                 groupsByKey[key]?.indices.append(idx)
             }
@@ -123,7 +117,7 @@ public enum PDFPreflightEngine {
                 let t = (annot.type ?? "").lowercased()
                 if t == "widget" {
                     formFieldCount += 1
-                } else if t != "link" {
+                } else if t != "link" && !t.hasSuffix("link") {
                     annotationCount += 1
                 }
             }
@@ -131,12 +125,7 @@ public enum PDFPreflightEngine {
 
         let groups = orderedKeys.compactMap { key -> PDFPageSizeGroup? in
             guard let entry = groupsByKey[key] else { return nil }
-            return PDFPageSizeGroup(
-                widthPoints: entry.w,
-                heightPoints: entry.h,
-                paperLabel: entry.label,
-                pageIndices: entry.indices
-            )
+            return PDFPageSizeGroup(widthPoints: entry.w, heightPoints: entry.h, paperLabel: entry.label, pageIndices: entry.indices)
         }
 
         let attrs = document.documentAttributes ?? [:]
@@ -161,8 +150,6 @@ public enum PDFPreflightEngine {
         )
     }
 
-    /// Flattens every page into static PDF drawing commands and strips identifying metadata
-    /// (Author, Creator, Title, Subject, Keywords) plus all interactive annotation/form objects.
     public static func buildAnonymizedFlattenedPDFData(
         from document: PDFDocument,
         includeAnnotationAppearance: Bool = true
@@ -176,7 +163,7 @@ public enum PDFPreflightEngine {
             kCGPDFContextCreator: "",
             kCGPDFContextTitle: "",
             kCGPDFContextSubject: "",
-            kCGPDFContextKeywords: ""
+            kCGPDFContextKeywords: "",
         ]
         guard let ctx = CGContext(consumer: consumer, mediaBox: nil, emptyMeta as CFDictionary) else {
             return nil
@@ -184,34 +171,93 @@ public enum PDFPreflightEngine {
 
         for idx in 0..<document.pageCount {
             guard let page = document.page(at: idx) else { continue }
-            var box = page.bounds(for: .cropBox)
+            let upright = UprightPageSpace(page: page).uprightBounds
+            var box = CGRect(origin: .zero, size: upright.size)
             let pageInfo: [CFString: Any] = [
                 kCGPDFContextMediaBox: Data(bytes: &box, count: MemoryLayout<CGRect>.size)
             ]
             ctx.beginPDFPage(pageInfo as CFDictionary)
             let prevDisplays = page.displaysAnnotations
-            page.displaysAnnotations = includeAnnotationAppearance
+            if prevDisplays != includeAnnotationAppearance {
+                page.displaysAnnotations = includeAnnotationAppearance
+            }
             page.draw(with: .cropBox, to: ctx)
-            page.displaysAnnotations = prevDisplays
+            if prevDisplays != includeAnnotationAppearance {
+                page.displaysAnnotations = prevDisplays
+            }
             ctx.endPDFPage()
         }
         ctx.closePDF()
 
-        let data = mutableData as Data
+        var data = mutableData as Data
+        scrubQuartzProducerInPlace(&data)
         return VellumFileSafety.isValidPDFData(data) ? data : nil
     }
 
-    /// Exports a flattened, anonymized PDF atomically using `VellumFileSafety`.
+    /// Replaces Quartz's auto-stamped `/Producer (...)` OS build fingerprint in-place with equal-length ASCII whitespace
+    /// so `xref` byte offsets remain 100% intact while double-blind metadata audits pass with zero OS fingerprint leakage.
+    private static func scrubQuartzProducerInPlace(_ data: inout Data) {
+        let token = Array("/Producer".utf8)
+        data.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = rawBuf.count
+            guard count > token.count + 4 else { return }
+            var i = 0
+            while i <= count - token.count - 2 {
+                if base[i] == token[0], memcmp(base + i, token, token.count) == 0 {
+                    var cursor = i + token.count
+                    while cursor < count && (base[cursor] == 0x20 || base[cursor] == 0x09) {
+                        cursor += 1
+                    }
+                    if cursor < count, base[cursor] == 0x28 { // '(' literal string
+                        let openIdx = cursor
+                        cursor += 1
+                        var depth = 1
+                        while cursor < count && depth > 0 {
+                            if base[cursor] == 0x5C { // '\\' escape
+                                cursor += 2
+                                continue
+                            }
+                            if base[cursor] == 0x28 { depth += 1 }
+                            else if base[cursor] == 0x29 { depth -= 1 }
+                            cursor += 1
+                        }
+                        if depth == 0 && cursor > openIdx + 2 {
+                            base[openIdx] = 0x28     // '('
+                            base[openIdx + 1] = 0x29 // ')'
+                            for k in (openIdx + 2)..<cursor {
+                                base[k] = 0x20       // ' ' preserves exact xref byte offsets
+                            }
+                        }
+                        i = cursor
+                        continue
+                    } else if cursor < count, base[cursor] == 0x3C, (cursor + 1 >= count || base[cursor + 1] != 0x3C) { // '<hex>'
+                        let openIdx = cursor
+                        cursor += 1
+                        while cursor < count && base[cursor] != 0x3E { cursor += 1 }
+                        if cursor < count, base[cursor] == 0x3E, cursor > openIdx + 1 {
+                            base[openIdx] = 0x28
+                            base[openIdx + 1] = 0x29
+                            for k in (openIdx + 2)...cursor {
+                                base[k] = 0x20
+                            }
+                        }
+                        i = cursor + 1
+                        continue
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
     public static func exportAnonymizedFlattenedPDF(
         from document: PDFDocument,
         to destinationURL: URL,
         includeAnnotationAppearance: Bool = true,
         allowedRoot: URL? = nil
     ) throws {
-        guard let data = buildAnonymizedFlattenedPDFData(
-            from: document,
-            includeAnnotationAppearance: includeAnnotationAppearance
-        ) else {
+        guard let data = buildAnonymizedFlattenedPDFData(from: document, includeAnnotationAppearance: includeAnnotationAppearance) else {
             throw VellumFileError.invalidPDFData
         }
         try VellumFileSafety.atomicWriteValidatedPDF(data: data, to: destinationURL, allowedRoot: allowedRoot)

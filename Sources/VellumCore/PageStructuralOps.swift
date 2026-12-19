@@ -51,7 +51,7 @@ public enum PageStructuralOps {
         return PDFDocument(data: data as Data)?.page(at: 0)
     }
 
-    private static func normalizedMovePlan(pageCount: Int, selectedIndices: [Int], destinationSlot: Int) -> (valid: [Int], insertAt: Int)? {
+    public static func normalizedMovePlan(pageCount: Int, selectedIndices: [Int], destinationSlot: Int) -> (valid: [Int], insertAt: Int)? {
         let valid = Array(Set(selectedIndices.filter { $0 >= 0 && $0 < pageCount })).sorted()
         guard !valid.isEmpty, pageCount > 0 else { return nil }
         let target = max(0, min(pageCount, destinationSlot))
@@ -59,14 +59,19 @@ public enum PageStructuralOps {
         return (valid, max(0, min(pageCount - valid.count, target - removedBefore)))
     }
 
-    public static func moveChangesOrder(pageCount: Int, selectedIndices: [Int], to destinationSlot: Int) -> Bool {
-        guard pageCount > 1, let plan = normalizedMovePlan(pageCount: pageCount, selectedIndices: selectedIndices, destinationSlot: destinationSlot) else {
-            return false
+    public static func previewOrder(pageCount: Int, moving: [Int], to destinationSlot: Int) -> [Int] {
+        guard pageCount > 0 else { return [] }
+        guard let plan = normalizedMovePlan(pageCount: pageCount, selectedIndices: moving, destinationSlot: destinationSlot) else {
+            return Array(0..<pageCount)
         }
         var order = Array(0..<pageCount)
         for idx in plan.valid.reversed() { order.remove(at: idx) }
         order.insert(contentsOf: plan.valid, at: plan.insertAt)
-        return order != Array(0..<pageCount)
+        return order
+    }
+
+    public static func moveChangesOrder(pageCount: Int, selectedIndices: [Int], to destinationSlot: Int) -> Bool {
+        pageCount > 1 && previewOrder(pageCount: pageCount, moving: selectedIndices, to: destinationSlot) != Array(0..<pageCount)
     }
 
     @discardableResult
