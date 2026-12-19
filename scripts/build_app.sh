@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Vellum"
@@ -95,16 +96,156 @@ cat > "$ICON_TMP/AppIcon.svg" <<'SVG'
 SVG
 
 if command -v rsvg-convert >/dev/null 2>&1; then
-    for size in 16 32 64 128 256 512; do
+    for size in 16 32 128 256 512; do
         rsvg-convert -w "$size" -h "$size" "$ICON_TMP/AppIcon.svg" -o "$ICONSET/icon_${size}x${size}.png"
         size2=$((size * 2))
         rsvg-convert -w "$size2" -h "$size2" "$ICON_TMP/AppIcon.svg" -o "$ICONSET/icon_${size}x${size}@2x.png"
     done
-    # iconutil expects exact standard slot filenames
-    rm -f "$ICONSET/icon_64x64.png" "$ICONSET/icon_64x64@2x.png"
     iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns"
 else
-    echo "Warning: rsvg-convert not found; skipping custom icon generation." >&2
+    echo "    rsvg-convert not in PATH; rendering vector AppIcon via native macOS CoreGraphics..."
+    cat > "$ICON_TMP/render_icon.swift" <<'SWIFT'
+import AppKit
+import CoreGraphics
+
+func rgba(_ hex: UInt32, _ a: CGFloat = 1.0) -> CGColor {
+    CGColor(
+        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+        green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+        blue: CGFloat(hex & 0xFF) / 255.0,
+        alpha: a
+    )
+}
+
+func renderIcon(px: Int, to path: String) throws {
+    let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    )!
+    NSGraphicsContext.saveGraphicsState()
+    let nsCtx = NSGraphicsContext(bitmapImageRep: rep)!
+    NSGraphicsContext.current = nsCtx
+    let ctx = nsCtx.cgContext
+    let s = CGFloat(px) / 1024.0
+    ctx.translateBy(x: 0, y: CGFloat(px))
+    ctx.scaleBy(x: s, y: -s)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    let basePath = CGPath(roundedRect: CGRect(x: 64, y: 64, width: 896, height: 896), cornerWidth: 205, cornerHeight: 205, transform: nil)
+    ctx.saveGState()
+    ctx.addPath(basePath)
+    ctx.clip()
+    let bgGrad = CGGradient(colorsSpace: cs, colors: [rgba(0x27323F), rgba(0x1A222C), rgba(0x11171E)] as CFArray, locations: [0.0, 0.55, 1.0])!
+    ctx.drawLinearGradient(bgGrad, start: CGPoint(x: 64, y: 64), end: CGPoint(x: 960, y: 960), options: [])
+    ctx.restoreGState()
+
+    ctx.addPath(CGPath(roundedRect: CGRect(x: 66, y: 66, width: 892, height: 892), cornerWidth: 203, cornerHeight: 203, transform: nil))
+    ctx.setStrokeColor(rgba(0xFFFFFF, 0.10))
+    ctx.setLineWidth(4)
+    ctx.strokePath()
+
+    ctx.saveGState()
+    ctx.translateBy(x: 520, y: 514)
+    ctx.rotate(by: -3.0 * .pi / 180.0)
+    ctx.translateBy(x: -520, y: -514)
+    ctx.addPath(CGPath(roundedRect: CGRect(x: 272, y: 198, width: 496, height: 632), cornerWidth: 34, cornerHeight: 34, transform: nil))
+    ctx.setFillColor(rgba(0xD5C6A5, 0.22))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    let sheet = CGMutablePath()
+    sheet.move(to: CGPoint(x: 276, y: 184))
+    sheet.addLine(to: CGPoint(x: 628, y: 184))
+    sheet.addLine(to: CGPoint(x: 764, y: 320))
+    sheet.addArc(tangent1End: CGPoint(x: 764, y: 840), tangent2End: CGPoint(x: 728, y: 840), radius: 36)
+    sheet.addArc(tangent1End: CGPoint(x: 240, y: 840), tangent2End: CGPoint(x: 240, y: 804), radius: 36)
+    sheet.addArc(tangent1End: CGPoint(x: 240, y: 184), tangent2End: CGPoint(x: 276, y: 184), radius: 36)
+    sheet.closeSubpath()
+
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -18 * s), blur: 36 * s, color: rgba(0x000000, 0.42))
+    ctx.addPath(sheet)
+    ctx.setFillColor(rgba(0xF6EEDB))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    ctx.saveGState()
+    ctx.addPath(sheet)
+    ctx.clip()
+    let paperGrad = CGGradient(colorsSpace: cs, colors: [rgba(0xFBF6EA), rgba(0xEFE4CA)] as CFArray, locations: [0.0, 1.0])!
+    ctx.drawLinearGradient(paperGrad, start: CGPoint(x: 240, y: 184), end: CGPoint(x: 360, y: 840), options: [])
+    ctx.restoreGState()
+
+    let fold = CGMutablePath()
+    fold.move(to: CGPoint(x: 628, y: 184))
+    fold.addArc(tangent1End: CGPoint(x: 628, y: 320), tangent2End: CGPoint(x: 662, y: 320), radius: 34)
+    fold.addLine(to: CGPoint(x: 764, y: 320))
+    fold.closeSubpath()
+    ctx.saveGState()
+    ctx.addPath(fold)
+    ctx.clip()
+    let foldGrad = CGGradient(colorsSpace: cs, colors: [rgba(0xDFD0AE), rgba(0xF6EEDB)] as CFArray, locations: [0.0, 1.0])!
+    ctx.drawLinearGradient(foldGrad, start: CGPoint(x: 628, y: 320), end: CGPoint(x: 764, y: 184), options: [])
+    ctx.restoreGState()
+
+    let rib = CGMutablePath()
+    rib.move(to: CGPoint(x: 332, y: 184))
+    rib.addLine(to: CGPoint(x: 404, y: 184))
+    rib.addLine(to: CGPoint(x: 404, y: 376))
+    rib.addLine(to: CGPoint(x: 368, y: 346))
+    rib.addLine(to: CGPoint(x: 332, y: 376))
+    rib.closeSubpath()
+    ctx.saveGState()
+    ctx.addPath(rib)
+    ctx.clip()
+    let ribGrad = CGGradient(colorsSpace: cs, colors: [rgba(0xD97B43), rgba(0xB85629)] as CFArray, locations: [0.0, 1.0])!
+    ctx.drawLinearGradient(ribGrad, start: CGPoint(x: 368, y: 184), end: CGPoint(x: 368, y: 376), options: [])
+    ctx.restoreGState()
+
+    let lines: [(CGRect, CGFloat, UInt32, CGFloat)] = [
+        (CGRect(x: 332, y: 430, width: 320, height: 22), 11, 0x3B4654, 0.72),
+        (CGRect(x: 332, y: 484, width: 356, height: 16), 8, 0x5A6674, 0.46),
+        (CGRect(x: 332, y: 524, width: 330, height: 16), 8, 0x5A6674, 0.46),
+        (CGRect(x: 332, y: 564, width: 290, height: 16), 8, 0x5A6674, 0.46),
+    ]
+    for (r, rad, col, alpha) in lines {
+        ctx.addPath(CGPath(roundedRect: r, cornerWidth: rad, cornerHeight: rad, transform: nil))
+        ctx.setFillColor(rgba(col, alpha))
+        ctx.fillPath()
+    }
+
+    ctx.addEllipse(in: CGRect(x: 622 - 56, y: 706 - 56, width: 112, height: 112))
+    ctx.setFillColor(rgba(0x23303E))
+    ctx.fillPath()
+
+    ctx.move(to: CGPoint(x: 596, y: 686))
+    ctx.addLine(to: CGPoint(x: 622, y: 734))
+    ctx.addLine(to: CGPoint(x: 648, y: 686))
+    ctx.setStrokeColor(rgba(0xF6EEDB))
+    ctx.setLineWidth(14)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.strokePath()
+
+    NSGraphicsContext.restoreGraphicsState()
+    let png = rep.representation(using: .png, properties: [:])!
+    try png.write(to: URL(fileURLWithPath: path))
+}
+
+let outDir = CommandLine.arguments[1]
+for base in [16, 32, 128, 256, 512] {
+    try renderIcon(px: base, to: "\(outDir)/icon_\(base)x\(base).png")
+    try renderIcon(px: base * 2, to: "\(outDir)/icon_\(base)x\(base)@2x.png")
+}
+SWIFT
+    swift "$ICON_TMP/render_icon.swift" "$ICONSET"
+    iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns"
+fi
+
+if [[ ! -s "$ICON_TMP/AppIcon.icns" ]]; then
+    echo "Error: failed to generate AppIcon.icns" >&2
+    exit 1
 fi
 
 echo "==> [3/4] Assembling ${APP_NAME}.app bundle..."
