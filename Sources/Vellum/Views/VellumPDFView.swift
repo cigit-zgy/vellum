@@ -184,7 +184,7 @@ public final class InteractivePDFView: PDFView {
     public var onAnnotationClicked: ((PDFAnnotation, PDFPage, CGPoint) -> Void)?
     public var onAreaRectDrawn: ((PDFPage, CGRect, CGPoint) -> Void)?
     public var onDismissPopovers: (() -> Void)?
-    public var onLinkHoverPeek: ((PDFDestination?, String?, String?, CGPoint) -> Void)?
+    public var onLinkHoverPeek: ((PDFDestination?, String?, String?, [HoverPeekSiblingLink], CGPoint) -> Void)?
     public var onWillNavigateLink: (() -> Void)?
 
     public var isAreaSelectionMode: Bool = false {
@@ -203,6 +203,9 @@ public final class InteractivePDFView: PDFView {
     private var areaDragCurrent: NSPoint?
     private var rubberBandLayer: CAShapeLayer?
     private var mouseDownPoint: NSPoint?
+    private var pendingLinkDestination: PDFDestination?
+    private var pageAtMouseDown: PDFPage?
+    private var scrollOriginAtMouseDown: NSPoint?
     private var hoverTrackingArea: NSTrackingArea?
 
     public override init(frame frameRect: NSRect) {
@@ -280,59 +283,111 @@ public final class InteractivePDFView: PDFView {
     public override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         guard !isAreaSelectionMode, document != nil else {
-            onLinkHoverPeek?(nil, nil, nil, .zero)
+            onLinkHoverPeek?(nil, nil, nil, [], .zero)
             return
         }
         let locInView = convert(event.locationInWindow, from: nil)
         if let hit = internalLinkHit(atViewPoint: locInView) {
-            onLinkHoverPeek?(hit.destination, hit.linkText, hit.exactText, toSwiftUIPoint(locInView))
+            onLinkHoverPeek?(hit.destination, hit.linkText, hit.exactText, hit.siblingLinks, toSwiftUIPoint(locInView))
         } else {
-            onLinkHoverPeek?(nil, nil, nil, .zero)
+            onLinkHoverPeek?(nil, nil, nil, [], .zero)
         }
     }
 
     public override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        onLinkHoverPeek?(nil, nil, nil, .zero)
+        onLinkHoverPeek?(nil, nil, nil, [], .zero)
     }
 
-    private func internalLinkHit(atViewPoint viewPoint: NSPoint) -> (destination: PDFDestination, linkText: String?, exactText: String?)? {
+    private static func resolveAnnotationDestination(_ annot: PDFAnnotation) -> PDFDestination? {
+        if let direct = annot.destination, direct.page != nil {
+            return direct
+        }
+        if let goTo = annot.action as? PDFActionGoTo, goTo.destination.page != nil {
+            return goTo.destination
+        }
+        return nil
+    }
+
+    private func internalLinkHit(
+        atViewPoint viewPoint: NSPoint
+    ) -> (destination: PDFDestination, linkText: String?, exactText: String?, siblingLinks: [HoverPeekSiblingLink])? {
         guard let page = page(for: viewPoint, nearest: false) else { return nil }
         let ptOnPage = convert(viewPoint, to: page)
-        for annot in page.annotations.reversed() {
-            guard (annot.type ?? "").lowercased() == "link" else { continue }
-            guard annot.bounds.insetBy(dx: -3, dy: -3).contains(ptOnPage) else { continue }
-            if let dest = annot.destination ?? (annot.action as? PDFActionGoTo)?.destination, dest.page != nil {
-                let exactText = page.selection(for: annot.bounds)?.string
-                let pb = page.bounds(for: displayBox)
-                let isRightColumn = pb.width >= 380 && annot.bounds.minX >= pb.midX - 6.0
-                let colMinX = isRightColumn ? (pb.midX - 3.0) : pb.minX
-                let leftReach = max(colMinX, annot.bounds.minX - 78.0)
-                let expanded = CGRect(
-                    x: leftReach,
-                    y: annot.bounds.minY,
-                    width: max(annot.bounds.width + 4.0, annot.bounds.maxX - leftReach + 4.0),
-                    height: annot.bounds.height
+        let allAnnotations = page.annotations
+        for annot in allAnnotations.reversed() {
+            let subtype = (annot.type ?? "").lowercased()
+            guard subtype == "link" || subtype.hasSuffix("link") else { continue }
+            guard annot.bounds.insetBy(dx: -3.5, dy: -3.5).contains(ptOnPage) else { continue }
+            guard let dest = Self.resolveAnnotationDestination(annot) else { continue }
+
+            let exactText = page.selection(for: annot.bounds)?.string
+            let pb = page.bounds(for: displayBox)
+
+            // Detect whether page is two-column vs single-column around this link
+            let linkCrossesMid = annot.bounds.minX < pb.midX - 18.0 && annot.bounds.maxX > pb.midX + 18.0
+            let isRightColumn = !linkCrossesMid && pb.width >= 380 && annot.bounds.minX >= pb.midX - 6.0
+            let isLeftColumn = !linkCrossesMid && pb.width >= 380 && annot.bounds.maxX <= pb.midX + 6.0 &&
+                (page.selection(for: CGRect(x: pb.midX - 5.0, y: max(pb.minY, annot.bounds.minY - 12.0), width: 10.0, height: 24.0))?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+            let colMinX: CGFloat = isRightColumn ? (pb.midX - 3.0) : pb.minX
+            let colMaxX: CGFloat = isLeftColumn ? min(pb.maxX - 14.0, pb.midX + 3.0) : (pb.maxX - 14.0)
+
+            // Expand BOTH left (-88pt) AND right (+88pt) so multi-item phrases ("Figs. 2–4", "Fig. 2 and 4",
+            // "Equations (2) and (3)", "Fig. 2 and Table 1") are captured regardless of which token is hovered!
+            let leftReach = max(colMinX, annot.bounds.minX - 88.0)
+            let rightReach = min(colMaxX, annot.bounds.maxX + 88.0)
+            let expanded = CGRect(
+                x: leftReach,
+                y: annot.bounds.minY - 0.5,
+                width: max(annot.bounds.width + 4.0, rightReach - leftReach),
+                height: annot.bounds.height + 1.0
+            )
+            var linkText = page.selection(for: expanded)?.string ?? exactText
+
+            // Prepend previous line tail if link sits near left column edge (e.g. "Figs. 2 and\n4")
+            if annot.bounds.minX - colMinX <= 62.0 && colMaxX > colMinX + 60.0 {
+                let prevLineTail = CGRect(
+                    x: max(colMinX, colMaxX - 82.0),
+                    y: annot.bounds.maxY + 1.0,
+                    width: min(82.0, colMaxX - colMinX),
+                    height: max(8.0, min(14.5, annot.bounds.height + 2.5))
                 )
-                var linkText = page.selection(for: expanded)?.string ?? exactText
-                // Handle line-wrapped cross-references (e.g. "Fig.\n3" or "Table\n4") when link sits at column left margin
-                if annot.bounds.minX - colMinX <= 54.0 {
-                    let colMaxX = isRightColumn ? (pb.maxX - 18.0) : min(pb.maxX - 18.0, pb.midX - 6.0)
-                    if colMaxX > colMinX + 60.0 {
-                        let prevLineTail = CGRect(
-                            x: max(colMinX, colMaxX - 72.0),
-                            y: annot.bounds.maxY + 1.0,
-                            width: min(72.0, colMaxX - colMinX),
-                            height: max(8.0, min(14.0, annot.bounds.height + 2.0))
-                        )
-                        if let prevStr = page.selection(for: prevLineTail)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !prevStr.isEmpty {
-                            linkText = prevStr + " " + (linkText ?? "")
-                        }
-                    }
+                if let prevStr = page.selection(for: prevLineTail)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !prevStr.isEmpty {
+                    linkText = prevStr + " " + (linkText ?? "")
                 }
-                return (dest, linkText, exactText)
             }
+
+            // Append next line head if link sits near right column edge (e.g. "Figs. 2\nand 4")
+            if colMaxX - annot.bounds.maxX <= 62.0 && colMaxX > colMinX + 60.0 {
+                let nextLineHead = CGRect(
+                    x: colMinX,
+                    y: max(pb.minY, annot.bounds.minY - max(10.0, min(15.0, annot.bounds.height + 3.0))),
+                    width: min(88.0, colMaxX - colMinX),
+                    height: max(8.0, min(14.5, annot.bounds.height + 2.5))
+                )
+                if let nextStr = page.selection(for: nextLineHead)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !nextStr.isEmpty {
+                    linkText = (linkText ?? "") + " " + nextStr
+                }
+            }
+
+            // Collect sibling internal link destinations on the same phrase/wrapped line within the active column
+            var siblings: [HoverPeekSiblingLink] = []
+            for other in allAnnotations where other !== annot {
+                let st = (other.type ?? "").lowercased()
+                guard st == "link" || st.hasSuffix("link") else { continue }
+                guard other.bounds.maxX >= colMinX - 4.0 && other.bounds.minX <= colMaxX + 4.0 else { continue }
+                guard abs(other.bounds.midY - annot.bounds.midY) <= 19.0 else { continue }
+                guard let oDest = Self.resolveAnnotationDestination(other) else { continue }
+                if let oText = page.selection(for: other.bounds)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !oText.isEmpty {
+                    siblings.append(HoverPeekSiblingLink(exactText: oText, destination: oDest))
+                }
+            }
+
+            return (dest, linkText, exactText, siblings)
         }
         return nil
     }
@@ -341,14 +396,41 @@ public final class InteractivePDFView: PDFView {
         internalLinkHit(atViewPoint: viewPoint)?.destination
     }
 
+    private func currentScrollOrigin() -> NSPoint? {
+        let sv = enclosingScrollView ?? subviews.compactMap({ $0 as? NSScrollView }).first
+        return sv?.contentView.bounds.origin
+    }
+
+    /// Sanitizes PDF destinations that carry `kPDFDestinationUnspecifiedValue` (`Inf` / `NaN` / `/XYZ null`)
+    /// so `go(to:)` reliably jumps to the target page & anchor 100% of the time.
+    private func navigateReliably(to rawDest: PDFDestination) {
+        guard let targetPage = rawDest.page else { return }
+        let tb = targetPage.bounds(for: displayBox)
+        let rawPt = rawDest.point
+        let safeX: CGFloat = (rawPt.x.isFinite && abs(rawPt.x) < 1e7)
+            ? min(max(rawPt.x, tb.minX), tb.maxX)
+            : tb.minX
+        let safeY: CGFloat = (rawPt.y.isFinite && abs(rawPt.y) < 1e7)
+            ? min(max(rawPt.y, tb.minY), tb.maxY)
+            : tb.maxY
+        let cleanDest = PDFDestination(page: targetPage, at: NSPoint(x: safeX, y: safeY))
+        onExplicitNavigation?()
+        go(to: cleanDest)
+        updateScrollHUDImmediate()
+    }
+
     // MARK: Mouse Interactions
 
     public override func mouseDown(with event: NSEvent) {
         onActivate?()
-        onLinkHoverPeek?(nil, nil, nil, .zero)
+        onLinkHoverPeek?(nil, nil, nil, [], .zero)
         let locInView = convert(event.locationInWindow, from: nil)
         mouseDownPoint = locInView
-        if internalLinkDestination(atViewPoint: locInView) != nil {
+        pageAtMouseDown = currentPage
+        scrollOriginAtMouseDown = currentScrollOrigin()
+        let hitDest = internalLinkDestination(atViewPoint: locInView)
+        pendingLinkDestination = hitDest
+        if hitDest != nil {
             onWillNavigateLink?()
         }
 
@@ -429,6 +511,23 @@ public final class InteractivePDFView: PDFView {
             guard let down = mouseDownPoint else { return 0 }
             return hypot(locInView.x - down.x, locInView.y - down.y)
         }()
+        let capturedLinkDest = pendingLinkDestination ?? (movedDist < 6 ? internalLinkDestination(atViewPoint: locInView) : nil)
+        pendingLinkDestination = nil
+
+        // Guarantee 100% reliable internal cross-reference jump whenever PDFKit's built-in handler skipped navigation
+        // (e.g. edge tolerance clicks, `/XYZ null` Inf/NaN destination points, or overlapping text highlights).
+        if movedDist < 6, let linkDest = capturedLinkDest {
+            let afterScroll = currentScrollOrigin()
+            let pageChanged = (currentPage !== pageAtMouseDown)
+            let scrollMoved = abs((afterScroll?.y ?? 0) - (scrollOriginAtMouseDown?.y ?? 0)) > 3.5 ||
+                abs((afterScroll?.x ?? 0) - (scrollOriginAtMouseDown?.x ?? 0)) > 3.5
+            if !pageChanged && !scrollMoved {
+                navigateReliably(to: linkDest)
+            }
+            onDismissPopovers?()
+            return
+        }
+
         if movedDist < 6, let page = page(for: locInView, nearest: false) {
             let ptOnPage = convert(locInView, to: page)
             // Accurate per-quad hit test (clicking whitespace between multi-line quads won't falsely trigger)
@@ -713,9 +812,15 @@ public struct VellumPDFView: NSViewRepresentable {
                 coordinator?.state.dismissAnnotationPopovers()
             }
         }
-        view.onLinkHoverPeek = { [weak coordinator] dest, linkText, exactText, anchor in
+        view.onLinkHoverPeek = { [weak coordinator] dest, linkText, exactText, siblings, anchor in
             Task { @MainActor in
-                coordinator?.state.updateHoverPeek(for: dest, linkText: linkText, exactLinkText: exactText, anchorPoint: anchor)
+                coordinator?.state.updateHoverPeek(
+                    for: dest,
+                    linkText: linkText,
+                    exactLinkText: exactText,
+                    siblingLinks: siblings,
+                    anchorPoint: anchor
+                )
             }
         }
         view.onWillNavigateLink = { [weak coordinator] in

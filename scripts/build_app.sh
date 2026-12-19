@@ -6,6 +6,8 @@ APP_NAME="Vellum"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
+SKIP_INSTALL=0
+if [[ "${1:-}" == "--skip-install" ]]; then SKIP_INSTALL=1; fi
 
 cd "$ROOT_DIR"
 
@@ -160,9 +162,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.15.0</string>
+    <string>2.16.0</string>
     <key>CFBundleVersion</key>
-    <string>26</string>
+    <string>27</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -245,6 +247,16 @@ PLIST
 # The bundle is signed once, in the staging copy below. This project lives in an iCloud-synced
 # folder, where FileProvider attaches Finder attributes to a new .app within about a second and
 # codesign rejects them ("resource fork, Finder information, or similar detritus not allowed").
+
+xattr -cr "$APP_BUNDLE"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+test -x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+
+if [[ "$SKIP_INSTALL" -eq 1 ]]; then
+    echo "==> [4/4] Signed self-contained bundle ready at $APP_BUNDLE (--skip-install)"
+    exit 0
+fi
 
 echo "==> [4/4] Staging & atomically installing to $INSTALL_PATH..."
 STAGE_PATH="/Applications/.${APP_NAME}.app.staging.$$"

@@ -631,4 +631,133 @@ extension VellumTestRunner {
         try verify(eq20.cropRect.maxY <= 466.0 && eq20.cropRect.minY >= 421.0, "Eq. (20) bled into Eq. (19) or `where` line at y=410: \(eq20.cropRect)")
         try verify(eq19.cropRect.width >= 480.0 && eq20.cropRect.width >= 480.0, "Equations must span full active column width [Q7]: eq19=\(eq19.cropRect.width), eq20=\(eq20.cropRect.width)")
     }
+
+    public static func testMultiItemGridAndMinerUVectorSnap() throws {
+        // 1. Multi-figure range & conjunction parsing ("Figs. 2–4", "Figs . 2-4", "Fig. 2 and 4", "Figs. S1–S3", "图 2–4")
+        let r1 = HoverPeekLinkClassifier.classifyMulti(linkText: "concentrations (Figs . 2-4) confirm", exactText: "2")
+        try verify(r1.enabledItems.map(\.displayLabel) == ["Fig. 2", "Fig. 3", "Fig. 4"],
+                   "Expected [Fig. 2, Fig. 3, Fig. 4] for Figs . 2-4, got \(r1.enabledItems.map(\.displayLabel))")
+
+        let r2 = HoverPeekLinkClassifier.classifyMulti(linkText: "shown in Fig. 2 and 4 during digestion", exactText: "4")
+        try verify(r2.enabledItems.map(\.displayLabel) == ["Fig. 2", "Fig. 4"],
+                   "Expected [Fig. 2, Fig. 4] for Fig. 2 and 4, got \(r2.enabledItems.map(\.displayLabel))")
+
+        let rSubSame = HoverPeekLinkClassifier.classifyMulti(linkText: "see Fig. 2a–c and Fig. 2d", exactText: "Fig. 2a")
+        try verify(rSubSame.enabledItems.map(\.displayLabel) == ["Fig. 2"],
+                   "Same-figure subpanels Fig. 2a–c and Fig. 2d must deduplicate to 1 whole Fig. 2, got \(rSubSame.enabledItems.map(\.displayLabel))")
+
+        let rSubCross = HoverPeekLinkClassifier.classifyMulti(linkText: "see Figs. 1a–c and 2d for comparison", exactText: "1a")
+        try verify(rSubCross.enabledItems.map(\.displayLabel) == ["Fig. 1", "Fig. 2"],
+                   "Cross-figure subpanels Figs. 1a–c and 2d must yield [Fig. 1, Fig. 2], got \(rSubCross.enabledItems.map(\.displayLabel))")
+
+        // 2. Multi-table, multi-equation & mixed cross-kind ("Tables 1–3", "Equations (2) and (3)", "Fig. 2 and Table 1", "Tables I–III")
+        let tRange = HoverPeekLinkClassifier.classifyMulti(linkText: "summarized in Tables 1–3.", exactText: "Tables 1")
+        try verify(tRange.enabledItems.map(\.displayLabel) == ["Table 1", "Table 2", "Table 3"],
+                   "Expected [Table 1, Table 2, Table 3], got \(tRange.enabledItems.map(\.displayLabel))")
+
+        let tRoman = HoverPeekLinkClassifier.classifyMulti(linkText: "see Tables I–III", exactText: "I")
+        try verify(tRoman.enabledItems.map(\.displayLabel) == ["Table I", "Table II", "Table III"],
+                   "Expected [Table I, Table II, Table III], got \(tRoman.enabledItems.map(\.displayLabel))")
+
+        let eqPair = HoverPeekLinkClassifier.classifyMulti(linkText: "Equations (2) and (3). However, the stoichiometry", exactText: "(2)")
+        try verify(eqPair.enabledItems.map(\.displayLabel) == ["Eq. (2)", "Eq. (3)"],
+                   "Expected [Eq. (2), Eq. (3)], got \(eqPair.enabledItems.map(\.displayLabel))")
+
+        let mixed = HoverPeekLinkClassifier.classifyMulti(linkText: "compared in Fig. 2 and Table 1 and Eq. (5)", exactText: "Fig. 2")
+        try verify(mixed.enabledItems.map(\.displayLabel) == ["Fig. 2", "Table 1", "Eq. (5)"],
+                   "Expected mixed [Fig. 2, Table 1, Eq. (5)], got \(mixed.enabledItems.map(\.displayLabel))")
+
+        let zhMulti = HoverPeekLinkClassifier.classifyMulti(linkText: "结果见图 2–4 和表 1。", exactText: "图 2")
+        try verify(zhMulti.enabledItems.map(\.displayLabel) == ["图 2", "图 3", "图 4", "表 1"],
+                   "Expected Chinese mixed [图 2, 图 3, 图 4, 表 1], got \(zhMulti.enabledItems.map(\.displayLabel))")
+
+        // Separate clauses separated by prose words MUST NOT falsely merge!
+        let separateClauses = HoverPeekLinkClassifier.classifyMulti(
+            linkText: "Unlike Fig. 1, the dynamic predictions in Fig. 2 match experimental data.",
+            exactText: "Fig. 2"
+        )
+        try verify(separateClauses.enabledItems.map(\.displayLabel) == ["Fig. 2"],
+                   "Separate clauses with intervening prose words must not merge Fig. 1 into Fig. 2: \(separateClauses.enabledItems.map(\.displayLabel))")
+
+        // 3. Multi-row grid partitioning invariant: strictly <= 3 items per row, multi-row vertical wrap
+        for n in 1...9 {
+            let rows = HoverPeekGeometry.partitionGridRows(count: n, maxPerRow: 3)
+            let flat = rows.flatMap { $0 }
+            try verify(flat == Array(0..<n), "Grid partition lost/reordered items for count=\(n): \(rows)")
+            try verify(rows.allSatisfy { $0.count >= 1 && $0.count <= 3 }, "Row exceeded 3 items per row for count=\(n): \(rows)")
+        }
+        try verify(HoverPeekGeometry.partitionGridRows(count: 3, maxPerRow: 3) == [[0, 1, 2]], "3 items must be 1x3")
+        try verify(HoverPeekGeometry.partitionGridRows(count: 4, maxPerRow: 3) == [[0, 1], [2, 3]], "4 items must be 2x2")
+        try verify(HoverPeekGeometry.partitionGridRows(count: 5, maxPerRow: 3) == [[0, 1, 2], [3, 4]], "5 items must be 3+2")
+        try verify(HoverPeekGeometry.partitionGridRows(count: 6, maxPerRow: 3) == [[0, 1, 2], [3, 4, 5]], "6 items must be 3+3")
+
+        // 4. Cross-page multi-item document resolution (Fig. 1 on Page 1, Table 1 & Fig. 2 on Page 2)
+        let mediaBox = CGRect(x: 0, y: 0, width: 595, height: 794)
+        let multiDoc = PDFDocument()
+        for pIdx in 0..<2 {
+            let pData = NSMutableData()
+            var box = mediaBox
+            let consumer = CGDataConsumer(data: pData as CFMutableData)!
+            let ctx = CGContext(consumer: consumer, mediaBox: &box, nil)!
+            ctx.beginPDFPage(nil)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSColor.white.setFill()
+            mediaBox.fill()
+            let bold: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 10), .foregroundColor: NSColor.black]
+            let regular: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9.5), .foregroundColor: NSColor.black]
+            if pIdx == 0 {
+                NSColor(calibratedRed: 0.12, green: 0.32, blue: 0.68, alpha: 1.0).setStroke()
+                let bp1 = NSBezierPath(rect: CGRect(x: 60, y: 520, width: 460, height: 190))
+                bp1.lineWidth = 2.0
+                bp1.stroke()
+                NSColor(calibratedWhite: 0.22, alpha: 1.0).setFill()
+                NSBezierPath(rect: CGRect(x: 96, y: 560, width: 380, height: 110)).fill()
+                ("Fig. 1. Reactor schematic and sensor layout across demonstration loops." as NSString)
+                    .draw(at: NSPoint(x: 60, y: 496), withAttributes: bold)
+                ("Continuous monitoring data were recorded every 15 minutes throughout the campaign." as NSString)
+                    .draw(at: NSPoint(x: 60, y: 440), withAttributes: regular)
+            } else {
+                ("Table 1. Calibrated stoichiometric coefficients." as NSString)
+                    .draw(at: NSPoint(x: 60, y: 716), withAttributes: bold)
+                NSColor(calibratedWhite: 0.12, alpha: 1.0).setStroke()
+                NSBezierPath.strokeLine(from: NSPoint(x: 60, y: 708), to: NSPoint(x: 520, y: 708))
+                ("Parameter        Symbol        Value" as NSString).draw(at: NSPoint(x: 64, y: 692), withAttributes: bold)
+                ("Yield            Y_PB          0.62" as NSString).draw(at: NSPoint(x: 64, y: 672), withAttributes: regular)
+                NSBezierPath.strokeLine(from: NSPoint(x: 60, y: 664), to: NSPoint(x: 520, y: 664))
+
+                NSColor(calibratedRed: 0.72, green: 0.20, blue: 0.14, alpha: 1.0).setStroke()
+                let bp2 = NSBezierPath(rect: CGRect(x: 60, y: 360, width: 460, height: 190))
+                bp2.lineWidth = 2.0
+                bp2.stroke()
+                NSColor(calibratedWhite: 0.22, alpha: 1.0).setFill()
+                NSBezierPath(rect: CGRect(x: 96, y: 400, width: 380, height: 110)).fill()
+                ("Fig. 2. Simulated and measured COD profiles across 140 days of operation." as NSString)
+                    .draw(at: NSPoint(x: 60, y: 336), withAttributes: bold)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            ctx.endPDFPage()
+            ctx.closePDF()
+            if let sub = PDFDocument(data: pData as Data), let pg = sub.page(at: 0) {
+                multiDoc.insert(pg, at: multiDoc.pageCount)
+            }
+        }
+
+        let hitF1 = DocLayoutCoreMLEngine.shared.resolveTargetAcrossDocument(
+            in: multiDoc, preferredPageIndex: 0, preferredPoint: nil,
+            kind: .figure, baseNumber: "1", targetNumber: "1", displayLabel: "Fig. 1"
+        )
+        let hitF2 = DocLayoutCoreMLEngine.shared.resolveTargetAcrossDocument(
+            in: multiDoc, preferredPageIndex: 0, preferredPoint: nil,
+            kind: .figure, baseNumber: "2", targetNumber: "2", displayLabel: "Fig. 2"
+        )
+        let hitT1 = DocLayoutCoreMLEngine.shared.resolveTargetAcrossDocument(
+            in: multiDoc, preferredPageIndex: 0, preferredPoint: nil,
+            kind: .table, baseNumber: "1", targetNumber: "1", displayLabel: "Table 1"
+        )
+        try verify(hitF1?.pageIndex == 0, "Expected Fig. 1 on page 0, got \(String(describing: hitF1?.pageIndex))")
+        try verify(hitF2?.pageIndex == 1, "Expected cross-page Fig. 2 on page 1, got \(String(describing: hitF2?.pageIndex))")
+        try verify(hitT1?.pageIndex == 1, "Expected cross-page Table 1 on page 1, got \(String(describing: hitT1?.pageIndex))")
+    }
+
 }

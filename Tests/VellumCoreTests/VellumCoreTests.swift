@@ -92,6 +92,7 @@ struct VellumTestRunner {
             ("Phase3/ResearchDocumentIndexerAccuracyAnd100PageSpeed", testResearchDocumentIndexerAccuracyAndSpeed),
             ("Phase4/DocLayoutCoreMLEngineBundledAndPreIndexSpeed", testDocLayoutCoreMLEngineBundledAndPreIndexSpeed),
             ("Phase5/CroppingTenUserRulesHeaderEquationAndLandscape", testCroppingTenUserRulesHeaderEquationAndLandscape),
+            ("Phase6/MultiItemGridAndMinerUVectorSnap", testMultiItemGridAndMinerUVectorSnap),
         ]
 
         var passed = 0

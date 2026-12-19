@@ -54,6 +54,24 @@ public struct HoverPeekLinkClassification: Sendable, Equatable {
     }
 }
 
+/// Ordered multi-item classification result for range & conjunction cross-references
+/// (e.g. `Figs. 2–4`, `Fig. 2 and 4`, `Tables 1–3`, `Equations (2) and (3)`, `Fig. 2 and Table 1`).
+public struct HoverPeekMultiClassification: Sendable, Equatable {
+    public static let maxSimultaneousItems: Int = 9
+
+    public let items: [HoverPeekLinkClassification]
+    public let groupSummaryLabel: String?
+
+    public init(items: [HoverPeekLinkClassification], groupSummaryLabel: String? = nil) {
+        self.items = items
+        self.groupSummaryLabel = groupSummaryLabel
+    }
+
+    public var enabledItems: [HoverPeekLinkClassification] {
+        items.filter { $0.kind.isHoverPeekEnabled }
+    }
+}
+
 public enum HoverPeekLinkClassifier {
     private static let figureRegex = try! NSRegularExpression(
         pattern: #"(?i)(?:\b(?:extended\s+data\s+|supplementary\s+)?(?:figures?|figs?\.?|schemes?)[ \t\r\n]*([A-Z]?(?:\.\d+|\d+(?:\.\d+)?)(?:[a-zA-Z](?:[–\-,\s]+[a-zA-Z])*)?|[IVX]{1,4}\b)|(?:图|附图)[ \t]*([A-Z]?\d+(?:\.\d+)?[a-zA-Z]?))"#
@@ -285,6 +303,268 @@ public enum HoverPeekLinkClassifier {
         }
         return nil
     }
+
+    // MARK: - Multi-Figure / Multi-Table / Multi-Equation / Mixed Reference Parser
+
+    private static let romanValues: [(String, Int)] = [
+        ("I", 1), ("II", 2), ("III", 3), ("IV", 4), ("V", 5),
+        ("VI", 6), ("VII", 7), ("VIII", 8), ("IX", 9), ("X", 10),
+        ("XI", 11), ("XII", 12)
+    ]
+
+    private static func romanToInt(_ s: String) -> Int? {
+        let up = s.uppercased()
+        return romanValues.first(where: { $0.0 == up })?.1
+    }
+
+    private static func intToRoman(_ n: Int) -> String? {
+        romanValues.first(where: { $0.1 == n })?.0
+    }
+
+    /// Keyword clause matcher: captures (1) keyword prefix and (2) trailing coordinated number/range expression.
+    private static let multiClauseRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:\b(?:extended\s+data\s+|supplementary\s+)?(figures?|figs?\s*\.?|schemes?|tables?|tabs?\s*\.?|equations?|eqs?\s*\.?)|(图|附图|表|附表|式|公式))[ \t\r\n]*((?:\(?\s*(?:[A-Z]?(?:\.\d+|\d+(?:\.\d+)?)[a-zA-Z]?\b|[IVX]{1,4}\b)\s*\)?(?:[ \t\r\n]*(?:[–\-—~〜至到]|to\b|,|、|&|\band\b|\bor\b|和|与|及|以及)[ \t\r\n]*(?!(?:extended\s+data\s+|supplementary\s+)?(?:figures?|figs?\b|schemes?|tables?|tabs?\b|equations?|eqs?\b)|图|附图|表|附表|式|公式)\(?\s*(?:[A-Z]?(?:\.\d+|\d+(?:\.\d+)?)[a-zA-Z]?\b|[IVX]{1,4}\b|[a-hA-H]\b)\s*\)?)*))"#
+    )
+
+    private static let tokenOrRangeRegex = try! NSRegularExpression(
+        pattern: #"(?i)\(?\s*([A-Z]?(?:\.\d+|\d+(?:\.\d+)?)[a-zA-Z]?\b|[IVX]{1,4}\b|[a-hA-H]\b)\s*\)?(?:[ \t\r\n]*([–\-—~〜至到]|to\b)[ \t\r\n]*\(?\s*([A-Z]?(?:\.\d+|\d+(?:\.\d+)?)[a-zA-Z]?\b|[IVX]{1,4}\b|[a-hA-H]\b)\s*\)?)?"#
+    )
+
+    private static let pureCoordinatorBridgeRegex = try! NSRegularExpression(
+        pattern: #"(?i)^[ \t\r\n]*(?:[,、&]|and\b|or\b|as\s+well\s+as\b|plus\b|with\b|和|与|及|以及|[ \t\r\n])+[ \t\r\n]*$"#
+    )
+
+    private static let trailingConnectorTrimRegex = try! NSRegularExpression(
+        pattern: #"(?i)[ \t\r\n]*(?:[,、&]|\band\b|\bor\b|和|与|及|以及)[ \t\r\n]*$"#
+    )
+
+    private static func splitPrefixAndInt(_ raw: String) -> (prefix: String, value: Int)? {
+        let base = stripSubpanelSuffix(raw)
+        guard let rx = try? NSRegularExpression(pattern: #"^([A-Za-z]?\.?)(\d+)$"#),
+              let m = rx.firstMatch(in: base, range: NSRange(location: 0, length: (base as NSString).length)) else {
+            return nil
+        }
+        let ns = base as NSString
+        let p = ns.substring(with: m.range(at: 1))
+        let d = ns.substring(with: m.range(at: 2))
+        guard let v = Int(d) else { return nil }
+        return (p, v)
+    }
+
+    private static func isPureSubpanelLetter(_ tok: String, kind: HoverPeekTargetKind) -> Bool {
+        guard tok.count == 1, let ch = tok.first, ch.isASCII && ch.isLetter else { return false }
+        if kind == .table && (tok == "I" || tok == "V" || tok == "X") {
+            return false
+        }
+        return true
+    }
+
+    private static func expandClauseItems(
+        kind: HoverPeekTargetKind,
+        isZh: Bool,
+        expr: String
+    ) -> [HoverPeekLinkClassification] {
+        let ns = expr as NSString
+        let matches = tokenOrRangeRegex.matches(in: expr, range: NSRange(location: 0, length: ns.length))
+        var results: [HoverPeekLinkClassification] = []
+        var lastHadNumber = false
+
+        for m in matches {
+            guard m.range(at: 1).location != NSNotFound else { continue }
+            let startRaw = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if startRaw.isEmpty || isFourDigitYear(startRaw) { continue }
+
+            if isPureSubpanelLetter(startRaw, kind: kind) {
+                if lastHadNumber { continue }
+                if kind != .table { continue }
+            }
+
+            let hasRange = m.range(at: 2).location != NSNotFound && m.range(at: 3).location != NSNotFound
+            if hasRange {
+                let endRaw = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if isPureSubpanelLetter(endRaw, kind: kind) {
+                    results.append(buildClassification(kind: kind, isZh: isZh, number: startRaw))
+                    lastHadNumber = true
+                    continue
+                }
+                if let sParsed = splitPrefixAndInt(startRaw),
+                   let eParsed = splitPrefixAndInt(endRaw),
+                   (eParsed.prefix.isEmpty || eParsed.prefix.caseInsensitiveCompare(sParsed.prefix) == .orderedSame),
+                   eParsed.value >= sParsed.value,
+                   (eParsed.value - sParsed.value) <= 12 {
+                    for v in sParsed.value...eParsed.value {
+                        let tok = "\(sParsed.prefix)\(v)"
+                        results.append(buildClassification(kind: kind, isZh: isZh, number: tok))
+                    }
+                    lastHadNumber = true
+                    continue
+                }
+                if let rStart = romanToInt(startRaw),
+                   let rEnd = romanToInt(endRaw),
+                   rEnd >= rStart,
+                   (rEnd - rStart) <= 10 {
+                    for v in rStart...rEnd {
+                        if let rTok = intToRoman(v) {
+                            results.append(buildClassification(kind: kind, isZh: isZh, number: rTok))
+                        }
+                    }
+                    lastHadNumber = true
+                    continue
+                }
+                results.append(buildClassification(kind: kind, isZh: isZh, number: startRaw))
+                if !isFourDigitYear(endRaw) && !isPureSubpanelLetter(endRaw, kind: kind) {
+                    results.append(buildClassification(kind: kind, isZh: isZh, number: endRaw))
+                }
+                lastHadNumber = true
+            } else {
+                results.append(buildClassification(kind: kind, isZh: isZh, number: startRaw))
+                lastHadNumber = true
+            }
+        }
+        return results
+    }
+
+    private static func canonicalDedupKey(_ item: HoverPeekLinkClassification) -> String {
+        let num = (item.kind == .equation ? (item.targetNumber ?? item.baseNumber) : (item.baseNumber ?? item.targetNumber)) ?? ""
+        return "\(item.kind.rawValue):\(num.uppercased())"
+    }
+
+    /// Parses single, multi-range (`Figs. 2–4`, `Tables 1–3`, `Eqs. (19)–(21)`), multi-list (`Fig. 2 and 4`,
+    /// `Equations (2) and (3)`), and mixed cross-kind (`Fig. 2 and Table 1`) cross-references around the hovered link.
+    public static func classifyMulti(linkText: String?, exactText: String? = nil) -> HoverPeekMultiClassification {
+        let primary = classify(linkText: linkText, exactText: exactText)
+        guard primary.kind.isHoverPeekEnabled else {
+            return HoverPeekMultiClassification(items: [primary], groupSummaryLabel: primary.displayLabel)
+        }
+
+        let exact = exactText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawContext = linkText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let source = !rawContext.isEmpty ? rawContext : exact
+        guard !source.isEmpty else {
+            return HoverPeekMultiClassification(items: [primary], groupSummaryLabel: primary.displayLabel)
+        }
+
+        let ns = source as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        let clauseMatches = multiClauseRegex.matches(in: source, range: fullRange)
+
+        struct ClauseGroup {
+            var span: NSRange
+            var items: [HoverPeekLinkClassification]
+        }
+
+        var clauses: [ClauseGroup] = []
+        for m in clauseMatches {
+            let enKw = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)).lowercased() : ""
+            let zhKw = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : ""
+            guard m.range(at: 3).location != NSNotFound else { continue }
+            var exprRange = m.range(at: 3)
+            var expr = ns.substring(with: exprRange)
+
+            if let tm = trailingConnectorTrimRegex.firstMatch(in: expr, range: NSRange(location: 0, length: (expr as NSString).length)) {
+                let keepLen = tm.range.location
+                if keepLen > 0 {
+                    expr = (expr as NSString).substring(to: keepLen)
+                    exprRange = NSRange(location: exprRange.location, length: keepLen)
+                }
+            }
+
+            let isZh = !zhKw.isEmpty
+            let kind: HoverPeekTargetKind = {
+                if enKw.hasPrefix("tab") || zhKw.contains("表") { return .table }
+                if enKw.hasPrefix("eq") || zhKw.contains("式") { return .equation }
+                return .figure
+            }()
+
+            let expanded = expandClauseItems(kind: kind, isZh: isZh, expr: expr)
+            guard !expanded.isEmpty else { continue }
+            let actualSpan = NSRange(location: m.range.location, length: (exprRange.location + exprRange.length) - m.range.location)
+            clauses.append(ClauseGroup(span: actualSpan, items: expanded))
+        }
+
+        guard !clauses.isEmpty else {
+            return HoverPeekMultiClassification(items: [primary], groupSummaryLabel: primary.displayLabel)
+        }
+
+        var mergedGroups: [ClauseGroup] = [clauses[0]]
+        for next in clauses.dropFirst() {
+            let prev = mergedGroups[mergedGroups.count - 1]
+            let bridgeStart = prev.span.location + prev.span.length
+            let bridgeLen = next.span.location - bridgeStart
+            var canMerge = false
+            if bridgeLen >= 0 && bridgeLen <= 24 {
+                let bridge = bridgeLen == 0 ? "," : ns.substring(with: NSRange(location: bridgeStart, length: bridgeLen))
+                if pureCoordinatorBridgeRegex.firstMatch(in: bridge, range: NSRange(location: 0, length: (bridge as NSString).length)) != nil {
+                    canMerge = true
+                }
+            }
+            if canMerge {
+                let unionSpan = NSRange(location: prev.span.location, length: (next.span.location + next.span.length) - prev.span.location)
+                mergedGroups[mergedGroups.count - 1] = ClauseGroup(span: unionSpan, items: prev.items + next.items)
+            } else {
+                mergedGroups.append(next)
+            }
+        }
+
+        let primaryKey = canonicalDedupKey(primary)
+        let chosenGroup: ClauseGroup? = {
+            if !exact.isEmpty {
+                var searchRange = NSRange(location: 0, length: ns.length)
+                var exactRanges: [NSRange] = []
+                while searchRange.location < ns.length {
+                    let found = ns.range(of: exact, options: [], range: searchRange)
+                    if found.location == NSNotFound { break }
+                    exactRanges.append(found)
+                    let nextLoc = found.location + max(1, found.length)
+                    searchRange = NSRange(location: nextLoc, length: ns.length - nextLoc)
+                }
+                for er in exactRanges {
+                    if let hit = mergedGroups.first(where: {
+                        NSIntersectionRange($0.span, er).length > 0 &&
+                        $0.items.contains(where: { canonicalDedupKey($0) == primaryKey })
+                    }) {
+                        return hit
+                    }
+                }
+                for er in exactRanges {
+                    if let hit = mergedGroups.first(where: { NSIntersectionRange($0.span, er).length > 0 }) {
+                        return hit
+                    }
+                }
+            }
+            return mergedGroups.first(where: { grp in
+                grp.items.contains(where: { canonicalDedupKey($0) == primaryKey })
+            })
+        }()
+
+        guard let activeGroup = chosenGroup else {
+            return HoverPeekMultiClassification(items: [primary], groupSummaryLabel: primary.displayLabel)
+        }
+
+        var seen = Set<String>()
+        var uniqueItems: [HoverPeekLinkClassification] = []
+        for item in activeGroup.items where item.kind.isHoverPeekEnabled {
+            let k = canonicalDedupKey(item)
+            if !seen.contains(k) {
+                seen.insert(k)
+                uniqueItems.append(item)
+                if uniqueItems.count >= HoverPeekMultiClassification.maxSimultaneousItems {
+                    break
+                }
+            }
+        }
+
+        guard !uniqueItems.isEmpty else {
+            return HoverPeekMultiClassification(items: [primary], groupSummaryLabel: primary.displayLabel)
+        }
+
+        if uniqueItems.count == 1 {
+            return HoverPeekMultiClassification(items: uniqueItems, groupSummaryLabel: uniqueItems[0].displayLabel)
+        }
+
+        let summary = uniqueItems.compactMap(\.displayLabel).joined(separator: " · ")
+        return HoverPeekMultiClassification(items: uniqueItems, groupSummaryLabel: summary)
+    }
 }
 
 /// Pure crop rectangle computed for Cross-Reference Hover Peek cards.
@@ -341,6 +621,151 @@ private struct HorizontalRuleInfo {
 
 /// Whole-Float (Complete Figure / Complete Table) & Complete Multi-Line Equation Isolator.
 public enum HoverPeekGeometry {
+    /// Partitions `count` preview items into balanced multi-row grid rows with strictly `<= maxPerRow` (default 3) items per row:
+    /// - 1 -> [[0]]
+    /// - 2 -> [[0, 1]]
+    /// - 3 -> [[0, 1, 2]]
+    /// - 4 -> [[0, 1], [2, 3]] (balanced 2x2; <= 3 per row)
+    /// - 5 -> [[0, 1, 2], [3, 4]]
+    /// - 6 -> [[0, 1, 2], [3, 4, 5]]
+    /// - 7..9 -> chunks of 3 per row.
+    public static func partitionGridRows(count: Int, maxPerRow: Int = 3) -> [[Int]] {
+        guard count > 0 else { return [] }
+        let cap = max(1, maxPerRow)
+        if count <= cap {
+            return [Array(0..<count)]
+        }
+        if count == 4 && cap == 3 {
+            return [[0, 1], [2, 3]]
+        }
+        var rows: [[Int]] = []
+        var idx = 0
+        while idx < count {
+            let end = min(count, idx + cap)
+            rows.append(Array(idx..<end))
+            idx = end
+        }
+        return rows
+    }
+
+    /// Exact-number-verified single-page crop lookup used when resolving multi-figure / multi-table / multi-equation
+    /// ranges across pages (`Figs. 2–4`, `Tables 1–3`, `Fig. 2 and Table 1`). Returns `nil` if the requested number is absent on `page`.
+    public static func computeSmartCropExactNumber(
+        forPage page: PDFPage,
+        destinationPoint: CGPoint?,
+        kind: HoverPeekTargetKind,
+        baseNumber: String?,
+        targetNumber: String?,
+        displayLabel: String?
+    ) -> HoverPeekCropResult? {
+        guard kind.isHoverPeekEnabled else { return nil }
+        let pageBounds = page.bounds(for: .cropBox)
+        guard pageBounds.width > 1, pageBounds.height > 1 else { return nil }
+
+        let desired = (kind == .equation ? (targetNumber ?? baseNumber) : (baseNumber ?? targetNumber))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Primary bundled CoreML + MinerU Vector-Snap layout index with strict number matching
+        if let mlCrop = DocLayoutCoreMLEngine.shared.resolveSmartCrop(
+            on: page,
+            targetPoint: destinationPoint,
+            kind: kind,
+            baseNumber: baseNumber,
+            targetNumber: targetNumber,
+            displayLabel: displayLabel,
+            requireExactNumberMatch: desired != nil && !(desired!.isEmpty)
+        ) {
+            return mlCrop
+        }
+
+        // 2. Hybrid vector-layout fallback ONLY if `page` actually contains the exact target caption / equation tag
+        guard let num = desired, !num.isEmpty else { return nil }
+        let maxDim: CGFloat = 420
+        let scale = min(maxDim / max(pageBounds.width, pageBounds.height), 0.85)
+        let pixW = max(32, Int((pageBounds.width * scale).rounded()))
+        let pixH = max(32, Int((pageBounds.height * scale).rounded()))
+
+        var pixels = [UInt8](repeating: 255, count: pixW * pixH)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let rendered: Bool = pixels.withUnsafeMutableBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: ptr, width: pixW, height: pixH,
+                      bitsPerComponent: 8, bytesPerRow: pixW,
+                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else { return false }
+            ctx.setShouldAntialias(true)
+            ctx.setFillColor(gray: 1.0, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: pixW, height: pixH))
+            ctx.scaleBy(x: CGFloat(pixW) / pageBounds.width, y: CGFloat(pixH) / pageBounds.height)
+            ctx.translateBy(x: -pageBounds.minX, y: -pageBounds.minY)
+            page.draw(with: .cropBox, to: ctx)
+            return true
+        }
+        guard rendered else { return nil }
+
+        let lines = extractTextLines(
+            from: page,
+            pageBounds: pageBounds,
+            grayscalePixels: pixels,
+            pixelWidth: pixW,
+            pixelHeight: pixH
+        )
+        let validDest: CGPoint? = {
+            guard let pt = destinationPoint, pt.x.isFinite, pt.y.isFinite, abs(pt.x) < 1e7, abs(pt.y) < 1e7 else { return nil }
+            return CGPoint(
+                x: min(max(pt.x, pageBounds.minX), pageBounds.maxX),
+                y: min(max(pt.y, pageBounds.minY), pageBounds.maxY)
+            )
+        }()
+
+        if kind == .figure || kind == .table {
+            guard let targetCaption = findCaptionBlock(
+                in: lines,
+                kind: kind,
+                baseNumber: stripSubpanelIfNeeded(num),
+                destPoint: validDest,
+                pageBounds: pageBounds,
+                grayscalePixels: pixels,
+                pixelWidth: pixW,
+                pixelHeight: pixH
+            ) else {
+                return nil
+            }
+            return computeFloatCropUsingLayout(
+                pageBounds: pageBounds,
+                targetKind: kind,
+                displayLabel: displayLabel,
+                captionInfo: targetCaption,
+                lines: lines,
+                grayscalePixels: pixels,
+                pixelWidth: pixW,
+                pixelHeight: pixH
+            )
+        } else if kind == .equation {
+            let hasTagOnPage = lines.contains {
+                !$0.isHeaderOrFooter && isEquationTagLine($0.text, matchingNumber: num, rect: $0.rect, pageBounds: pageBounds)
+            }
+            guard hasTagOnPage else { return nil }
+            return computeEquationCropUsingLayout(
+                forPage: page,
+                pageBounds: pageBounds,
+                displayLabel: displayLabel,
+                eqNumber: num,
+                destPoint: validDest,
+                lines: lines,
+                grayscalePixels: pixels,
+                pixelWidth: pixW,
+                pixelHeight: pixH
+            )
+        }
+        return nil
+    }
+
+    private static func stripSubpanelIfNeeded(_ s: String) -> String {
+        HoverPeekLinkClassifier.stripSubpanelSuffix(s)
+    }
+
     public static func computeCrop(
         pageBounds: CGRect,
         destinationPoint: CGPoint?,
@@ -1085,7 +1510,18 @@ public enum HoverPeekGeometry {
         let normTarget = baseNumber.uppercased()
         let matches = lines.filter { line in
             guard !line.isHeaderOrFooter, let info = captionHeaderInfo(line.text) else { return false }
-            return info.kind == kind && info.baseNumber == normTarget
+            guard info.kind == kind && info.baseNumber == normTarget else { return false }
+            // Reject mid-paragraph line-wrapped inline citations (e.g. "...reported in\nFig. 2. The selected days...")
+            let isWrappedInsideProseParagraph = lines.contains { prev in
+                guard !prev.isHeaderOrFooter, prev.rect.midY > line.rect.midY + 1.0 else { return false }
+                let vGap = prev.rect.minY - line.rect.maxY
+                guard vGap >= -1.8 && vGap <= max(6.2, line.rect.height * 0.70) else { return false }
+                guard abs(prev.rect.height - line.rect.height) <= 1.1 else { return false }
+                guard abs(prev.rect.minX - line.rect.minX) <= 24.0 else { return false }
+                if isAnyCaptionStart(prev.text) { return false }
+                return plainAlphabeticWordCount(prev.text) >= 3 || cjkCharCount(prev.text) >= 5
+            }
+            return !isWrappedInsideProseParagraph
         }
         guard !matches.isEmpty else { return nil }
 
@@ -1965,15 +2401,16 @@ public enum HoverPeekGeometry {
             }()
             let aboveInk = inkCount(yMin: captionRect.maxY + 3.5, yMax: upperBarrierY)
             let belowInk = inkCount(yMin: lowerBarrierY, yMax: captionRect.minY - 3.5)
+            guard max(aboveInk, belowInk) >= 12 else { return nil }
             if aboveInk >= 45 || aboveInk >= belowInk / 2 {
                 finalYMax = upperBarrierY
                 finalYMin = max(pageBounds.minY + 4.0, captionRect.minY - 3.5)
                 hardClampMaxY = upperBarrierY + 1.5
-                hardClampMinY = max(pageBounds.minY, captionRect.minY - 6.5)
+                hardClampMinY = max(lowerBarrierY, captionRect.minY - 12.5)
             } else {
                 finalYMax = min(pageBounds.maxY - 4.0, captionRect.maxY + 3.5)
                 finalYMin = lowerBarrierY
-                hardClampMaxY = min(pageBounds.maxY, captionRect.maxY + 6.5)
+                hardClampMaxY = min(upperBarrierY, captionRect.maxY + 12.5)
                 hardClampMinY = lowerBarrierY - 1.5
             }
         } else {
@@ -2011,13 +2448,13 @@ public enum HoverPeekGeometry {
             if belowInk >= 30 || belowInk >= aboveInk / 2 {
                 finalYMax = min(pageBounds.maxY - 4.0, captionRect.maxY + 3.5)
                 finalYMin = estimatedBotY
-                hardClampMaxY = min(pageBounds.maxY, captionRect.maxY + 6.5)
-                hardClampMinY = max(pageBounds.minY, estimatedBotY - 0.8)
+                hardClampMaxY = min(upperBarrierY, captionRect.maxY + 12.5)
+                hardClampMinY = max(hardBottomY, estimatedBotY - 8.5)
             } else {
                 finalYMax = upperBarrierY
                 finalYMin = max(pageBounds.minY + 4.0, captionRect.minY - 3.5)
                 hardClampMaxY = upperBarrierY + 1.5
-                hardClampMinY = max(pageBounds.minY, captionRect.minY - 6.5)
+                hardClampMinY = max(hardBottomY, captionRect.minY - 12.5)
             }
         }
 
@@ -2036,9 +2473,9 @@ public enum HoverPeekGeometry {
             anchorPDFY: captionRect.midY,
             targetKind: targetKind,
             displayLabel: displayLabel,
-            paddingPts: 4.5,
-            clampMinX: isFullWidth ? nil : max(pageBounds.minX, horizMinX - 6.0),
-            clampMaxX: isFullWidth ? nil : min(pageBounds.maxX, horizMaxX + 2.0),
+            paddingPts: 12.0,
+            clampMinX: isFullWidth ? nil : max(pageBounds.minX, horizMinX - 10.0),
+            clampMaxX: isFullWidth ? nil : min(pageBounds.maxX, horizMaxX + 3.0),
             clampMinY: hardClampMinY,
             clampMaxY: hardClampMaxY
         )

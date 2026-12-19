@@ -1,11 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="110" height="20" role="img" aria-label="release: v2.15.0">
-  <clipPath id="r"><rect width="110" height="20" rx="3" fill="#fff"/></clipPath>
+<svg xmlns="http://www.w3.org/2000/svg" width="114" height="20" role="img" aria-label="release: v2.16.0">
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+    <stop offset="1" stop-opacity=".1"/>
+  </linearGradient>
+  <clipPath id="r"><rect width="114" height="20" rx="3" fill="#fff"/></clipPath>
   <g clip-path="url(#r)">
-    <rect width="52" height="20" fill="#24292f"/>
-    <rect x="52" width="58" height="20" fill="#D97B43"/>
+    <rect width="51" height="20" fill="#555"/>
+    <rect x="51" width="63" height="20" fill="#c4632c"/>
+    <rect width="114" height="20" fill="url(#s)"/>
   </g>
-  <g fill="#fff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11">
-    <text x="26.0" y="14">release</text>
-    <text x="81.0" y="14" font-weight="600">v2.15.0</text>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
+    <text x="265" y="140" transform="scale(.1)" fill="#fff">release</text>
+    <text x="815" y="140" transform="scale(.1)" fill="#fff" font-weight="bold">v2.16.0</text>
   </g>
 </svg>

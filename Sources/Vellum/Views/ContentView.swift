@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -1179,71 +1180,13 @@ private struct ReaderPaneView: View {
                     welcomeDropZone
                 }
 
-                // #1 Cross-Reference & Citation Hover Peek Card (Adaptive Aspect Ratio, Noise-Free)
-                if let peek = state.hoverPeek, state.document != nil, !state.showPageThumbnails {
-                    let imgSz = peek.previewImage.size
-                    let aspect = (imgSz.width > 1 && imgSz.height > 1) ? (imgSz.width / imgSz.height) : 1.65
-                    let headerH: CGFloat = 28
-                    let pad: CGFloat = 12
-                    let isFloat = peek.targetKind == .figure || peek.targetKind == .table
-                    let paneCapW = max(240, geo.size.width * 0.90 - pad)
-                    let naturalEqCapW = max(240, imgSz.width * 1.70)
-                    let maxImgW = isFloat ? min(680, paneCapW) : min(560, min(paneCapW, naturalEqCapW))
-                    let maxImgH = min(isFloat ? 640 : 360, max(130, geo.size.height * (isFloat ? 0.74 : 0.58) - headerH - pad))
-                    let minImgH: CGFloat = peek.targetKind == .equation ? 32 : 54
-                    let fittedSize: CGSize = {
-                        let wIfMaxH = maxImgH * aspect
-                        if wIfMaxH <= maxImgW {
-                            return CGSize(width: max(180, wIfMaxH), height: maxImgH)
-                        } else {
-                            return CGSize(width: maxImgW, height: max(minImgH, maxImgW / max(0.25, aspect)))
-                        }
-                    }()
-                    let cardW = fittedSize.width + pad
-                    let cardH = fittedSize.height + headerH + 8
-                    let px = min(max(peek.anchorPoint.x, cardW * 0.5 + 16), max(cardW * 0.5 + 16, geo.size.width - cardW * 0.5 - 16))
-                    let aboveY = peek.anchorPoint.y - cardH * 0.5 - 22
-                    let py = aboveY > (cardH * 0.5 + topChromeHeight + 12)
-                        ? aboveY
-                        : min(geo.size.height - cardH * 0.5 - 16, peek.anchorPoint.y + cardH * 0.5 + 22)
-                    let headerTitle: String = {
-                        if let lbl = peek.displayLabel, !lbl.isEmpty {
-                            return settings.t("\(lbl) · 第 \(peek.targetPageIndex + 1) 页", "\(lbl) · Page \(peek.targetPageIndex + 1)")
-                        }
-                        return settings.t("引用预览 · 第 \(peek.targetPageIndex + 1) 页", "Peek · Page \(peek.targetPageIndex + 1)")
-                    }()
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label(headerTitle, systemImage: peek.targetKind == .figure ? "photo" : (peek.targetKind == .table ? "tablecells" : (peek.targetKind == .equation ? "function" : "eye")))
-                                .font(.system(size: 11, weight: .semibold))
-                            Spacer()
-                            Text(settings.t("点击跳转", "Click to jump"))
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.top, 7)
-                        ZStack(alignment: .top) {
-                            Image(nsImage: peek.previewImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: fittedSize.width, height: fittedSize.height)
-                                .background(Color.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            if peek.targetKind.showsFocusBand {
-                                Rectangle()
-                                    .fill(VellumPalette.accentColor.opacity(0.18))
-                                    .frame(width: fittedSize.width, height: 16)
-                                    .offset(y: max(0, min(fittedSize.height - 16, fittedSize.height * peek.focusRatioFromTop - 8)))
-                            }
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.bottom, 6)
-                    }
-                    .frame(width: cardW, height: cardH)
-                    .vellumGlassRounded(VellumPalette.Radius.medium, interactive: false)
-                    .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
-                    .position(x: px, y: py)
+                // #1 Cross-Reference Hover Peek Card (300 DPI + Adaptive Multi-Row Grid <= 3/row, Zero Clutter)
+                if let peek = state.hoverPeek, !peek.items.isEmpty, state.document != nil, !state.showPageThumbnails {
+                    HoverPeekOverlayCard(
+                        peek: peek,
+                        paneSize: geo.size,
+                        topChromeHeight: topChromeHeight
+                    )
                     .allowsHitTesting(false)
                     .zIndex(34)
                 }
@@ -1631,5 +1574,256 @@ private struct ReaderPaneView: View {
             }
         }
         return true
+    }
+}
+
+
+// MARK: - 300 DPI Single & Multi-Row Grid (<= 3 per Row) Cross-Reference Hover Peek Overlay
+
+private struct HoverPeekOverlayCard: View {
+    let peek: HoverPeekContext
+    let paneSize: CGSize
+    let topChromeHeight: CGFloat
+    @ObservedObject private var settings = AppSettings.shared
+
+    private func iconName(for kind: HoverPeekTargetKind) -> String {
+        switch kind {
+        case .figure: return "photo"
+        case .table: return "tablecells"
+        case .equation: return "function"
+        case .reference, .generic: return "eye"
+        }
+    }
+
+    private func itemTitle(_ item: HoverPeekItem, compact: Bool) -> String {
+        let p = item.targetPageIndex + 1
+        if let lbl = item.displayLabel, !lbl.isEmpty {
+            if compact {
+                return settings.t("\(lbl) · 第\(p)页", "\(lbl) · P.\(p)")
+            }
+            return settings.t("\(lbl) · 第 \(p) 页", "\(lbl) · Page \(p)")
+        }
+        return settings.t("第 \(p) 页", "Page \(p)")
+    }
+
+    private func clampedPosition(cardW: CGFloat, cardH: CGFloat) -> CGPoint {
+        let minX = cardW * 0.5 + 12
+        let maxX = max(minX, paneSize.width - cardW * 0.5 - 12)
+        let px = min(max(peek.anchorPoint.x, minX), maxX)
+
+        let topLimit = topChromeHeight + 10 + cardH * 0.5
+        let botLimit = max(topLimit, paneSize.height - 12 - cardH * 0.5)
+        let aboveY = peek.anchorPoint.y - cardH * 0.5 - 20
+        let belowY = peek.anchorPoint.y + cardH * 0.5 + 20
+
+        let py: CGFloat
+        if aboveY >= topLimit {
+            py = min(aboveY, botLimit)
+        } else if belowY <= botLimit {
+            py = max(belowY, topLimit)
+        } else {
+            // Large multi-row grid: center cleanly inside available vertical viewport
+            py = (topLimit + botLimit) * 0.5
+        }
+        return CGPoint(x: px, y: py)
+    }
+
+    var body: some View {
+        if peek.items.count == 1, let single = peek.items.first {
+            singleCardBody(single)
+        } else {
+            multiGridCardBody(peek.items)
+        }
+    }
+
+    private func singleCardBody(_ item: HoverPeekItem) -> some View {
+        let imgSz = item.previewImage.size
+        let aspect = (imgSz.width > 1 && imgSz.height > 1) ? (imgSz.width / imgSz.height) : 1.65
+        let headerH: CGFloat = 27
+        let pad: CGFloat = 12
+        let isFloat = item.targetKind == .figure || item.targetKind == .table
+        let paneCapW = max(240, paneSize.width * 0.90 - pad)
+        let naturalEqCapW = max(240, imgSz.width * 1.72)
+        let maxImgW = isFloat ? min(740, paneCapW) : min(600, min(paneCapW, naturalEqCapW))
+        let maxImgH = min(isFloat ? 680 : 380, max(130, paneSize.height * (isFloat ? 0.78 : 0.60) - headerH - pad))
+        let minImgH: CGFloat = item.targetKind == .equation ? 34 : 58
+        let fittedSize: CGSize = {
+            let wIfMaxH = maxImgH * aspect
+            if wIfMaxH <= maxImgW {
+                return CGSize(width: max(180, wIfMaxH), height: maxImgH)
+            } else {
+                return CGSize(width: maxImgW, height: max(minImgH, maxImgW / max(0.22, aspect)))
+            }
+        }()
+        let cardW = fittedSize.width + pad
+        let cardH = fittedSize.height + headerH + 8
+        let pos = clampedPosition(cardW: cardW, cardH: cardH)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Label(itemTitle(item, compact: false), systemImage: iconName(for: item.targetKind))
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 7)
+
+            ZStack(alignment: .top) {
+                Image(nsImage: item.previewImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: fittedSize.width, height: fittedSize.height)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                if item.targetKind.showsFocusBand {
+                    Rectangle()
+                        .fill(VellumPalette.accentColor.opacity(0.18))
+                        .frame(width: fittedSize.width, height: 16)
+                        .offset(y: max(0, min(fittedSize.height - 16, fittedSize.height * item.focusRatioFromTop - 8)))
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+        }
+        .frame(width: cardW, height: cardH)
+        .vellumGlassRounded(VellumPalette.Radius.medium, interactive: false)
+        .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
+        .position(x: pos.x, y: pos.y)
+    }
+
+    private func multiGridCardBody(_ items: [HoverPeekItem]) -> some View {
+        // Strictly <= 3 items per row; wraps vertically onto multiple rows when >= 4 items!
+        let rows = HoverPeekGeometry.partitionGridRows(count: items.count, maxPerRow: 3)
+        let maxCols = max(1, rows.map(\.count).max() ?? 2)
+        let outerPad: CGFloat = 10
+        let cellGap: CGFloat = 8
+        let topBarH: CGFloat = 26
+        let cellHeaderH: CGFloat = 19
+
+        let maxAllowedGridW = max(320, min(1120, paneSize.width * 0.94) - outerPad * 2)
+        let idealCellW: CGFloat = maxCols == 2 ? 430 : 340
+        let gridW = min(maxAllowedGridW, CGFloat(maxCols) * idealCellW + CGFloat(maxCols - 1) * cellGap)
+        let baseCellW = max(140, (gridW - CGFloat(maxCols - 1) * cellGap) / CGFloat(maxCols))
+
+        let rawRowImgHeights: [CGFloat] = rows.map { rowIndices in
+            var rowMax: CGFloat = 80
+            for idx in rowIndices {
+                let it = items[idx]
+                let sz = it.previewImage.size
+                let asp = (sz.width > 1 && sz.height > 1) ? (sz.width / sz.height) : 1.5
+                let minH: CGFloat = it.targetKind == .equation ? 46 : 115
+                let naturalH = min(390, max(minH, (baseCellW - 8) / max(0.28, asp)))
+                if naturalH > rowMax { rowMax = naturalH }
+            }
+            return rowMax
+        }
+
+        let maxViewportCardH = max(240, min(820, paneSize.height * 0.84 - topChromeHeight * 0.35))
+        let maxContentH = max(180, maxViewportCardH - topBarH - outerPad - 6)
+        let unscaledContentH = rawRowImgHeights.reduce(0, +)
+            + CGFloat(rows.count) * (cellHeaderH + 10)
+            + CGFloat(max(0, rows.count - 1)) * cellGap
+
+        // Gently scale row heights down so 2-row and 3-row grids fit cleanly without clipping
+        let scaleDown: CGFloat = {
+            guard unscaledContentH > maxContentH else { return 1.0 }
+            let chromePerRow = CGFloat(rows.count) * (cellHeaderH + 10) + CGFloat(max(0, rows.count - 1)) * cellGap
+            let availImgSum = max(CGFloat(rows.count) * 115, maxContentH - chromePerRow)
+            let rawImgSum = max(1, rawRowImgHeights.reduce(0, +))
+            return max(0.50, min(1.0, availImgSum / rawImgSum))
+        }()
+
+        let finalRowImgHeights = rawRowImgHeights.map { max(52, ($0 * scaleDown).rounded()) }
+        let totalRowsContentH = finalRowImgHeights.reduce(0, +)
+            + CGFloat(rows.count) * (cellHeaderH + 10)
+            + CGFloat(max(0, rows.count - 1)) * cellGap
+        let visibleContentH = min(maxContentH, totalRowsContentH)
+
+        let cardW = gridW + outerPad * 2
+        let cardH = visibleContentH + topBarH + outerPad + 2
+        let pos = clampedPosition(cardW: cardW, cardH: cardH)
+
+        let groupHeaderText: String = {
+            let summary = peek.groupSummaryLabel ?? items.compactMap(\.displayLabel).joined(separator: " · ")
+            return settings.t("\(summary)（并列 \(items.count) 项）", "\(summary) (\(items.count) items)")
+        }()
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Label(groupHeaderText, systemImage: "square.grid.2x2")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, outerPad + 2)
+            .padding(.top, 7)
+
+            let rowsGrid = VStack(alignment: .center, spacing: cellGap) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, rowIndices in
+                    let imgH = finalRowImgHeights[rIdx]
+                    HStack(alignment: .top, spacing: cellGap) {
+                        ForEach(rowIndices, id: \.self) { itemIdx in
+                            let item = items[itemIdx]
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: iconName(for: item.targetKind))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(itemTitle(item, compact: true))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(height: cellHeaderH)
+                                .padding(.horizontal, 6)
+
+                                Image(nsImage: item.previewImage)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .antialiased(true)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: baseCellW - 8, height: imgH)
+                                    .frame(maxWidth: .infinity)
+                                    .background(Color.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .padding(.horizontal, 4)
+                                    .padding(.bottom, 4)
+                            }
+                            .frame(width: baseCellW)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.primary.opacity(0.045))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if totalRowsContentH > maxContentH + 2 {
+                ScrollView(.vertical, showsIndicators: true) {
+                    rowsGrid
+                }
+                .frame(width: gridW, height: visibleContentH)
+                .padding(.horizontal, outerPad)
+                .padding(.bottom, 6)
+            } else {
+                rowsGrid
+                    .frame(width: gridW, height: visibleContentH)
+                    .padding(.horizontal, outerPad)
+                    .padding(.bottom, 6)
+            }
+        }
+        .frame(width: cardW, height: cardH)
+        .vellumGlassRounded(VellumPalette.Radius.medium, interactive: false)
+        .shadow(color: .black.opacity(0.26), radius: 18, y: 7)
+        .position(x: pos.x, y: pos.y)
     }
 }

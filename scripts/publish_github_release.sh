@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
             cat <<'HELP'
 Usage: ./scripts/publish_github_release.sh [options]
 
-Creates/syncs the Vellum GitHub repository, pushes the main branch and release tag,
+Creates/syncs the Vellum GitHub repository, force-updates main branch and release tag,
 and publishes the GitHub Release with self-contained .dmg and .zip artifacts.
 
 Options:
@@ -64,7 +64,7 @@ fi
 OWNER="$(gh api user -q .login)"
 FULL_REPO="${OWNER}/${REPO_NAME}"
 
-VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/build/Vellum.app/Contents/Info.plist" 2>/dev/null || echo "2.15.0")"
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/build/Vellum.app/Contents/Info.plist" 2>/dev/null || echo "2.16.0")"
 if [[ -z "$TAG" ]]; then
     TAG="v${VERSION}"
 fi
@@ -91,7 +91,7 @@ else
     echo "    Creating ${VISIBILITY#--} repository ${FULL_REPO}..."
     gh repo create "$FULL_REPO" \
         "$VISIBILITY" \
-        --description "Native macOS scientific PDF & graphic asset reader with embedded CoreML DocLayout-YOLO Hover Peek, Live Reload, SyncTeX & Visual Diff"
+        --description "Native macOS scientific PDF & graphic asset reader with MinerU Vector-Snap + CoreML DocLayout-YOLO Hover Peek, 300 DPI Multi-Grid Preview, Live Reload & SyncTeX"
 fi
 
 REPO_HTTPS_URL="$(gh repo view "$FULL_REPO" --json url -q .url).git"
@@ -101,14 +101,16 @@ else
     git remote add origin "$REPO_HTTPS_URL"
 fi
 
-echo "==> [3/4] Pushing main branch & tag ${TAG} to ${FULL_REPO}..."
-if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+echo "==> [3/4] Force-syncing main branch & tag ${TAG} to ${FULL_REPO}..."
+if git rev-parse "$TAG" >/dev/null 2>&1; then
+    git tag -f -a "$TAG" -m "Vellum ${TAG}"
+else
     git tag -a "$TAG" -m "Vellum ${TAG}"
 fi
 
 GH_BIN="$(command -v gh)"
-git -c credential.helper="!${GH_BIN} auth git-credential" push -u origin main
-git -c credential.helper="!${GH_BIN} auth git-credential" push origin "refs/tags/${TAG}" --force
+git -c credential.helper="!${GH_BIN} auth git-credential" push --force -u origin main
+git -c credential.helper="!${GH_BIN} auth git-credential" push --force origin "refs/tags/${TAG}"
 
 echo "==> [4/4] Publishing GitHub Release ${TAG} with self-contained artifacts..."
 ASSETS=()
@@ -120,7 +122,7 @@ if [[ "${#ASSETS[@]}" -eq 0 ]]; then
     exit 1
 fi
 
-TITLE="Vellum ${TAG} — Self-Contained CoreML Layout Engine & Precision Hover Peek"
+TITLE="Vellum ${TAG} — MinerU Vector-Snap Kernel, 300 DPI & Multi-Item Grid Hover Peek"
 NOTES_ARGS=()
 if [[ -f "$NOTES_FILE" ]]; then
     NOTES_ARGS=(--notes-file "$NOTES_FILE")

@@ -5,11 +5,12 @@ import Foundation
 import PDFKit
 
 /// Native Apple Neural Engine / GPU CoreML document layout detector powered by
-/// MinerU's underlying `DocLayout-YOLO (DocStructBench, 1024x1024)` architecture,
-/// fused with vector PDF typography & 1024x1024 grayscale ink-band geometry.
+/// MinerU's `DocLayout-YOLO (DocStructBench, 1024x1024)` architecture fused with
+/// MinerU's (`magic-pdf` / `docvortex`) post-detection PDF Vector-Primitive & Column-Pure
+/// Text-Span Snap Kernel and 1024x1024 grayscale ink-band geometry.
 ///
 /// Packaged directly inside `Vellum.app/Contents/Resources/DocLayoutYOLO.mlmodelc`
-/// so Vellum distributes as a 100% self-contained single-file macOS application.
+/// so Vellum distributes as a 100% self-contained single-file macOS application (~26 MB).
 public final class DocLayoutCoreMLEngine: @unchecked Sendable {
     public static let shared = DocLayoutCoreMLEngine()
 
@@ -45,7 +46,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
     public struct SemanticUnit: Sendable {
         public let kind: HoverPeekTargetKind
         public let numberToken: String?
-        /// Bounding box in raw PDF `.cropBox` space (ready for `page.draw(with: .cropBox)`).
+        /// Bounding box in Upright Display Space (matching `PDFPage.draw(with: .cropBox)` output canvas).
         public let unionRect: CGRect
         public let primaryRect: CGRect
         public let captionRect: CGRect?
@@ -106,8 +107,10 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
 
     private static let inputDimension: Int = 1024
     private static let inputSize: CGFloat = 1024.0
-    /// Compact 4.5pt breathing border around trimmed content per user specification [Q8].
-    private static let compactPadPts: CGFloat = 4.5
+    /// Comfortable 12.5pt breathing margin around Figures & Tables (strictly clamped against headers/footers/prose).
+    public static let floatBreathingMarginPts: CGFloat = 12.5
+    /// Comfortable 8.0pt breathing margin around Displayed Equations (strictly clamped to inter-equation valley midpoint).
+    public static let equationBreathingMarginPts: CGFloat = 8.0
 
     private let modelLock = NSLock()
     private var loadedModel: MLModel?
@@ -116,7 +119,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
     private let cacheLock = NSLock()
     private var pageCache: [String: PageLayoutIndex] = [:]
     private var pageOrder: [String] = []
-    private let maxCachedPages: Int = 192
+    private let maxCachedPages: Int = 256
     private var pageComputeLocks: [String: NSLock] = [:]
 
     private init() {}
@@ -188,16 +191,19 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
     }
 
     private func cacheKey(for page: PDFPage) -> String {
+        let pagePtr = Int(bitPattern: Unmanaged.passUnretained(page).toOpaque())
+        let textLen = page.numberOfCharacters
+        let box = page.bounds(for: .cropBox)
+        let geomSig = "\(Int(box.width.rounded()))x\(Int(box.height.rounded()))#\(textLen)#\(page.rotation)"
         if let doc = page.document {
             let idx = doc.index(for: page)
-            let docPtr = Unmanaged.passUnretained(doc).toOpaque()
+            let docPtr = Int(bitPattern: Unmanaged.passUnretained(doc).toOpaque())
             if let url = doc.documentURL {
-                return "\(url.path)#\(Int(bitPattern: docPtr))#\(idx)"
+                return "\(url.path)#\(docPtr)#\(pagePtr)#\(idx)#\(geomSig)"
             }
-            return "\(Int(bitPattern: docPtr))#\(idx)"
+            return "mem#\(docPtr)#\(pagePtr)#\(idx)#\(geomSig)"
         }
-        let pagePtr = Unmanaged.passUnretained(page).toOpaque()
-        return "page_\(Int(bitPattern: pagePtr))"
+        return "page_\(pagePtr)#\(geomSig)"
     }
 
     public func cachedLayout(for page: PDFPage) -> PageLayoutIndex? {
@@ -278,6 +284,227 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         return rawToUpright(r, rawBounds: rawBounds, rotation: rotation).origin
     }
 
+    // MARK: - MinerU Native CGPDFScanner Vector Path & Image XObject Stream Extractor
+
+    private final class VectorStreamCollector {
+        let rawBounds: CGRect
+        let rotation: Int
+        let upBounds: CGRect
+        var ctmStack: [CGAffineTransform] = [.identity]
+        var currentPath = CGMutablePath()
+        var hasOpenSubpath = false
+        var xObjectRects: [CGRect] = []
+        var vectorBoxes: [CGRect] = []
+        var xObjectResources: CGPDFDictionaryRef?
+
+        init(rawBounds: CGRect, rotation: Int, upBounds: CGRect, xObjectResources: CGPDFDictionaryRef?) {
+            self.rawBounds = rawBounds
+            self.rotation = rotation
+            self.upBounds = upBounds
+            self.xObjectResources = xObjectResources
+        }
+
+        var ctm: CGAffineTransform {
+            get { ctmStack.last ?? .identity }
+            set {
+                if ctmStack.isEmpty {
+                    ctmStack = [newValue]
+                } else {
+                    ctmStack[ctmStack.count - 1] = newValue
+                }
+            }
+        }
+
+        func recordRawBox(_ rawBox: CGRect, isXObject: Bool) {
+            guard rawBox.minX.isFinite, rawBox.minY.isFinite,
+                  rawBox.width.isFinite, rawBox.height.isFinite,
+                  rawBox.width >= 0.4 || rawBox.height >= 0.4 else { return }
+            let clippedRaw = rawBox.insetBy(dx: -0.4, dy: -0.4).intersection(rawBounds)
+            guard !clippedRaw.isNull, clippedRaw.width >= 0.5, clippedRaw.height >= 0.5 else { return }
+            if clippedRaw.width >= rawBounds.width * 0.93 && clippedRaw.height >= rawBounds.height * 0.93 {
+                return
+            }
+            let up = DocLayoutCoreMLEngine.rawToUpright(clippedRaw, rawBounds: rawBounds, rotation: rotation)
+                .intersection(upBounds)
+            guard !up.isNull, up.width >= 0.5, up.height >= 0.5 else { return }
+            if isXObject {
+                xObjectRects.append(up)
+            } else {
+                vectorBoxes.append(up)
+            }
+        }
+
+        func flushPath(painted: Bool) {
+            if painted && hasOpenSubpath && !currentPath.isEmpty {
+                let b = currentPath.boundingBoxOfPath
+                recordRawBox(b, isXObject: false)
+            }
+            currentPath = CGMutablePath()
+            hasOpenSubpath = false
+        }
+    }
+
+    nonisolated(unsafe) private static let pdfOperatorTable: CGPDFOperatorTableRef = {
+        let tbl = CGPDFOperatorTableCreate()!
+        func popReal(_ s: CGPDFScannerRef) -> CGFloat? {
+            var v: CGPDFReal = 0
+            return CGPDFScannerPopNumber(s, &v) ? CGFloat(v) : nil
+        }
+
+        CGPDFOperatorTableSetCallback(tbl, "q") { _, info in
+            guard let info else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            col.ctmStack.append(col.ctm)
+        }
+        CGPDFOperatorTableSetCallback(tbl, "Q") { _, info in
+            guard let info else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            if col.ctmStack.count > 1 { col.ctmStack.removeLast() }
+        }
+        CGPDFOperatorTableSetCallback(tbl, "cm") { s, info in
+            guard let info,
+                  let f = popReal(s), let e = popReal(s),
+                  let d = popReal(s), let c = popReal(s),
+                  let b = popReal(s), let a = popReal(s) else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            let m = CGAffineTransform(a: a, b: b, c: c, d: d, tx: e, ty: f)
+            col.ctm = m.concatenating(col.ctm)
+        }
+
+        CGPDFOperatorTableSetCallback(tbl, "m") { s, info in
+            guard let info, let y = popReal(s), let x = popReal(s) else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            col.currentPath.move(to: CGPoint(x: x, y: y), transform: col.ctm)
+            col.hasOpenSubpath = true
+        }
+        CGPDFOperatorTableSetCallback(tbl, "l") { s, info in
+            guard let info, let y = popReal(s), let x = popReal(s) else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            if !col.hasOpenSubpath {
+                col.currentPath.move(to: CGPoint(x: x, y: y), transform: col.ctm)
+                col.hasOpenSubpath = true
+            } else {
+                col.currentPath.addLine(to: CGPoint(x: x, y: y), transform: col.ctm)
+            }
+        }
+        CGPDFOperatorTableSetCallback(tbl, "c") { s, info in
+            guard let info,
+                  let y3 = popReal(s), let x3 = popReal(s),
+                  let y2 = popReal(s), let x2 = popReal(s),
+                  let y1 = popReal(s), let x1 = popReal(s) else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            guard col.hasOpenSubpath else { return }
+            col.currentPath.addCurve(
+                to: CGPoint(x: x3, y: y3),
+                control1: CGPoint(x: x1, y: y1),
+                control2: CGPoint(x: x2, y: y2),
+                transform: col.ctm
+            )
+        }
+        CGPDFOperatorTableSetCallback(tbl, "re") { s, info in
+            guard let info,
+                  let h = popReal(s), let w = popReal(s),
+                  let y = popReal(s), let x = popReal(s) else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            col.currentPath.addRect(CGRect(x: x, y: y, width: w, height: h), transform: col.ctm)
+            col.hasOpenSubpath = true
+        }
+
+        for op in ["S", "s", "f", "F", "f*", "B", "B*", "b", "b*"] {
+            CGPDFOperatorTableSetCallback(tbl, op) { _, info in
+                guard let info else { return }
+                Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue().flushPath(painted: true)
+            }
+        }
+        CGPDFOperatorTableSetCallback(tbl, "n") { _, info in
+            guard let info else { return }
+            Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue().flushPath(painted: false)
+        }
+
+        CGPDFOperatorTableSetCallback(tbl, "Do") { s, info in
+            guard let info else { return }
+            var namePtr: UnsafePointer<CChar>?
+            guard CGPDFScannerPopName(s, &namePtr), let namePtr else { return }
+            let col = Unmanaged<VectorStreamCollector>.fromOpaque(info).takeUnretainedValue()
+            if let xObjs = col.xObjectResources {
+                var streamRef: CGPDFStreamRef?
+                if CGPDFDictionaryGetStream(xObjs, namePtr, &streamRef),
+                   let streamRef,
+                   let dict = CGPDFStreamGetDictionary(streamRef) {
+                    var subtypePtr: UnsafePointer<CChar>?
+                    if CGPDFDictionaryGetName(dict, "Subtype", &subtypePtr),
+                       let subtypePtr {
+                        let subtype = String(cString: subtypePtr)
+                        if subtype == "Image" {
+                            let unitBox = CGRect(x: 0, y: 0, width: 1, height: 1).applying(col.ctm)
+                            col.recordRawBox(unitBox, isXObject: true)
+                            return
+                        } else if subtype == "Form" {
+                            var bboxArr: CGPDFArrayRef?
+                            if CGPDFDictionaryGetArray(dict, "BBox", &bboxArr),
+                               let bboxArr, CGPDFArrayGetCount(bboxArr) == 4 {
+                                var x0: CGPDFReal = 0, y0: CGPDFReal = 0, x1: CGPDFReal = 0, y1: CGPDFReal = 0
+                                if CGPDFArrayGetNumber(bboxArr, 0, &x0),
+                                   CGPDFArrayGetNumber(bboxArr, 1, &y0),
+                                   CGPDFArrayGetNumber(bboxArr, 2, &x1),
+                                   CGPDFArrayGetNumber(bboxArr, 3, &y1) {
+                                    let rawForm = CGRect(x: min(x0, x1), y: min(y0, y1), width: abs(x1 - x0), height: abs(y1 - y0))
+                                    let transformed = rawForm.applying(col.ctm)
+                                    if transformed.width < col.rawBounds.width * 0.90 || transformed.height < col.rawBounds.height * 0.90 {
+                                        col.recordRawBox(transformed, isXObject: true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return tbl
+    }()
+
+    private func extractPDFStreamPrimitives(
+        from page: PDFPage,
+        rawBounds: CGRect,
+        rotation: Int,
+        upBounds: CGRect,
+        hardExclusions: [CGRect]
+    ) -> (xObjects: [CGRect], vectorPaths: [CGRect]) {
+        guard let cgPage = page.pageRef else { return ([], []) }
+        var xObjectDict: CGPDFDictionaryRef?
+        if let pageDict = cgPage.dictionary {
+            var resDict: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(pageDict, "Resources", &resDict), let resDict {
+                _ = CGPDFDictionaryGetDictionary(resDict, "XObject", &xObjectDict)
+            }
+        }
+
+        let collector = VectorStreamCollector(
+            rawBounds: rawBounds,
+            rotation: rotation,
+            upBounds: upBounds,
+            xObjectResources: xObjectDict
+        )
+        let contentStream = CGPDFContentStreamCreateWithPage(cgPage)
+        defer { CGPDFContentStreamRelease(contentStream) }
+
+        let unmanaged = Unmanaged.passUnretained(collector)
+        let scanner = CGPDFScannerCreate(contentStream, Self.pdfOperatorTable, unmanaged.toOpaque())
+        defer { CGPDFScannerRelease(scanner) }
+        _ = CGPDFScannerScan(scanner)
+
+        let cleanXObjs = collector.xObjectRects.filter { r in
+            r.width >= 8.0 && r.height >= 8.0 && !Self.overlapsAny(r, zones: hardExclusions, minRatio: 0.25)
+        }
+        let cleanVectors = collector.vectorBoxes.filter { r in
+            (r.width >= 2.0 || r.height >= 2.0) &&
+                r.width <= upBounds.width * 0.94 &&
+                r.height <= upBounds.height * 0.90 &&
+                !Self.overlapsAny(r, zones: hardExclusions, minRatio: 0.25)
+        }
+        return (cleanXObjs, cleanVectors)
+    }
+
     // MARK: - Main Page Layout Indexing
 
     public func layoutIndex(for page: PDFPage) -> PageLayoutIndex? {
@@ -353,11 +580,22 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 padY: padY
             )
 
-            let allLines = extractPDFTextLines(from: page, rawBounds: rawBounds, rotation: pageRot, upBounds: upBounds)
-            let hardExclusions = buildHardNoiseExclusions(boxes: rawBoxes, lines: allLines, upBounds: upBounds, pageRotation: pageRot)
+            let allLines = extractPDFTextLines(
+                from: page,
+                rawBounds: rawBounds,
+                rotation: pageRot,
+                upBounds: upBounds,
+                gray: grayMap
+            )
+            let hardExclusions = buildHardNoiseExclusions(
+                boxes: rawBoxes,
+                lines: allLines,
+                upBounds: upBounds,
+                pageRotation: pageRot
+            )
             let cleanLines = allLines.filter { !Self.overlapsAny($0.rect, zones: hardExclusions, minRatio: 0.25) }
 
-            let enrichedBoxes = attachPDFText(
+            var enrichedBoxes = attachPDFText(
                 to: rawBoxes,
                 page: page,
                 rawBounds: rawBounds,
@@ -365,11 +603,27 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 cleanLines: cleanLines,
                 hardExclusions: hardExclusions
             )
+            enrichedBoxes = synthesizeMissingVectorCaptions(
+                existingBoxes: enrichedBoxes,
+                cleanLines: cleanLines,
+                upBounds: upBounds
+            )
+
+            let streamPrimitives = extractPDFStreamPrimitives(
+                from: page,
+                rawBounds: rawBounds,
+                rotation: pageRot,
+                upBounds: upBounds,
+                hardExclusions: hardExclusions
+            )
+
             let builtUnits = assembleSemanticUnits(
                 boxes: enrichedBoxes,
                 cleanLines: cleanLines,
                 allLines: allLines,
                 hardExclusions: hardExclusions,
+                xObjectRects: streamPrimitives.xObjects,
+                vectorPathRects: streamPrimitives.vectorPaths,
                 gray: grayMap,
                 upBounds: upBounds,
                 rawBounds: rawBounds,
@@ -473,8 +727,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         ctx.interpolationQuality = .high
         ctx.translateBy(x: padX, y: padY)
         ctx.scaleBy(x: scale, y: scale)
-        // `PDFPage.draw(with: .cropBox, to:)` already applies `page.rotation` internally and renders
-        // directly into Upright Display Space `(0, 0, upSize.width, upSize.height)`.
         if rotation == 0 {
             ctx.translateBy(x: -rawBounds.minX, y: -rawBounds.minY)
         }
@@ -484,7 +736,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         page.displaysAnnotations = prevAnnot
         ctx.restoreGState()
 
-        // Extract top-down 1024x1024 luminance array in ~0.3ms for Zero-Ink-Crossing & equation ink-band splitting
         var grayPixels = [UInt8](repeating: 255, count: Self.inputDimension * Self.inputDimension)
         let rawBytes = baseAddr.assumingMemoryBound(to: UInt8.self)
         grayPixels.withUnsafeMutableBufferPointer { dst in
@@ -493,7 +744,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 let dstBase = r * Self.inputDimension
                 for c in 0..<Self.inputDimension {
                     let p = c * 4
-                    // BGRA little-endian: B=0, G=1, R=2
                     let b = Int(rowPtr[p])
                     let g = Int(rowPtr[p + 1])
                     let red = Int(rowPtr[p + 2])
@@ -633,39 +883,162 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         return kept
     }
 
-    // MARK: - 3. Hard Running-Header / Footer / Watermark / Review-Line-Number Exclusion [Q1]
+    // MARK: - 3. Column-Pure Vector Text-Line Extraction & Hard Noise Exclusion
+
+    private static func findVerticalWhiteGutterX(
+        yMin: CGFloat,
+        yMax: CGFloat,
+        upBounds: CGRect,
+        gray: LetterboxGrayscale
+    ) -> CGFloat? {
+        guard yMax > yMin + 1.5, upBounds.width >= 380, upBounds.width <= upBounds.height * 1.05 else {
+            return nil
+        }
+        let rTop = gray.uprightYToRow(yMax)
+        let rBot = max(rTop, gray.uprightYToRow(yMin))
+        let cStart = gray.uprightXToCol(upBounds.width * 0.43)
+        let cEnd = max(cStart + 2, gray.uprightXToCol(upBounds.width * 0.57))
+        let minWhiteCols = max(2, Int((5.0 * gray.scale).rounded(.down)))
+
+        var runStart = -1
+        var bestStart = -1
+        var bestLen = 0
+        for c in cStart...cEnd {
+            var hasInk = false
+            for r in rTop...rBot where gray.pixels[r * 1024 + c] < 248 {
+                hasInk = true
+                break
+            }
+            if !hasInk {
+                if runStart < 0 { runStart = c }
+                let len = c - runStart + 1
+                if len > bestLen {
+                    bestLen = len
+                    bestStart = runStart
+                }
+            } else {
+                runStart = -1
+            }
+        }
+        guard bestLen >= minWhiteCols, bestStart >= 0 else { return nil }
+        let midCol = CGFloat(bestStart) + CGFloat(bestLen) * 0.5
+        return (midCol - gray.padX) / gray.scale
+    }
 
     private func extractPDFTextLines(
         from page: PDFPage,
         rawBounds: CGRect,
         rotation: Int,
-        upBounds: CGRect
+        upBounds: CGRect,
+        gray: LetterboxGrayscale
     ) -> [PDFTextLine] {
         guard let rawSelections = page.selection(for: rawBounds)?.selectionsByLine(),
               !rawSelections.isEmpty else {
             return []
         }
-        var lines: [PDFTextLine] = []
-        lines.reserveCapacity(rawSelections.count)
-        for sel in rawSelections {
-            let rawRect = sel.bounds(for: page).intersection(rawBounds)
-            guard !rawRect.isNull, rawRect.width > 0.8, rawRect.height > 0.8 else { continue }
-            let uRect = Self.rawToUpright(rawRect, rawBounds: rawBounds, rotation: rotation).intersection(upBounds)
-            guard !uRect.isNull, uRect.width > 0.8, uRect.height > 1.2 else { continue }
-            guard let raw = sel.string else { continue }
-            let cleaned = raw
+
+        func cleanString(_ raw: String?) -> String {
+            guard let raw else { return "" }
+            return raw
                 .replacingOccurrences(of: "\u{00A0}", with: " ")
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
-            guard !cleaned.isEmpty else { continue }
-            lines.append(PDFTextLine(text: cleaned, rect: uRect, rawRect: rawRect))
         }
-        return lines
+
+        var rawFragments: [PDFTextLine] = []
+        rawFragments.reserveCapacity(rawSelections.count + 16)
+
+        for sel in rawSelections {
+            let rawRect = sel.bounds(for: page).intersection(rawBounds)
+            guard !rawRect.isNull, rawRect.width > 0.6, rawRect.height > 0.6 else { continue }
+            let uRect = Self.rawToUpright(rawRect, rawBounds: rawBounds, rotation: rotation).intersection(upBounds)
+            guard !uRect.isNull, uRect.width > 0.6, uRect.height > 1.0 else { continue }
+            let cleaned = cleanString(sel.string)
+            guard !cleaned.isEmpty else { continue }
+
+            if rotation == 0,
+               uRect.minX < upBounds.midX - 22.0,
+               uRect.maxX > upBounds.midX + 22.0,
+               let gutterX = Self.findVerticalWhiteGutterX(
+                   yMin: max(upBounds.minY + 10.0, uRect.minY - 10.0),
+                   yMax: min(upBounds.maxY - 10.0, uRect.maxY + 10.0),
+                   upBounds: upBounds,
+                   gray: gray
+               ),
+               uRect.minX < gutterX - 6.0,
+               uRect.maxX > gutterX + 6.0 {
+                let leftUp = CGRect(x: uRect.minX - 1.0, y: uRect.minY - 0.5, width: max(2.0, gutterX - uRect.minX), height: uRect.height + 1.0)
+                let rightUp = CGRect(x: gutterX + 1.0, y: uRect.minY - 0.5, width: max(2.0, uRect.maxX - gutterX), height: uRect.height + 1.0)
+                let leftRaw = Self.uprightToRaw(leftUp, rawBounds: rawBounds, rotation: rotation)
+                let rightRaw = Self.uprightToRaw(rightUp, rawBounds: rawBounds, rotation: rotation)
+                var didSplit = false
+                if let lSel = page.selection(for: leftRaw) {
+                    let lStr = cleanString(lSel.string)
+                    let lrRaw = lSel.bounds(for: page).intersection(rawBounds)
+                    let lrUp = Self.rawToUpright(lrRaw, rawBounds: rawBounds, rotation: rotation).intersection(upBounds)
+                    if !lStr.isEmpty && !lrUp.isNull && lrUp.width > 0.6 && lrUp.maxX <= gutterX + 4.5 {
+                        rawFragments.append(PDFTextLine(text: lStr, rect: lrUp, rawRect: lrRaw))
+                        didSplit = true
+                    }
+                }
+                if let rSel = page.selection(for: rightRaw) {
+                    let rStr = cleanString(rSel.string)
+                    let rrRaw = rSel.bounds(for: page).intersection(rawBounds)
+                    let rrUp = Self.rawToUpright(rrRaw, rawBounds: rawBounds, rotation: rotation).intersection(upBounds)
+                    if !rStr.isEmpty && !rrUp.isNull && rrUp.width > 0.6 && rrUp.minX >= gutterX - 4.5 {
+                        rawFragments.append(PDFTextLine(text: rStr, rect: rrUp, rawRect: rrRaw))
+                        didSplit = true
+                    }
+                }
+                if didSplit { continue }
+            }
+
+            rawFragments.append(PDFTextLine(text: cleaned, rect: uRect, rawRect: rawRect))
+        }
+
+        guard rawFragments.count > 1 else { return rawFragments }
+
+        let sorted = rawFragments.sorted {
+            if abs($0.rect.midY - $1.rect.midY) > 3.8 {
+                return $0.rect.midY > $1.rect.midY
+            }
+            return $0.rect.minX < $1.rect.minX
+        }
+
+        var merged: [PDFTextLine] = []
+        merged.reserveCapacity(sorted.count)
+        for frag in sorted {
+            if let last = merged.last {
+                let maxH = max(last.rect.height, frag.rect.height)
+                let sameBaseline = abs(last.rect.midY - frag.rect.midY) <= max(3.4, maxH * 0.46)
+                let hGap = frag.rect.minX - last.rect.maxX
+                let crossesCenterGutter: Bool = {
+                    guard last.rect.maxX <= upBounds.midX + 6.0 && frag.rect.minX >= upBounds.midX - 6.0 else {
+                        return false
+                    }
+                    return Self.findVerticalWhiteGutterX(
+                        yMin: max(upBounds.minY + 8.0, min(last.rect.minY, frag.rect.minY) - 8.0),
+                        yMax: min(upBounds.maxY - 8.0, max(last.rect.maxY, frag.rect.maxY) + 8.0),
+                        upBounds: upBounds,
+                        gray: gray
+                    ) != nil
+                }()
+                if sameBaseline && hGap >= -3.5 && hGap <= 10.5 && !crossesCenterGutter {
+                    let combinedText = hGap > 1.1 ? (last.text + " " + frag.text) : (last.text + frag.text)
+                    merged[merged.count - 1] = PDFTextLine(
+                        text: combinedText,
+                        rect: last.rect.union(frag.rect),
+                        rawRect: last.rawRect.union(frag.rawRect)
+                    )
+                    continue
+                }
+            }
+            merged.append(frag)
+        }
+        return merged
     }
 
-    /// Builds absolute hard-subtract exclusion rectangles for running headers, footers, page numbers,
-    /// rotated side download watermarks, and manuscript review line numbers per user rule [Q1].
     private func buildHardNoiseExclusions(
         boxes: [DetectedBox],
         lines: [PDFTextLine],
@@ -688,7 +1061,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             let r = line.rect
             let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // 1. Vertical outer-margin watermarks, sidebars, & rotated running headers/page numbers on 90°/270° landscape pages
             let isOuterSideMargin = r.maxX <= 56.0 || r.minX >= upBounds.maxX - 56.0
             let isSidePageNum = t.range(of: #"^(?:S?\d{1,4}|[ivxlcdm]{1,5})$"#, options: [.regularExpression, .caseInsensitive]) != nil
             if isOuterSideMargin && r.width < 19.5 && (r.height > 22.0 || (isSidePageNum && (r.maxX <= 46.0 || r.minX >= upBounds.maxX - 46.0))) {
@@ -696,18 +1068,15 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 continue
             }
 
-            // On 90°/270° rotated pages, running headers & page numbers sit on the left/right margins, NOT top/bottom!
             if !isLandscapeRotated {
-                let isCaptionHead = Self.extractFloatNumber(from: t, kind: .figure) != nil ||
-                    Self.extractFloatNumber(from: t, kind: .table) != nil
+                let isCaptionHead = Self.isFormalCaptionHeaderLine(t, kind: .figure) != nil ||
+                    Self.isFormalCaptionHeaderLine(t, kind: .table) != nil
 
-                // 2. Top running header ("G. Capson-Tojo et al.   Water Research 229 (2023) 11940...")
                 if !isCaptionHead && r.minY >= topHeaderFloorY && r.height < 19.5 {
                     hard.append(r)
                     continue
                 }
 
-                // 3. Bottom running footer & standalone page numbers
                 let isFootnoteStart = t.range(of: #"^(?:[\*\†\‡\§¶]|Note[s]?[:\.\s]|Source[s]?[:\.\s]|注[:：\s]|[a-d1-6][\s\.\)]|[1-6][A-Z])"#, options: .regularExpression) != nil
                 let isStandalonePageNum = r.maxY <= pageNumberCeilY && r.height < 20.0 &&
                     t.range(of: #"^(?:S?\d{1,4}|[ivxlcdm]{1,5}|-\s*\d{1,4}\s*-|Page\s+\d+(?:\s+of\s+\d+)?)$"#, options: [.regularExpression, .caseInsensitive]) != nil
@@ -717,7 +1086,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 }
             }
 
-            // 4. Candidate manuscript review line numbers along outer left/right margins
             if r.width < 22.0 && r.height < 16.0 && t.range(of: #"^\d{1,4}$"#, options: .regularExpression) != nil {
                 if r.maxX <= 52.0 {
                     leftMarginNumbers.append(r)
@@ -727,7 +1095,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             }
         }
 
-        // If >= 4 review line numbers stack along the left or right margin, hard-exclude that entire column strip
         if leftMarginNumbers.count >= 4 {
             hard.append(contentsOf: leftMarginNumbers)
         }
@@ -761,15 +1128,17 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             if box.regionClass == .abandon {
                 return box
             }
-            let expanded = box.rect.insetBy(dx: -4.0, dy: -2.5)
+            let isCaptionLike = [.figureCaption, .tableCaption, .tableFootnote, .formulaCaption].contains(box.regionClass)
+            let expanded = box.rect.insetBy(dx: isCaptionLike ? -12.0 : -4.5, dy: -3.5)
             let matched = cleanLines.filter { line in
                 let inter = expanded.intersection(line.rect)
                 guard !inter.isNull else { return false }
                 let lineArea = max(1.0, line.rect.width * line.rect.height)
-                if line.rect.width > box.rect.width * 1.32 + 28.0 {
+                let boxOverlap = (inter.width * inter.height) / max(1.0, min(lineArea, box.rect.width * box.rect.height))
+                if !isCaptionLike && line.rect.width > box.rect.width * 1.45 + 36.0 {
                     return false
                 }
-                return (inter.width * inter.height) / lineArea >= 0.35
+                return (inter.width * inter.height) / lineArea >= 0.28 || (isCaptionLike && boxOverlap >= 0.42 && inter.height >= line.rect.height * 0.45)
             }
             .sorted { a, b in
                 if abs(a.rect.midY - b.rect.midY) > 4.0 { return a.rect.midY > b.rect.midY }
@@ -792,13 +1161,12 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 }
             }
 
-            if [.figureCaption, .tableCaption, .tableFootnote, .formulaCaption].contains(box.regionClass),
-               !matched.isEmpty {
+            if isCaptionLike, !matched.isEmpty {
                 for m in matched {
                     refinedRect = refinedRect.union(m.rect)
                 }
             } else if box.regionClass == .table, !matched.isEmpty {
-                for m in matched where m.rect.width <= box.rect.width + 14.0 {
+                for m in matched where m.rect.width <= box.rect.width + 24.0 {
                     refinedRect = refinedRect.union(m.rect)
                 }
             }
@@ -811,7 +1179,148 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - 4. Semantic Unit Assembly (Whole-Figure [Q4], Whole-Table [Q2/Q3], Ink-Band Equations [Q5/Q6/Q7])
+    private func synthesizeMissingVectorCaptions(
+        existingBoxes: [DetectedBox],
+        cleanLines: [PDFTextLine],
+        upBounds: CGRect
+    ) -> [DetectedBox] {
+        guard !cleanLines.isEmpty else { return existingBoxes }
+        var updated = existingBoxes
+        var synthesizedCaps: [DetectedBox] = []
+
+        let sortedLines = cleanLines.sorted {
+            if abs($0.rect.midY - $1.rect.midY) > 3.8 { return $0.rect.midY > $1.rect.midY }
+            return $0.rect.minX < $1.rect.minX
+        }
+
+        func isMidParagraphWrappedReference(_ cand: PDFTextLine) -> Bool {
+            sortedLines.contains { prev in
+                guard prev.rect.midY > cand.rect.midY + 1.0 else { return false }
+                let vGap = prev.rect.minY - cand.rect.maxY
+                guard vGap >= -1.8 && vGap <= max(6.2, cand.rect.height * 0.70) else { return false }
+                guard abs(prev.rect.height - cand.rect.height) <= 1.1 else { return false }
+                guard abs(prev.rect.minX - cand.rect.minX) <= 24.0 else { return false }
+                let prevIsCap = Self.isFormalCaptionHeaderLine(prev.text, kind: .figure) != nil ||
+                    Self.isFormalCaptionHeaderLine(prev.text, kind: .table) != nil
+                if prevIsCap { return false }
+                return Self.plainAlphabeticWordCount(prev.text) >= 3 || Self.cjkCount(prev.text) >= 5
+            }
+        }
+
+        for line in sortedLines {
+            let matchedKindAndNum: (kind: HoverPeekTargetKind, num: String)? = {
+                if let n = Self.isFormalCaptionHeaderLine(line.text, kind: .figure) {
+                    return (.figure, n)
+                }
+                if let n = Self.isFormalCaptionHeaderLine(line.text, kind: .table) {
+                    return (.table, n)
+                }
+                return nil
+            }()
+            guard let (kind, num) = matchedKindAndNum else { continue }
+            if isMidParagraphWrappedReference(line) { continue }
+            let targetClass: RegionClass = (kind == .figure) ? .figureCaption : .tableCaption
+
+            if let existingIdx = updated.firstIndex(where: {
+                $0.regionClass == targetClass && !$0.rect.insetBy(dx: -8.0, dy: -5.0).intersection(line.rect).isNull
+            }) {
+                let old = updated[existingIdx]
+                let mergedText = old.extractedText.isEmpty ? line.text : old.extractedText
+                updated[existingIdx] = DetectedBox(
+                    regionClass: old.regionClass,
+                    confidence: old.confidence,
+                    rect: old.rect.union(line.rect),
+                    extractedText: mergedText
+                )
+                continue
+            }
+
+            if synthesizedCaps.contains(where: { !$0.rect.insetBy(dx: -4.0, dy: -4.0).intersection(line.rect).isNull }) {
+                continue
+            }
+
+            var capLines: [PDFTextLine] = [line]
+            var curRect = line.rect
+            var lastMinY = line.rect.minY
+            let isBareHeader = line.text.count <= 16
+            var refH = line.rect.height
+            let sameColBelow = sortedLines.filter {
+                $0.rect.maxY < line.rect.maxY - 0.8 &&
+                    (abs($0.rect.minX - line.rect.minX) <= 42.0 || abs($0.rect.midX - line.rect.midX) <= 46.0)
+            }
+            for (i, cand) in sameColBelow.enumerated() {
+                let gap = lastMinY - cand.rect.maxY
+                let maxGap = (i == 0 && isBareHeader) ? max(11.5, refH * 1.15) : max(7.2, refH * 0.82)
+                if gap > maxGap || gap < -refH { break }
+                if let otherF = Self.isFormalCaptionHeaderLine(cand.text, kind: .figure), otherF.caseInsensitiveCompare(num) != .orderedSame || kind != .figure {
+                    break
+                }
+                if let otherT = Self.isFormalCaptionHeaderLine(cand.text, kind: .table), otherT.caseInsensitiveCompare(num) != .orderedSame || kind != .table {
+                    break
+                }
+                if cand.rect.height > refH + 1.6 && !(i == 0 && isBareHeader) { break }
+                if kind == .table, updated.contains(where: { $0.regionClass == .table && !$0.rect.intersection(cand.rect).isNull && !isBareHeader }) {
+                    break
+                }
+                capLines.append(cand)
+                curRect = curRect.union(cand.rect)
+                lastMinY = min(lastMinY, cand.rect.minY)
+                if i == 0 && isBareHeader { refH = cand.rect.height }
+            }
+
+            let joinedText = capLines.map(\.text).joined(separator: " ")
+            synthesizedCaps.append(DetectedBox(
+                regionClass: targetClass,
+                confidence: 0.92,
+                rect: curRect.intersection(upBounds),
+                extractedText: joinedText
+            ))
+        }
+
+        if !synthesizedCaps.isEmpty {
+            updated.append(contentsOf: synthesizedCaps)
+        }
+        return stripCaptionOverlapsFromPlainText(boxes: updated)
+    }
+
+    private func stripCaptionOverlapsFromPlainText(boxes: [DetectedBox]) -> [DetectedBox] {
+        let captionRects = boxes
+            .filter { $0.regionClass == .figureCaption || $0.regionClass == .tableCaption }
+            .map(\.rect)
+        guard !captionRects.isEmpty else { return boxes }
+
+        var cleaned: [DetectedBox] = []
+        cleaned.reserveCapacity(boxes.count)
+        for box in boxes {
+            guard box.regionClass == .plainText else {
+                cleaned.append(box)
+                continue
+            }
+            var r = box.rect
+            var dropEntirely = false
+            for cap in captionRects {
+                let inter = r.intersection(cap.insetBy(dx: -3.0, dy: -2.0))
+                guard !inter.isNull else { continue }
+                let boxArea = max(1.0, r.width * r.height)
+                if (inter.width * inter.height) >= boxArea * 0.45 {
+                    dropEntirely = true
+                    break
+                }
+                if cap.midY > r.midY && cap.minY > r.minY + 10.0 {
+                    r = CGRect(x: r.minX, y: r.minY, width: r.width, height: max(4.0, cap.minY - 2.5 - r.minY))
+                } else if cap.midY < r.midY && r.maxY > cap.maxY + 10.0 {
+                    let newMinY = cap.maxY + 2.5
+                    r = CGRect(x: r.minX, y: newMinY, width: r.width, height: max(4.0, r.maxY - newMinY))
+                }
+            }
+            if !dropEntirely && r.height >= 6.0 && r.width >= 10.0 {
+                cleaned.append(DetectedBox(regionClass: .plainText, confidence: box.confidence, rect: r, extractedText: box.extractedText))
+            }
+        }
+        return cleaned
+    }
+
+    // MARK: - 4. Semantic Unit Assembly
 
     private func coalesceAdjacentCaptions(_ captions: [DetectedBox], kind: HoverPeekTargetKind) -> [DetectedBox] {
         guard captions.count > 1 else { return captions }
@@ -823,10 +1332,10 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 for j in (i + 1)..<list.count {
                     let a = list[i], b = list[j]
                     let hOverlap = horizontalOverlapRatio(a.rect, b.rect)
-                    let leftAligned = abs(a.rect.minX - b.rect.minX) <= 28.0
-                    guard hOverlap >= 0.45 || leftAligned else { continue }
+                    let leftAligned = abs(a.rect.minX - b.rect.minX) <= 32.0
+                    guard hOverlap >= 0.42 || leftAligned else { continue }
                     let vGap = max(0, max(a.rect.minY - b.rect.maxY, b.rect.minY - a.rect.maxY))
-                    guard vGap <= 11.0 else { continue }
+                    guard vGap <= 11.5 else { continue }
 
                     let numA = Self.extractFloatNumber(from: a.extractedText, kind: kind)
                     let numB = Self.extractFloatNumber(from: b.extractedText, kind: kind)
@@ -849,31 +1358,38 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         return list
     }
 
-    /// Ensures 100% of even very long 25-35 line Nature/Cell captions are captured per user rule [Q4].
     private func growFullVectorCaptionRect(
         seedRect: CGRect,
         cleanLines: [PDFTextLine],
         stopBelowAt rectsBelow: [CGRect]
     ) -> CGRect {
         var grown = seedRect
+        let seedMatched = cleanLines.filter { line in
+            let vInter = min(grown.maxY + 2.0, line.rect.maxY) - max(grown.minY - 2.0, line.rect.minY)
+            guard vInter >= min(grown.height, line.rect.height) * 0.42 else { return false }
+            return horizontalOverlapRatio(line.rect, grown) >= 0.35 || abs(line.rect.minX - grown.minX) <= 24.0
+        }
+        for m in seedMatched {
+            grown = grown.union(m.rect)
+        }
+
         let candidates = cleanLines
-            .filter { $0.rect.maxY <= grown.minY + 3.0 && horizontalOverlapRatio($0.rect, grown) >= 0.35 }
+            .filter { $0.rect.maxY <= grown.minY + 3.5 && (horizontalOverlapRatio($0.rect, grown) >= 0.30 || abs($0.rect.minX - grown.minX) <= 32.0) }
             .sorted { $0.rect.maxY > $1.rect.maxY }
 
         var lastMinY = grown.minY
-        let refLines = cleanLines.filter { !$0.rect.intersection(seedRect).isNull }
+        let refLines = seedMatched.isEmpty ? cleanLines.filter { !$0.rect.intersection(seedRect).isNull } : seedMatched
         let refHeight = refLines.map(\.rect.height).sorted().dropFirst(refLines.count / 2).first ?? 9.5
 
         for cand in candidates {
             let gap = lastMinY - cand.rect.maxY
-            if gap > max(6.8, refHeight * 0.72) || gap < -refHeight { break }
-            if abs(cand.rect.minX - grown.minX) > 36.0 && abs(cand.rect.midX - grown.midX) > 40.0 { break }
-            // Stop if a new caption or section heading starts, or if we hit an explicit body-text/table box below
-            if Self.extractFloatNumber(from: cand.text, kind: .figure) != nil ||
-               Self.extractFloatNumber(from: cand.text, kind: .table) != nil {
+            if gap > max(7.2, refHeight * 0.78) || gap < -refHeight { break }
+            if abs(cand.rect.minX - grown.minX) > 40.0 && abs(cand.rect.midX - grown.midX) > 44.0 { break }
+            if Self.isFormalCaptionHeaderLine(cand.text, kind: .figure) != nil ||
+               Self.isFormalCaptionHeaderLine(cand.text, kind: .table) != nil {
                 break
             }
-            if cand.rect.height > refHeight + 1.4 { break }
+            if cand.rect.height > refHeight + 1.5 { break }
             if rectsBelow.contains(where: { !$0.intersection(cand.rect).isNull }) { break }
             grown = grown.union(cand.rect)
             lastMinY = min(lastMinY, cand.rect.minY)
@@ -881,11 +1397,86 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         return grown
     }
 
+    private func snapFigureToMinerUVectorPrimitives(
+        primaryRect: CGRect,
+        captionRect: CGRect?,
+        cleanLines: [PDFTextLine],
+        xObjectRects: [CGRect],
+        vectorPathRects: [CGRect],
+        barrierRects: [CGRect],
+        upBounds: CGRect
+    ) -> CGRect {
+        var snapped = primaryRect
+
+        func hitsBarrier(_ cand: CGRect) -> Bool {
+            barrierRects.contains { b in
+                let inter = cand.intersection(b)
+                return !inter.isNull && (inter.width * inter.height) >= min(12.0, cand.width * cand.height * 0.15)
+            }
+        }
+
+        for xRect in xObjectRects where xRect.width <= upBounds.width * 0.94 && xRect.height <= upBounds.height * 0.88 {
+            if hitsBarrier(xRect) { continue }
+            let inter = snapped.insetBy(dx: -8.0, dy: -8.0).intersection(xRect)
+            if !inter.isNull {
+                let xArea = max(1.0, xRect.width * xRect.height)
+                if (inter.width * inter.height) >= xArea * 0.25 {
+                    snapped = snapped.union(xRect)
+                }
+            }
+        }
+
+        for _ in 0..<2 {
+            let searchWindow = snapped.insetBy(dx: -16.0, dy: -18.0).intersection(upBounds)
+            for vRect in vectorPathRects {
+                if vRect.height < 2.5 && vRect.width > snapped.width * 0.85 && (vRect.minY > snapped.maxY + 4.0 || vRect.maxY < (captionRect?.minY ?? snapped.minY) - 4.0) {
+                    continue
+                }
+                guard searchWindow.contains(vRect) || (!snapped.insetBy(dx: -4.0, dy: -4.0).intersection(vRect).isNull && vRect.width <= snapped.width * 1.22 + 24.0 && vRect.height <= snapped.height * 1.18 + 24.0) else {
+                    continue
+                }
+                if hitsBarrier(vRect) { continue }
+                snapped = snapped.union(vRect)
+            }
+        }
+
+        let bandMinY = min(snapped.minY - 26.0, captionRect?.maxY ?? (snapped.minY - 26.0))
+        let bandMaxY = snapped.maxY + 20.0
+        let bandMinX = max(upBounds.minX, min(snapped.minX, captionRect?.minX ?? snapped.minX) - 26.0)
+        let bandMaxX = min(upBounds.maxX, max(snapped.maxX, captionRect?.maxX ?? snapped.maxX) + 26.0)
+        let axisSearchZone = CGRect(x: bandMinX, y: bandMinY, width: max(10.0, bandMaxX - bandMinX), height: max(10.0, bandMaxY - bandMinY))
+
+        for line in cleanLines {
+            guard !axisSearchZone.intersection(line.rect).isNull else { continue }
+            if let cap = captionRect, !cap.intersection(line.rect).isNull { continue }
+            if hitsBarrier(line.rect) { continue }
+
+            let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let betweenPlotAndCaption: Bool = {
+                guard let cap = captionRect else { return false }
+                return line.rect.minY >= cap.maxY - 3.0 && line.rect.maxY <= snapped.minY + 14.0 &&
+                    horizontalOverlapRatio(line.rect, snapped.union(cap)) >= 0.25
+            }()
+            let plainWords = Self.plainAlphabeticWordCount(t)
+            let isAxisOrPanelLabel = betweenPlotAndCaption ||
+                (plainWords <= 4 && !Self.hasProseSentenceGrammar(t) && line.rect.width <= max(snapped.width * 0.85, 165.0)) ||
+                (line.rawRect.height > line.rawRect.width * 1.6 && line.rect.width <= 26.0)
+
+            if isAxisOrPanelLabel {
+                snapped = snapped.union(line.rect)
+            }
+        }
+
+        return snapped.intersection(upBounds)
+    }
+
     private func assembleSemanticUnits(
         boxes: [DetectedBox],
         cleanLines: [PDFTextLine],
         allLines: [PDFTextLine],
         hardExclusions: [CGRect],
+        xObjectRects: [CGRect],
+        vectorPathRects: [CGRect],
         gray: LetterboxGrayscale,
         upBounds: CGRect,
         rawBounds: CGRect,
@@ -901,17 +1492,24 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         let formulas = boxes.filter { $0.regionClass == .isolateFormula }
         let formulaTags = boxes.filter { $0.regionClass == .formulaCaption }
         let proseAndTitleBoxes = boxes.filter { $0.regionClass == .plainText || $0.regionClass == .title }
-        // Exclude `.plainText` boxes that sit INSIDE a `.figure` box (e.g. prompt/diagram text boxes in Nature multi-panel figures!)
+
         let externalProseBoxes = proseAndTitleBoxes.filter { pBox in
             let pArea = max(1.0, pBox.rect.width * pBox.rect.height)
             let insideAnyFig = figures.contains { fBox in
                 let inter = fBox.rect.intersection(pBox.rect)
-                return !inter.isNull && (inter.width * inter.height) >= pArea * 0.40
+                if !inter.isNull && (inter.width * inter.height) >= pArea * 0.35 { return true }
+                let gapBelow = fBox.rect.minY - pBox.rect.maxY
+                if pBox.regionClass == .plainText && pBox.rect.height < 22.0 && gapBelow >= -4.0 && gapBelow <= 22.0 &&
+                   horizontalOverlapRatio(fBox.rect, pBox.rect) >= 0.30 &&
+                   Self.plainAlphabeticWordCount(pBox.extractedText) <= 4 &&
+                   !Self.hasProseSentenceGrammar(pBox.extractedText) {
+                    return true
+                }
+                return false
             }
             return !insideAnyFig
         }
 
-        // Pre-identify which `.table` detections actually own a `Table N` caption (so uncaptioned table-like diagram subpanels can merge into Figures)
         let genuinelyCaptionedTableIndices: Set<Int> = Set(tables.indices.filter { tIdx in
             let tRect = tables[tIdx].rect
             let hasYOLOTabCap = tabCaptions.contains { cap in
@@ -924,7 +1522,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             return findFallbackCaptionBlock(near: tRect, kind: .table, lines: cleanLines, upBounds: upBounds) != nil
         })
 
-        // --- A. FIGURES: Complete Multi-Panel Graphic + 100% Complete Figure Caption [Q1, Q4, Q8] ---
         var assignedFigures = Set<Int>()
         var absorbedTableIndices = Set<Int>()
         var captionToFigures: [Int: [Int]] = [:]
@@ -934,21 +1531,22 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             var bestScore = CGFloat.greatestFiniteMagnitude
             for (cIdx, cap) in figCaptions.enumerated() {
                 let hOverlap = horizontalOverlapRatio(fig.rect, cap.rect)
-                let sameColOrSpan = hOverlap >= 0.20 ||
-                    abs(fig.rect.midX - cap.rect.midX) < max(fig.rect.width, cap.rect.width) * 0.46
+                let sameColOrSpan = hOverlap >= 0.18 ||
+                    abs(fig.rect.midX - cap.rect.midX) < max(fig.rect.width, cap.rect.width) * 0.48 ||
+                    abs(fig.rect.minX - cap.rect.minX) < 42.0
                 guard sameColOrSpan else { continue }
 
                 let gapBelow = fig.rect.minY - cap.rect.maxY
                 let gapAbove = cap.rect.minY - fig.rect.maxY
                 let vDist: CGFloat
-                if gapBelow >= -30.0 && gapBelow <= upBounds.height * 0.85 {
+                if gapBelow >= -32.0 && gapBelow <= upBounds.height * 0.86 {
                     let blockedByOtherCap = figCaptions.enumerated().contains { otherIdx, other in
                         guard otherIdx != cIdx else { return false }
                         return other.rect.midY < fig.rect.minY && other.rect.midY > cap.rect.maxY &&
                             horizontalOverlapRatio(fig.rect, other.rect) > 0.22
                     }
                     let blockedByProse = externalProseBoxes.contains { ex in
-                        guard ex.rect.height >= 24.0 else { return false }
+                        guard ex.rect.height >= 25.0 else { return false }
                         return ex.rect.minY >= cap.rect.maxY - 2.0 && ex.rect.maxY <= fig.rect.minY + 2.0 &&
                             horizontalOverlapRatio(fig.rect, ex.rect) > 0.35
                     }
@@ -957,9 +1555,9 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 } else if gapAbove >= -20.0 && gapAbove <= 80.0 {
                     let hasStandardFigAbove = figures.enumerated().contains { otherIdx, otherFig in
                         guard otherIdx != fIdx else { return false }
-                        return (otherFig.rect.minY - cap.rect.maxY) >= -30.0 &&
-                            (otherFig.rect.minY - cap.rect.maxY) <= upBounds.height * 0.85 &&
-                            horizontalOverlapRatio(otherFig.rect, cap.rect) >= 0.20
+                        return (otherFig.rect.minY - cap.rect.maxY) >= -32.0 &&
+                            (otherFig.rect.minY - cap.rect.maxY) <= upBounds.height * 0.86 &&
+                            horizontalOverlapRatio(otherFig.rect, cap.rect) >= 0.18
                     }
                     if hasStandardFigAbove { continue }
                     vDist = max(0, gapAbove) + 50.0
@@ -996,8 +1594,8 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                         let edgeGapX = max(0, max(uFig.rect.minX - mRect.maxX, mRect.minX - uFig.rect.maxX))
                         let edgeGapY = max(0, max(uFig.rect.minY - mRect.maxY, mRect.minY - uFig.rect.maxY))
 
-                        let isSideBySideSibling = vOverlap >= 0.30 && edgeGapX <= 46.0
-                        let isStackedSibling = hOverlap >= 0.30 && edgeGapY <= 44.0
+                        let isSideBySideSibling = vOverlap >= 0.28 && edgeGapX <= 52.0
+                        let isStackedSibling = hOverlap >= 0.28 && edgeGapY <= 48.0
                         guard isSideBySideSibling || isStackedSibling else { continue }
 
                         let bridge = uFig.rect.union(mRect)
@@ -1029,16 +1627,44 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
 
         for (cIdx, cap) in figCaptions.enumerated() {
             let matchedFigIndices = captionToFigures[cIdx] ?? []
-            guard !matchedFigIndices.isEmpty else { continue }
 
-            var primaryRect = figures[matchedFigIndices[0]].rect
+            var fallbackGraphicRect: CGRect?
+            if matchedFigIndices.isEmpty {
+                let otherBarriers = externalProseBoxes.map(\.rect) +
+                    figCaptions.enumerated().filter { $0.offset != cIdx }.map(\.element.rect) +
+                    figures.map(\.rect) + tables.map(\.rect) + tabCaptions.map(\.rect) + hardExclusions
+                let ceilAbove = otherBarriers
+                    .filter { $0.minY >= cap.rect.maxY + 4.0 && horizontalOverlapRatio($0, cap.rect) >= 0.20 }
+                    .map(\.minY)
+                    .min() ?? (upBounds.maxY - 8.0)
+                if ceilAbove > cap.rect.maxY + 24.0 {
+                    let zone = CGRect(
+                        x: max(upBounds.minX, cap.rect.minX - 24.0),
+                        y: cap.rect.maxY + 1.0,
+                        width: min(upBounds.width, cap.rect.width + 48.0),
+                        height: ceilAbove - cap.rect.maxY - 2.0
+                    ).intersection(upBounds)
+                    let graphicPrims = (xObjectRects + vectorPathRects).filter {
+                        zone.contains($0) || (!$0.intersection(zone).isNull && $0.minY >= cap.rect.maxY - 2.0 && $0.maxY <= ceilAbove + 2.0 && horizontalOverlapRatio($0, zone) >= 0.45)
+                    }
+                    if !graphicPrims.isEmpty {
+                        let candidateGraphic = graphicPrims.dropFirst().reduce(graphicPrims[0]) { $0.union($1) }
+                        if candidateGraphic.height >= 36.0 && candidateGraphic.width >= 55.0 {
+                            fallbackGraphicRect = candidateGraphic
+                        }
+                    }
+                }
+            }
+
+            guard !matchedFigIndices.isEmpty || fallbackGraphicRect != nil else { continue }
+
+            var primaryRect = !matchedFigIndices.isEmpty ? figures[matchedFigIndices[0]].rect : fallbackGraphicRect!
             var maxConf = cap.confidence
             for fIdx in matchedFigIndices {
                 primaryRect = primaryRect.union(figures[fIdx].rect)
                 maxConf = max(maxConf, figures[fIdx].confidence)
             }
 
-            // Absorb any uncaptioned `.table` subpanel boxes (e.g. code/prompt boxes `a, b, c` inside Nature multi-panel figures)
             var absorbedMore = true
             while absorbedMore {
                 absorbedMore = false
@@ -1048,7 +1674,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                     let gapY = max(0, max(tBox.rect.minY - primaryRect.maxY, primaryRect.minY - tBox.rect.maxY))
                     let gapX = max(0, max(tBox.rect.minX - primaryRect.maxX, primaryRect.minX - tBox.rect.maxX))
                     guard (hOv >= 0.30 && gapY <= 44.0) || (vOv >= 0.30 && gapX <= 44.0) else { continue }
-                    // Never absorb above a figure if an external prose paragraph intervenes
                     let lowMaxY = min(tBox.rect.maxY, primaryRect.maxY)
                     let highMinY = max(tBox.rect.minY, primaryRect.minY)
                     let blocked = highMinY > lowMaxY && externalProseBoxes.contains { blk in
@@ -1062,7 +1687,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 }
             }
 
-            // Re- filter external prose so text inside newly absorbed figure panels is not treated as a soft exclusion
             let cleanSoftProse = externalProseBoxes.map(\.rect).filter { pRect in
                 let inter = primaryRect.intersection(pRect)
                 return inter.isNull || (inter.width * inter.height) < max(1.0, pRect.width * pRect.height) * 0.35
@@ -1073,19 +1697,33 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             let otherFloats = figCaptions.enumerated().filter { $0.offset != cIdx }.map(\.element.rect)
                 + figures.enumerated().filter { !matchedFigIndices.contains($0.offset) }.map(\.element.rect)
                 + nonAbsorbedTables + tabCaptions.map(\.rect)
+
             let fullCapRect = growFullVectorCaptionRect(
                 seedRect: cap.rect,
                 cleanLines: cleanLines,
                 stopBelowAt: cleanSoftProse + otherFloats
             )
+
+            primaryRect = snapFigureToMinerUVectorPrimitives(
+                primaryRect: primaryRect,
+                captionRect: fullCapRect,
+                cleanLines: cleanLines,
+                xObjectRects: xObjectRects,
+                vectorPathRects: vectorPathRects,
+                barrierRects: hardExclusions + cleanSoftProse + otherFloats,
+                upBounds: upBounds
+            )
+
             let unionRect = primaryRect.union(fullCapRect)
 
             let finalizedUp = finalizeFloatRect(
                 rect: unionRect,
+                vectorMustContain: fullCapRect.union(primaryRect),
                 hardExclusions: hardExclusions,
                 softExclusions: cleanSoftProse + otherFloats,
                 gray: gray,
-                upBounds: upBounds
+                upBounds: upBounds,
+                breathingPadPts: Self.floatBreathingMarginPts
             )
             let numToken = Self.extractFloatNumber(from: cap.extractedText, kind: .figure)
             units.append(makeUnit(
@@ -1102,7 +1740,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         }
 
         for (fIdx, fig) in figures.enumerated() where !assignedFigures.contains(fIdx) {
-            var unionRect = fig.rect
             var capRect: CGRect?
             var numToken: String?
             if let fallbackCap = findFallbackCaptionBlock(
@@ -1111,22 +1748,39 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 lines: cleanLines,
                 upBounds: upBounds
             ) {
-                unionRect = unionRect.union(fallbackCap.rect)
-                capRect = fallbackCap.rect
+                capRect = growFullVectorCaptionRect(
+                    seedRect: fallbackCap.rect,
+                    cleanLines: cleanLines,
+                    stopBelowAt: externalProseBoxes.map(\.rect)
+                )
                 numToken = fallbackCap.numberToken
             }
+            let otherFloats = figures.enumerated().filter { $0.offset != fIdx }.map(\.element.rect)
+                + figCaptions.map(\.rect) + tables.map(\.rect) + tabCaptions.map(\.rect)
+            let snappedPrimary = snapFigureToMinerUVectorPrimitives(
+                primaryRect: fig.rect,
+                captionRect: capRect,
+                cleanLines: cleanLines,
+                xObjectRects: xObjectRects,
+                vectorPathRects: vectorPathRects,
+                barrierRects: hardExclusions + externalProseBoxes.map(\.rect) + otherFloats,
+                upBounds: upBounds
+            )
+            let unionRect = capRect.map { snappedPrimary.union($0) } ?? snappedPrimary
             let finalizedUp = finalizeFloatRect(
                 rect: unionRect,
+                vectorMustContain: unionRect,
                 hardExclusions: hardExclusions,
-                softExclusions: externalProseBoxes.map(\.rect),
+                softExclusions: externalProseBoxes.map(\.rect) + otherFloats,
                 gray: gray,
-                upBounds: upBounds
+                upBounds: upBounds,
+                breathingPadPts: Self.floatBreathingMarginPts
             )
             units.append(makeUnit(
                 kind: .figure,
                 numberToken: numToken,
                 upUnion: finalizedUp,
-                upPrimary: fig.rect,
+                upPrimary: snappedPrimary,
                 upCaption: capRect,
                 confidence: fig.confidence,
                 rawBounds: rawBounds,
@@ -1135,7 +1789,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             ))
         }
 
-        // --- B. TABLES: Complete Table + Caption + Footnotes, Zero Header/Symbol-List Bleed [Q1, Q2, Q3, Q8] ---
         var assignedTables = absorbedTableIndices
         var captionToTables: [Int: [Int]] = [:]
         for (tIdx, tab) in tables.enumerated() {
@@ -1193,9 +1846,22 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 primaryRect = primaryRect.union(tables[tIdx].rect)
                 maxConf = max(maxConf, tables[tIdx].confidence)
             }
-            var unionRect = primaryRect.union(cap.rect)
 
-            // Attach all YOLO table_footnote boxes + vector footnote lines ("1 From the PAnM...", "* p < 0.05", "Note:") per [Q2]
+            let fullCapRect = growFullVectorCaptionRect(
+                seedRect: cap.rect,
+                cleanLines: cleanLines,
+                stopBelowAt: [primaryRect] + proseAndTitleBoxes.map(\.rect)
+            )
+            for vRect in vectorPathRects where vRect.height <= 4.0 && vRect.width >= primaryRect.width * 0.55 {
+                if vRect.minY >= primaryRect.minY - 8.0 && vRect.maxY <= primaryRect.maxY + 8.0 &&
+                   horizontalOverlapRatio(vRect, primaryRect) >= 0.55 &&
+                   !Self.overlapsAny(vRect, zones: hardExclusions, minRatio: 0.15) {
+                    primaryRect = primaryRect.union(vRect)
+                }
+            }
+
+            var unionRect = primaryRect.union(fullCapRect)
+
             var attachedFootnotes = Set<Int>()
             var changedFn = true
             while changedFn {
@@ -1228,10 +1894,12 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 + figures.map(\.rect) + figCaptions.map(\.rect)
             let finalizedUp = finalizeFloatRect(
                 rect: unionRect,
+                vectorMustContain: unionRect,
                 hardExclusions: hardExclusions,
                 softExclusions: proseAndTitleBoxes.map(\.rect) + otherFloatBoxes,
                 gray: gray,
-                upBounds: upBounds
+                upBounds: upBounds,
+                breathingPadPts: Self.floatBreathingMarginPts
             )
             let numToken = Self.extractFloatNumber(from: cap.extractedText, kind: .table)
             units.append(makeUnit(
@@ -1239,7 +1907,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 numberToken: numToken,
                 upUnion: finalizedUp,
                 upPrimary: primaryRect,
-                upCaption: cap.rect,
+                upCaption: fullCapRect,
                 confidence: maxConf,
                 rawBounds: rawBounds,
                 pageRotation: pageRotation,
@@ -1269,10 +1937,12 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             }
             let finalizedUp = finalizeFloatRect(
                 rect: unionRect,
+                vectorMustContain: unionRect,
                 hardExclusions: hardExclusions,
                 softExclusions: proseAndTitleBoxes.map(\.rect),
                 gray: gray,
-                upBounds: upBounds
+                upBounds: upBounds,
+                breathingPadPts: Self.floatBreathingMarginPts
             )
             units.append(makeUnit(
                 kind: .table,
@@ -1287,7 +1957,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             ))
         }
 
-        // --- C. DISPLAYED EQUATIONS: Full-Column Width, Pure Math Only, Zero-Ink-Crossing Valley Split [Q5, Q6, Q7, Q8] ---
         let equationUnits = assembleEquationsUsingInkBands(
             formulas: formulas,
             formulaTags: formulaTags,
@@ -1318,9 +1987,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         pageRotation: Int,
         linesInUnit: [PDFTextLine]
     ) -> SemanticUnit {
-        // Note: `PDFPage.draw(with: .cropBox, to:)` already rotates `page.rotation == 90/180/270` pages upright.
-        // Additional post-crop image rotation (`displayRot = 90`) is needed ONLY when a sideways LaTeX
-        // `sidewaystable` was embedded inside an unrotated portrait page (`pageRotation == 0`) [Q3].
         var displayRot = 0
         if pageRotation == 0 && kind == .table {
             let inside = linesInUnit.filter { !$0.rect.intersection(upPrimary).isNull }
@@ -1344,12 +2010,12 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         )
     }
 
-    // MARK: - 5. Equation Ink-Band & Pure-White-Valley Engine [Q5, Q6, Q7, Q8]
+    // MARK: - 5. Equation Ink-Band & Pure-White-Valley Engine
 
     private struct EquationTagAnchor {
         let number: String
         let rect: CGRect
-        let columnSlot: Int // 0 = left col, 1 = right col, 2 = full/single col
+        let columnSlot: Int
         let colMinX: CGFloat
         let colMaxX: CGFloat
     }
@@ -1366,7 +2032,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         rawBounds: CGRect,
         pageRotation: Int
     ) -> [SemanticUnit] {
-        // Discover page column margins from clean prose lines / boxes
         let leftProseLines = cleanLines.filter { $0.rect.maxX <= upBounds.midX + 10.0 && $0.rect.width >= upBounds.width * 0.28 }
         let rightProseLines = cleanLines.filter { $0.rect.minX >= upBounds.midX - 10.0 && $0.rect.width >= upBounds.width * 0.28 }
         let isTwoColumnPage = leftProseLines.count >= 3 && rightProseLines.count >= 3
@@ -1380,7 +2045,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         let defaultSingleMinX = fullLines.map(\.rect.minX).sorted().first ?? defaultLeftMinX
         let defaultSingleMaxX = fullLines.map(\.rect.maxX).sorted().last ?? (isTwoColumnPage ? defaultRightMaxX : (upBounds.maxX - 42.0))
 
-        // 1. Collect all unique equation number tags on the page
         var rawTags: [(num: String, rect: CGRect)] = []
         for tag in formulaTags {
             guard !Self.overlapsAny(tag.rect, zones: hardExclusions, minRatio: 0.20) else { continue }
@@ -1390,7 +2054,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         }
 
         for line in cleanLines {
-            // Skip lines inside tables or figures
             if floatAndTitleBarriers.contains(where: { !$0.intersection(line.rect).isNull }) { continue }
             let nearLeftRight = isTwoColumnPage && line.rect.maxX >= defaultLeftMaxX - 46.0 && line.rect.maxX <= upBounds.midX + 16.0
             let nearPageRight = line.rect.maxX >= (isTwoColumnPage ? defaultRightMaxX : defaultSingleMaxX) - 62.0
@@ -1399,13 +2062,11 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             if let lastCh = trimmed.last, lastCh == "." || lastCh == "," || lastCh == ";" || lastCh == ":" { continue }
             guard let num = Self.extractEquationNumber(from: trimmed) else { continue }
 
-            // Require either short tag token, math signature, or proximity to a detected isolateFormula/formulaCaption
             let overlapsYOLOFormula = (formulas + formulaTags).contains {
                 abs($0.rect.midY - line.rect.midY) <= 18.0 && horizontalOverlapRatio($0.rect, line.rect) > 0.05 ||
                 (abs($0.rect.midY - line.rect.midY) <= 14.0 && abs($0.rect.midX - line.rect.midX) <= upBounds.width * 0.45)
             }
             if trimmed.count <= 10 || Self.hasDisplayedMathSignature(trimmed) || overlapsYOLOFormula {
-                // Estimate tight right-edge tag rect if `line` spans the whole equation
                 let tagW = min(line.rect.width, 32.0)
                 let tightTagRect = CGRect(x: line.rect.maxX - tagW, y: line.rect.minY, width: tagW, height: line.rect.height)
                 if !rawTags.contains(where: { $0.num == num && abs($0.rect.midY - tightTagRect.midY) <= 10.0 && abs($0.rect.maxX - tightTagRect.maxX) <= 45.0 }) {
@@ -1416,7 +2077,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
 
         guard !rawTags.isEmpty else { return [] }
 
-        // Assign each tag to its exact column span [Q7]
         var anchors: [EquationTagAnchor] = []
         for item in rawTags {
             let r = item.rect
@@ -1430,8 +2090,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                         colMaxX: max(defaultLeftMaxX, r.maxX)
                     ))
                 } else {
-                    // Distinguish a true Right-Column equation (`slot 1`) from a Full-Width equation (`slot 2`)
-                    // whose math body starts in the left column while leaving blank white space before its right-margin tag (e.g. Nordio 2024 Eq. 11)!
                     let hasCenterGutter = Self.hasVerticalWhiteGutter(
                         yMin: max(10.0, r.midY - 20.0),
                         yMax: min(upBounds.maxY - 10.0, r.midY + 24.0),
@@ -1487,12 +2145,12 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             }
         }
 
-        // Process each column slot independently so left-column and right-column equations NEVER interfere!
+        let eqPad = Self.equationBreathingMarginPts
         var units: [SemanticUnit] = []
         for slot in [0, 1, 2] {
             let slotAnchors = anchors
                 .filter { $0.columnSlot == slot }
-                .sorted { $0.rect.midY > $1.rect.midY } // top-to-bottom
+                .sorted { $0.rect.midY > $1.rect.midY }
             guard !slotAnchors.isEmpty else { continue }
 
             let colMinX = slotAnchors.map(\.colMinX).min()!
@@ -1500,11 +2158,9 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
 
             let colFormulas = formulas.map(\.rect).filter { min($0.maxX, colMaxX) - max($0.minX, colMinX) >= 12.0 }
 
-            // Identify strict non-math prose barriers inside this column [Q5]
             var proseBarriersInCol: [CGRect] = cleanLines.compactMap { (line: PDFTextLine) -> CGRect? in
                 let overlap = min(line.rect.maxX, colMaxX) - max(line.rect.minX, colMinX)
                 guard overlap >= 14.0 else { return nil }
-                // Never treat a line aligned within 5.5pt of any equation tag in this column as prose
                 if slotAnchors.contains(where: { abs($0.rect.midY - line.rect.midY) <= 5.5 }) {
                     return nil
                 }
@@ -1524,7 +2180,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 }
                 return nil
             }
-            // Also include YOLO `.plainText` boxes that do NOT touch any equation tag or `.isolateFormula` box (blocks paragraph-tail orphans like "Deemer 2012)")
             let safeYOLOProse: [CGRect] = proseBoxes.filter { pRect in
                 guard min(pRect.maxX, colMaxX) - max(pRect.minX, colMinX) >= 16.0 else { return false }
                 let touchesTag = slotAnchors.contains { anc in
@@ -1540,13 +2195,11 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             proseBarriersInCol.append(contentsOf: safeYOLOProse)
             proseBarriersInCol.append(contentsOf: floatAndTitleBarriers.filter { min($0.maxX, colMaxX) - max($0.minX, colMinX) >= 12.0 })
             proseBarriersInCol.append(contentsOf: hardExclusions.filter { min($0.maxX, colMaxX) - max($0.minX, colMinX) >= 6.0 })
-            // Cross-slot barrier: full-width equations (`slot 2`) block single-column slots (`0`, `1`) and vice-versa
             let crossSlotBarriers: [CGRect] = anchors
                 .filter { slot == 2 ? ($0.columnSlot != 2) : ($0.columnSlot == 2) }
                 .map { CGRect(x: colMinX, y: $0.rect.minY - 5.0, width: max(10.0, colMaxX - colMinX), height: $0.rect.height + 10.0) }
             proseBarriersInCol.append(contentsOf: crossSlotBarriers)
 
-            // Partition consecutive slotAnchors into Math Zones separated by prose/float/header barriers
             var groups: [[EquationTagAnchor]] = []
             for anc in slotAnchors {
                 if var lastGroup = groups.last, let prev = lastGroup.last {
@@ -1564,7 +2217,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 groups.append([anc])
             }
 
-            // Within each Math Zone, isolate exact Ink Bands and split stacked equations at pure-white valleys [Q6]
             for group in groups {
                 let topTag = group.first!
                 let botTag = group.last!
@@ -1593,7 +2245,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 )
                 guard !bands.isEmpty else { continue }
 
-                // Map each tag in `group` to its matching Ink Band index
                 var tagBandIndices: [Int] = []
                 for anc in group {
                     let tRowMid = gray.uprightYToRow(anc.rect.midY)
@@ -1629,10 +2280,10 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                     while lastIdx + 1 < bands.count && bandsBridgedBySameFormula(lastIdx, lastIdx + 1) {
                         lastIdx += 1
                     }
-                    let uMaxY = min(ceilingY, gray.rowTopToUprightY(bands[firstIdx].topRow) + Self.compactPadPts)
-                    let uMinY = max(floorY, gray.rowBottomToUprightY(bands[lastIdx].botRow) - Self.compactPadPts)
-                    let uMinX = max(upBounds.minX, colMinX - Self.compactPadPts)
-                    let uMaxX = min(upBounds.maxX, colMaxX + Self.compactPadPts)
+                    let uMaxY = min(ceilingY, gray.rowTopToUprightY(bands[firstIdx].topRow) + eqPad)
+                    let uMinY = max(floorY, gray.rowBottomToUprightY(bands[lastIdx].botRow) - eqPad)
+                    let uMinX = max(upBounds.minX, colMinX - eqPad)
+                    let uMaxX = min(upBounds.maxX, colMaxX + eqPad)
                     let eqUpRect = hardClipAgainstNoise(
                         rect: CGRect(x: uMinX, y: uMinY, width: max(24.0, uMaxX - uMinX), height: max(14.0, uMaxY - uMinY)),
                         hardExclusions: hardExclusions,
@@ -1650,7 +2301,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                         linesInUnit: cleanLines
                     ))
                 } else {
-                    // Stacked multi-equation system (e.g. Equations (2) and (3), or Equations (19)-(21)) [Q6]
                     let firstTagB = tagBandIndices.first!
                     let lastTagB = tagBandIndices.last!
                     let hasUntaggedAboveFirst = firstTagB > 0 && bandsBridgedBySameFormula(firstTagB - 1, firstTagB)
@@ -1666,7 +2316,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                         } else {
                             let yTagA = group[k].rect.midY
                             let yTagB = group[k + 1].rect.midY
-                            // Single-equation YOLO formula boxes that do NOT span across both tags
                             let singleEqFormulas = colFormulas.filter { f in
                                 let hasA = yTagA <= f.maxY + 4.0 && yTagA >= f.minY - 4.0
                                 let hasB = yTagB <= f.maxY + 4.0 && yTagB >= f.minY - 4.0
@@ -1678,7 +2327,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                             for cand in bA..<bB {
                                 let valleyPx = bands[cand + 1].topRow - bands[cand].botRow - 1
                                 var score = valleyPx * 2
-                                // Wrapped right-margin-only tag row (e.g. standalone `(19)` below `+ S_ic * 44) * V_Global`) ALWAYS terminates equation k
                                 if cand == bA && bands[bA].minCol >= rightOnlyColThreshold {
                                     score += 45
                                 }
@@ -1714,7 +2362,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                             endB -= 1
                         }
 
-                        // Clamp padding strictly inside the midpoint of the adjacent inter-equation white valley so zero neighbor ink ever appears!
                         let rawTopY = gray.rowTopToUprightY(bands[startB].topRow)
                         let rawBotY = gray.rowBottomToUprightY(bands[endB].botRow)
                         let maxAllowedTopY: CGFloat = (startB > 0)
@@ -1724,10 +2371,10 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                             ? (rawBotY + gray.rowTopToUprightY(bands[endB + 1].topRow)) * 0.5
                             : floorY
 
-                        let uMaxY = min(maxAllowedTopY, rawTopY + Self.compactPadPts)
-                        let uMinY = max(minAllowedBotY, rawBotY - Self.compactPadPts)
-                        let uMinX = max(upBounds.minX, colMinX - Self.compactPadPts)
-                        let uMaxX = min(upBounds.maxX, colMaxX + Self.compactPadPts)
+                        let uMaxY = min(maxAllowedTopY, rawTopY + eqPad)
+                        let uMinY = max(minAllowedBotY, rawBotY - eqPad)
+                        let uMinX = max(upBounds.minX, colMinX - eqPad)
+                        let uMaxX = min(upBounds.maxX, colMaxX + eqPad)
                         let eqUpRect = hardClipAgainstNoise(
                             rect: CGRect(x: uMinX, y: uMinY, width: max(24.0, uMaxX - uMinX), height: max(14.0, uMaxY - uMinY)),
                             hardExclusions: hardExclusions,
@@ -1760,8 +2407,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         var totalInk: Int
     }
 
-    /// Extracts horizontal ink bands while keeping all fraction bars (`\frac{A}{B}`) intact,
-    /// merging <= 3.0pt vertical intra-fraction gaps, and stripping isolated float/footnote separator rules.
     private static func extractIndivisibleInkBands(
         rTop: Int,
         rBot: Int,
@@ -1965,7 +2610,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
     ) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return false }
-        if extractFloatNumber(from: t, kind: .figure) != nil || extractFloatNumber(from: t, kind: .table) != nil {
+        if isFormalCaptionHeaderLine(t, kind: .figure) != nil || isFormalCaptionHeaderLine(t, kind: .table) != nil {
             return true
         }
         let startsWhereOrProse = t.range(
@@ -1990,7 +2635,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         if abs(lineRect.minX - colMinX) <= 26.0 && (t.hasSuffix(":") || t.hasSuffix(".") || t.hasSuffix("：") || t.hasSuffix("。")) && (plainWords >= 1 || cjk >= 3) {
             return true
         }
-        // Flush-left short paragraph-tail citation orphan line (e.g. "Deemer 2012)", "et al., 2021)") [Q5]
         if abs(lineRect.minX - colMinX) <= 16.0 && !t.contains("=") &&
            t.range(of: #"(?:19|20)\d{2}[a-z]?[\)\]\.,;:]*$"#, options: .regularExpression) != nil {
             return true
@@ -2001,7 +2645,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         return false
     }
 
-    // MARK: - 6. Float Hard-Subtraction, Zero-Ink-Crossing & 4.5pt Compact Trim [Q1, Q2, Q8]
+    // MARK: - 6. Float Hard-Subtraction, Vector-Anchored Zero-Ink-Crossing & Breathing Margin
 
     private func attachVectorTableFootnotes(
         to tableRect: CGRect,
@@ -2030,7 +2674,6 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                 guard isExplicitFootnote else { break }
                 started = true
             } else {
-                // Stop before full-font regular body prose paragraph below the footnote
                 if line.rect.height >= 9.8 && Self.plainAlphabeticWordCount(t) >= 8 && gap > 4.5 {
                     break
                 }
@@ -2055,15 +2698,12 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             let hOverlap = min(maxX, hx.maxX) - max(minX, hx.minX)
             let vOverlap = min(maxY, hx.maxY) - max(minY, hx.minY)
 
-            // Active top running-header subtraction (NO overlap exemption!)
             if hOverlap > 2.0 && hx.midY > (minY + maxY) * 0.5 && hx.minY > minY + 12.0 {
                 maxY = min(maxY, hx.minY - 1.8)
             }
-            // Active bottom running-footer / page-number subtraction
             if hOverlap > 2.0 && hx.midY < (minY + maxY) * 0.5 && hx.maxY < maxY - 12.0 {
                 minY = max(minY, hx.maxY + 1.8)
             }
-            // Active left/right margin watermark & line-number subtraction
             if vOverlap > 2.0 && hx.maxX <= upBounds.minX + 56.0 && hx.maxX < maxX - 16.0 && hx.midX < (minX + maxX) * 0.5 {
                 minX = max(minX, hx.maxX + 1.8)
             }
@@ -2074,18 +2714,18 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         return CGRect(x: minX, y: minY, width: max(10.0, maxX - minX), height: max(10.0, maxY - minY))
     }
 
-    /// Hard-subtracts headers/footers/watermarks [Q1], nudges outward if any edge crosses black ink (Zero-Ink-Crossing),
-    /// trims dead excess white strips, and applies a crisp 4.5pt border [Q8].
     private func finalizeFloatRect(
         rect: CGRect,
+        vectorMustContain: CGRect,
         hardExclusions: [CGRect],
         softExclusions: [CGRect],
         gray: LetterboxGrayscale,
-        upBounds: CGRect
+        upBounds: CGRect,
+        breathingPadPts: CGFloat
     ) -> CGRect {
         let clipped = hardClipAgainstNoise(rect: rect, hardExclusions: hardExclusions, upBounds: upBounds)
+        let safeMustContain = hardClipAgainstNoise(rect: vectorMustContain, hardExclusions: hardExclusions, upBounds: upBounds)
 
-        // Compute outer hard ceilings/floors so Zero-Ink-Crossing never steps into a header, footer, or prose block
         var ceilY = upBounds.maxY
         var floorY = upBounds.minY
         var leftFloorX = upBounds.minX
@@ -2135,38 +2775,48 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
 
         func rowHasInk(_ r: Int, _ cA: Int, _ cB: Int) -> Bool {
             let base = r * 1024
-            for c in cA...cB where gray.pixels[base + c] < 238 { return true }
+            for c in cA...cB where gray.pixels[base + c] < 240 { return true }
             return false
         }
         func colHasInk(_ c: Int, _ rA: Int, _ rB: Int) -> Bool {
-            for r in rA...rB where gray.pixels[r * 1024 + c] < 238 { return true }
+            for r in rA...rB where gray.pixels[r * 1024 + c] < 240 { return true }
             return false
         }
 
-        // Zero-Ink-Crossing outward walk (strictly bounded by hard/soft barriers ceilY/floorY/leftFloorX/rightCeilX)
         var steps = 0
-        while rTop > minTopRow && steps < maxNudgeYPx && (rowHasInk(rTop, cLeft, cRight) || (rTop - 1 >= minTopRow && rowHasInk(rTop - 1, cLeft, cRight))) {
+        while rTop > minTopRow && steps < maxNudgeYPx &&
+              (rowHasInk(rTop, cLeft, cRight) ||
+               (rTop - 1 >= minTopRow && rowHasInk(rTop - 1, cLeft, cRight)) ||
+               (rTop - 2 >= minTopRow && rowHasInk(rTop - 2, cLeft, cRight))) {
             rTop -= 1; steps += 1
         }
         steps = 0
-        while rBot < maxBotRow && steps < maxNudgeYPx && (rowHasInk(rBot, cLeft, cRight) || (rBot + 1 <= maxBotRow && rowHasInk(rBot + 1, cLeft, cRight))) {
+        while rBot < maxBotRow && steps < maxNudgeYPx &&
+              (rowHasInk(rBot, cLeft, cRight) ||
+               (rBot + 1 <= maxBotRow && rowHasInk(rBot + 1, cLeft, cRight)) ||
+               (rBot + 2 <= maxBotRow && rowHasInk(rBot + 2, cLeft, cRight))) {
             rBot += 1; steps += 1
         }
         steps = 0
-        while cLeft > minLeftCol && steps < maxNudgeXPx && (colHasInk(cLeft, rTop, rBot) || (cLeft - 1 >= minLeftCol && colHasInk(cLeft - 1, rTop, rBot))) {
+        while cLeft > minLeftCol && steps < maxNudgeXPx &&
+              (colHasInk(cLeft, rTop, rBot) ||
+               (cLeft - 1 >= minLeftCol && colHasInk(cLeft - 1, rTop, rBot)) ||
+               (cLeft - 2 >= minLeftCol && colHasInk(cLeft - 2, rTop, rBot))) {
             cLeft -= 1; steps += 1
         }
         steps = 0
-        while cRight < maxRightCol && steps < maxNudgeXPx && (colHasInk(cRight, rTop, rBot) || (cRight + 1 <= maxRightCol && colHasInk(cRight + 1, rTop, rBot))) {
+        while cRight < maxRightCol && steps < maxNudgeXPx &&
+              (colHasInk(cRight, rTop, rBot) ||
+               (cRight + 1 <= maxRightCol && colHasInk(cRight + 1, rTop, rBot)) ||
+               (cRight + 2 <= maxRightCol && colHasInk(cRight + 2, rTop, rBot))) {
             cRight += 1; steps += 1
         }
 
-        // Trim dead outer white bands inside [rTop..rBot, cLeft..cRight] down to tight ink
         var tightTop = rBot, tightBot = rTop, tightLeft = cRight, tightRight = cLeft
         var foundInk = false
         for r in rTop...rBot {
             let base = r * 1024
-            for c in cLeft...cRight where gray.pixels[base + c] < 242 {
+            for c in cLeft...cRight where gray.pixels[base + c] < 245 {
                 foundInk = true
                 if r < tightTop { tightTop = r }
                 if r > tightBot { tightBot = r }
@@ -2179,10 +2829,15 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             return clipped
         }
 
-        let finalMinX = max(leftFloorX, gray.colToUprightX(tightLeft) - Self.compactPadPts)
-        let finalMaxX = min(rightCeilX, gray.colToUprightX(tightRight + 1) + Self.compactPadPts)
-        let finalMaxY = min(ceilY, gray.rowTopToUprightY(tightTop) + Self.compactPadPts)
-        let finalMinY = max(floorY, gray.rowBottomToUprightY(tightBot) - Self.compactPadPts)
+        let contentMinX = min(safeMustContain.minX, gray.colToUprightX(tightLeft))
+        let contentMaxX = max(safeMustContain.maxX, gray.colToUprightX(tightRight + 1))
+        let contentMaxY = max(safeMustContain.maxY, gray.rowTopToUprightY(tightTop))
+        let contentMinY = min(safeMustContain.minY, gray.rowBottomToUprightY(tightBot))
+
+        let finalMinX = max(leftFloorX, contentMinX - breathingPadPts)
+        let finalMaxX = min(rightCeilX, contentMaxX + breathingPadPts)
+        let finalMaxY = min(ceilY, contentMaxY + breathingPadPts)
+        let finalMinY = max(floorY, contentMinY - breathingPadPts)
 
         return CGRect(
             x: finalMinX,
@@ -2192,7 +2847,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         )
     }
 
-    // MARK: - 7. Target Resolution for Cross-Reference Hover Peek
+    // MARK: - 7. Single-Page & Full-Document Multi-Item Target Resolution
 
     public func resolveSmartCrop(
         on page: PDFPage,
@@ -2200,7 +2855,8 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         kind: HoverPeekTargetKind,
         baseNumber: String?,
         targetNumber: String?,
-        displayLabel: String?
+        displayLabel: String?,
+        requireExactNumberMatch: Bool = false
     ) -> HoverPeekCropResult? {
         guard kind.isHoverPeekEnabled else { return nil }
         guard let index = layoutIndex(for: page) else { return nil }
@@ -2252,7 +2908,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             }
         }
 
-        if chosenUnit == nil, let pt = validPoint {
+        if chosenUnit == nil && !requireExactNumberMatch, let pt = validPoint {
             let unnumberedOrMatching = candidates.filter { unit in
                 guard let desired = desiredNumber, let tok = unit.numberToken else { return true }
                 if tok.caseInsensitiveCompare(desired) == .orderedSame { return true }
@@ -2271,7 +2927,7 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
                     chosenUnit = best
                 }
             }
-        } else if chosenUnit == nil && candidates.count == 1 && desiredNumber == nil {
+        } else if chosenUnit == nil && !requireExactNumberMatch && candidates.count == 1 && desiredNumber == nil {
             chosenUnit = candidates[0]
         }
 
@@ -2289,6 +2945,103 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             isValidTarget: true,
             displayRotationDegrees: unit.displayRotationDegrees
         )
+    }
+
+    /// Searches across `document` (starting at `preferredPageIndex`, then fast PDF vector text pre-filtering
+    /// across nearby and remaining pages before invoking CoreML layout indexing) so multi-figure / multi-table /
+    /// mixed cross-page hovers (`Figs. 2–4`, `Fig. 2 and Table 1`) find every target without unnecessary ML passes!
+    public func resolveTargetAcrossDocument(
+        in document: PDFDocument,
+        preferredPageIndex: Int,
+        preferredPoint: CGPoint?,
+        kind: HoverPeekTargetKind,
+        baseNumber: String?,
+        targetNumber: String?,
+        displayLabel: String?
+    ) -> (pageIndex: Int, crop: HoverPeekCropResult)? {
+        let totalPages = document.pageCount
+        guard totalPages > 0, kind.isHoverPeekEnabled else { return nil }
+        let clampedPref = max(0, min(totalPages - 1, preferredPageIndex))
+
+        if let prefPage = document.page(at: clampedPref) {
+            if let exactHit = HoverPeekGeometry.computeSmartCropExactNumber(
+                forPage: prefPage,
+                destinationPoint: preferredPoint,
+                kind: kind,
+                baseNumber: baseNumber,
+                targetNumber: targetNumber,
+                displayLabel: displayLabel
+            ) {
+                return (clampedPref, exactHit)
+            }
+        }
+
+        let desiredNum = (kind == .equation ? (targetNumber ?? baseNumber) : (baseNumber ?? targetNumber))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let num = desiredNum, !num.isEmpty {
+            var orderedIndices: [Int] = []
+            for delta in 1..<totalPages {
+                if clampedPref + delta < totalPages { orderedIndices.append(clampedPref + delta) }
+                if clampedPref - delta >= 0 { orderedIndices.append(clampedPref - delta) }
+            }
+
+            let escapedNum = NSRegularExpression.escapedPattern(for: num)
+            let fastPageRegex: NSRegularExpression? = {
+                switch kind {
+                case .figure:
+                    return try? NSRegularExpression(
+                        pattern: #"(?:Figures?|Figs?\.?|Schemes?|图|附图)\s*"# + escapedNum + #"(?![0-9a-zA-Z])"#,
+                        options: [.caseInsensitive]
+                    )
+                case .table:
+                    return try? NSRegularExpression(
+                        pattern: #"(?:Tables?|Tabs?\.?|表|附表)\s*"# + escapedNum + #"(?![0-9a-zA-Z])"#,
+                        options: [.caseInsensitive]
+                    )
+                case .equation:
+                    return try? NSRegularExpression(
+                        pattern: #"[\(\[ð]\s*"# + escapedNum + #"\s*[\)\]Þ]"#,
+                        options: [.caseInsensitive]
+                    )
+                default:
+                    return nil
+                }
+            }()
+
+            for idx in orderedIndices {
+                guard let page = document.page(at: idx) else { continue }
+                if cachedLayout(for: page) == nil, let regex = fastPageRegex, let pageStr = page.string {
+                    let range = NSRange(pageStr.startIndex..<pageStr.endIndex, in: pageStr)
+                    if regex.firstMatch(in: pageStr, options: [], range: range) == nil {
+                        continue
+                    }
+                }
+                if let hit = HoverPeekGeometry.computeSmartCropExactNumber(
+                    forPage: page,
+                    destinationPoint: nil,
+                    kind: kind,
+                    baseNumber: baseNumber,
+                    targetNumber: targetNumber,
+                    displayLabel: displayLabel
+                ) {
+                    return (idx, hit)
+                }
+            }
+        }
+
+        if let prefPage = document.page(at: clampedPref), preferredPoint != nil {
+            let fallback = HoverPeekGeometry.computeSmartCrop(
+                forPage: prefPage,
+                destinationPoint: preferredPoint,
+                linkText: displayLabel,
+                exactLinkText: displayLabel
+            )
+            if fallback.isValidTarget && fallback.targetKind.isHoverPeekEnabled {
+                return (clampedPref, fallback)
+            }
+        }
+        return nil
     }
 
     // MARK: - Helpers
@@ -2326,35 +3079,39 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
         let searchZone: CGRect
         if kind == .figure {
             searchZone = CGRect(
-                x: bodyRect.minX - 24.0,
-                y: max(upBounds.minY, bodyRect.minY - 125.0),
-                width: bodyRect.width + 48.0,
-                height: 135.0
+                x: max(upBounds.minX, bodyRect.minX - 36.0),
+                y: max(upBounds.minY, bodyRect.minY - 155.0),
+                width: min(upBounds.width, bodyRect.width + 72.0),
+                height: 168.0
             )
         } else {
             searchZone = CGRect(
-                x: bodyRect.minX - 24.0,
-                y: max(upBounds.minY, bodyRect.maxY - 12.0),
-                width: bodyRect.width + 48.0,
-                height: 95.0
+                x: max(upBounds.minX, bodyRect.minX - 36.0),
+                y: max(upBounds.minY, bodyRect.maxY - 16.0),
+                width: min(upBounds.width, bodyRect.width + 72.0),
+                height: 110.0
             )
         }
 
         let nearby = lines
-            .filter { !$0.rect.intersection(searchZone).isNull && $0.rect.width <= bodyRect.width * 1.35 + 32.0 }
+            .filter { !$0.rect.intersection(searchZone).isNull }
             .sorted { $0.rect.midY > $1.rect.midY }
 
         for idx in nearby.indices {
-            if let num = Self.extractFloatNumber(from: nearby[idx].text, kind: kind) {
+            if let num = Self.isFormalCaptionHeaderLine(nearby[idx].text, kind: kind) {
                 var block = nearby[idx].rect
                 var lastY = nearby[idx].rect.minY
                 for nextIdx in (idx + 1)..<nearby.count {
                     let cand = nearby[nextIdx]
                     let gap = lastY - cand.rect.maxY
-                    if gap <= 8.5 && gap >= -4.0 && abs(cand.rect.minX - block.minX) < 36.0 {
+                    if gap <= 9.0 && gap >= -4.0 && (abs(cand.rect.minX - block.minX) < 38.0 || abs(cand.rect.midX - block.midX) < 42.0) {
+                        if Self.isFormalCaptionHeaderLine(cand.text, kind: .figure) != nil ||
+                           Self.isFormalCaptionHeaderLine(cand.text, kind: .table) != nil {
+                            break
+                        }
                         block = block.union(cand.rect)
                         lastY = cand.rect.minY
-                    } else if gap > 8.5 {
+                    } else if gap > 9.0 {
                         break
                     }
                 }
@@ -2366,7 +3123,53 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
 
     // MARK: - Caption & Equation Number Parsers
 
+    static func isFormalCaptionHeaderLine(_ text: String, kind: HoverPeekTargetKind) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let kwPattern: String
+        switch kind {
+        case .figure:
+            kwPattern = #"(?:Extended\s+Data\s+|Supplementary\s+)?(?:Figures?|Figs?\.?|Schemes?|图|附图)"#
+        case .table:
+            kwPattern = #"(?:Extended\s+Data\s+|Supplementary\s+)?(?:Tables?|Tabs?\.?|表|附表)"#
+        default:
+            return nil
+        }
+        let pattern = #"^(?:[•▪\-\*\s])*"# + kwPattern +
+            #"[ \t]*([A-Za-z]?(?:\.\d+|\d+(?:\.\d+)?)|[IVX]{1,4}\b)(?![0-9a-zA-Z])(?:[ \t]*[\|:\.\-—–：]|[ \t]+[A-Z\p{Han}\(0-9]|[ \t]*$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        guard let m = regex.firstMatch(in: trimmed, options: [], range: range),
+              m.numberOfRanges >= 2,
+              let r = Range(m.range(at: 1), in: trimmed) else {
+            return nil
+        }
+        let num = HoverPeekLinkClassifier.stripSubpanelSuffix(String(trimmed[r]))
+        let afterMatch = String(trimmed[Range(m.range, in: trimmed)!.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let matchedPrefix = String(trimmed[Range(m.range, in: trimmed)!])
+        let hasDelimiter = (matchedPrefix.contains(".") && !matchedPrefix.lowercased().hasSuffix("fig.") && !matchedPrefix.lowercased().hasSuffix("figs.") && !matchedPrefix.lowercased().hasSuffix("tab.") && !matchedPrefix.lowercased().hasSuffix("tabs."))
+            || matchedPrefix.contains(":") || matchedPrefix.contains("：") || matchedPrefix.contains("|") || matchedPrefix.contains("—") || matchedPrefix.contains("–")
+        if !hasDelimiter && !afterMatch.isEmpty {
+            let fullAfterNum: String = {
+                let numEnd = Range(m.range(at: 1), in: trimmed)!.upperBound
+                return String(trimmed[numEnd...]).trimmingCharacters(in: .whitespaces)
+            }()
+            if fullAfterNum.range(
+                of: #"^(?:shows?|illustrates?|depicts?|presents?|summarizes?|lists?|compares?|demonstrates?|indicates?|reveals?|plots?|displays?|gives?|provides?|is|are|was|were|has|have|can|may|will)\b"#,
+                options: .regularExpression
+            ) != nil {
+                return nil
+            }
+        }
+        return num
+    }
+
     static func extractFloatNumber(from text: String, kind: HoverPeekTargetKind, allowAnywhere: Bool = false) -> String? {
+        if !allowAnywhere, let strict = isFormalCaptionHeaderLine(text, kind: kind) {
+            return strict
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let anchor = allowAnywhere ? #"(?:^|\b)"# : #"^(?:[•▪\-\*\s])*"#

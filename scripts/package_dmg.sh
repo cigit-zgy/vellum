@@ -71,7 +71,7 @@ if [[ ! -d "$APP_BUNDLE/Contents/Resources/DocLayoutYOLO.mlmodelc" ]]; then
     exit 1
 fi
 
-VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "2.14.0")"
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "2.16.0")"
 ARCH="$(uname -m)"
 DMG_PATH="${CUSTOM_OUT:-$BUILD_DIR/${APP_NAME}-${VERSION}-macOS-${ARCH}.dmg}"
 

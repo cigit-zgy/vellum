@@ -5,35 +5,87 @@ import PDFKit
 import SwiftUI
 import VellumCore
 
-/// Floating Cross-Reference / Citation Hover Peek snapshot context.
-public struct HoverPeekContext: Equatable {
+/// Sibling link annotation detected on the same phrase/line as the hovered cross-reference link
+/// (e.g. `"4"` in `"Fig. 2 and 4"`, `"(3)"` in `"Equations (2) and (3)"`, or `"Table 1"` in `"Fig. 2 and Table 1"`).
+public struct HoverPeekSiblingLink: @unchecked Sendable {
+    public let exactText: String
+    public let destination: PDFDestination
+
+    public init(exactText: String, destination: PDFDestination) {
+        self.exactText = exactText
+        self.destination = destination
+    }
+}
+
+/// Single rendered item inside a single or multi-item Hover Peek card.
+public struct HoverPeekItem: Equatable, Identifiable {
     public let id: String
     public let targetPageIndex: Int
     public let previewImage: NSImage
-    public let anchorPoint: CGPoint
     public let focusRatioFromTop: CGFloat
     public let targetKind: HoverPeekTargetKind
     public let displayLabel: String?
 
+    public init(
+        id: String,
+        targetPageIndex: Int,
+        previewImage: NSImage,
+        focusRatioFromTop: CGFloat,
+        targetKind: HoverPeekTargetKind,
+        displayLabel: String?
+    ) {
+        self.id = id
+        self.targetPageIndex = targetPageIndex
+        self.previewImage = previewImage
+        self.focusRatioFromTop = focusRatioFromTop
+        self.targetKind = targetKind
+        self.displayLabel = displayLabel
+    }
+
+    public static func == (lhs: HoverPeekItem, rhs: HoverPeekItem) -> Bool {
+        lhs.id == rhs.id && lhs.targetPageIndex == rhs.targetPageIndex && lhs.targetKind == rhs.targetKind
+    }
+}
+
+/// Floating Cross-Reference Hover Peek snapshot context (supports 1..9 items at 300 DPI).
+public struct HoverPeekContext: Equatable {
+    public let id: String
+    public let items: [HoverPeekItem]
+    public let anchorPoint: CGPoint
+    public let groupSummaryLabel: String?
+
+    public init(
+        id: String,
+        items: [HoverPeekItem],
+        anchorPoint: CGPoint,
+        groupSummaryLabel: String? = nil
+    ) {
+        self.id = id
+        self.items = items
+        self.anchorPoint = anchorPoint
+        self.groupSummaryLabel = groupSummaryLabel
+    }
+
+    public var targetPageIndex: Int { items.first?.targetPageIndex ?? 0 }
+    public var previewImage: NSImage { items.first?.previewImage ?? NSImage() }
+    public var focusRatioFromTop: CGFloat { items.first?.focusRatioFromTop ?? 0.25 }
+    public var targetKind: HoverPeekTargetKind { items.first?.targetKind ?? .generic }
+    public var displayLabel: String? { groupSummaryLabel ?? items.first?.displayLabel }
+
     public static func == (lhs: HoverPeekContext, rhs: HoverPeekContext) -> Bool {
-        lhs.id == rhs.id && lhs.targetPageIndex == rhs.targetPageIndex
-            && lhs.targetKind == rhs.targetKind
+        lhs.id == rhs.id && lhs.items == rhs.items
             && abs(lhs.anchorPoint.x - rhs.anchorPoint.x) < 1
             && abs(lhs.anchorPoint.y - rhs.anchorPoint.y) < 1
     }
 }
 
 private final class HoverPeekCacheEntry: NSObject {
-    let image: NSImage
-    let focusRatioFromTop: CGFloat
-    let targetKind: HoverPeekTargetKind
-    let displayLabel: String?
+    let items: [HoverPeekItem]
+    let groupSummaryLabel: String?
 
-    init(image: NSImage, focusRatioFromTop: CGFloat, targetKind: HoverPeekTargetKind, displayLabel: String?) {
-        self.image = image
-        self.focusRatioFromTop = focusRatioFromTop
-        self.targetKind = targetKind
-        self.displayLabel = displayLabel
+    init(items: [HoverPeekItem], groupSummaryLabel: String?) {
+        self.items = items
+        self.groupSummaryLabel = groupSummaryLabel
     }
 }
 
@@ -41,9 +93,15 @@ private final class HoverPeekCacheEntry: NSObject {
 private enum HoverPeekImageCache {
     static let shared: NSCache<NSString, HoverPeekCacheEntry> = {
         let cache = NSCache<NSString, HoverPeekCacheEntry>()
-        cache.countLimit = 32
+        cache.countLimit = 40
         return cache
     }()
+}
+
+private struct SiblingHint: Sendable {
+    let exactText: String
+    let pageIndex: Int
+    let destPoint: CGPoint
 }
 
 private final class UncheckedHoverRenderInputs: @unchecked Sendable {
@@ -52,20 +110,141 @@ private final class UncheckedHoverRenderInputs: @unchecked Sendable {
     let destPoint: CGPoint
     let linkText: String?
     let exactLinkText: String?
+    let requestedItems: [HoverPeekLinkClassification]
+    let groupSummaryLabel: String?
+    let siblingHints: [SiblingHint]
 
-    init(document: PDFDocument, pageIndex: Int, destPoint: CGPoint, linkText: String?, exactLinkText: String?) {
+    init(
+        document: PDFDocument,
+        pageIndex: Int,
+        destPoint: CGPoint,
+        linkText: String?,
+        exactLinkText: String?,
+        requestedItems: [HoverPeekLinkClassification],
+        groupSummaryLabel: String?,
+        siblingHints: [SiblingHint]
+    ) {
         self.document = document
         self.pageIndex = pageIndex
         self.destPoint = destPoint
         self.linkText = linkText
         self.exactLinkText = exactLinkText
+        self.requestedItems = requestedItems
+        self.groupSummaryLabel = groupSummaryLabel
+        self.siblingHints = siblingHints
     }
 }
 
 extension ReaderState {
-    // MARK: - #1 Cross-Reference & Citation Hover Peek (Content-Aware Smart Crop + Async Cache)
+    /// Print-grade 300 DPI rasterizer (`4.1667x` native PDF points, max edge up to `3400 px` single / `2400 px` multi-grid)
+    /// so thin vector plot lines, small superscripts/subscripts, and table typography stay crystal clear on Retina displays.
+    nonisolated private static func renderHighResCropImage(
+        page: PDFPage,
+        crop: HoverPeekCropResult,
+        isMultiGrid: Bool
+    ) -> NSImage? {
+        let maxCropDim = max(crop.cropRect.width, crop.cropRect.height)
+        guard maxCropDim >= 2.0 else { return nil }
 
-    public func updateHoverPeek(for destination: PDFDestination?, linkText: String? = nil, exactLinkText: String? = nil, anchorPoint: CGPoint) {
+        let printDPIScale: CGFloat = 300.0 / 72.0 // 4.1667x
+        let maxPixelEdge: CGFloat = isMultiGrid ? 2400.0 : 3400.0
+        let scale = max(2.2, min(printDPIScale, maxPixelEdge / maxCropDim))
+        let pixelW = max(1, Int((crop.cropRect.width * scale).rounded()))
+        let pixelH = max(1, Int((crop.cropRect.height * scale).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else { return nil }
+
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldSmoothFonts(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSubpixelPositionFonts(true)
+        ctx.setAllowsFontSubpixelPositioning(true)
+
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -crop.cropRect.minX, y: -crop.cropRect.minY)
+
+        let prevDisplays = page.displaysAnnotations
+        page.displaysAnnotations = false
+        page.draw(with: .cropBox, to: ctx)
+        page.displaysAnnotations = prevDisplays
+
+        guard let rawCGImg = ctx.makeImage() else { return nil }
+
+        let rotDeg = crop.displayRotationDegrees
+        let finalCGImg: CGImage
+        let imgSize: NSSize
+        if rotDeg == 90 || rotDeg == 270 {
+            let outW = pixelH
+            let outH = pixelW
+            if let rCtx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo.rawValue
+            ) {
+                rCtx.interpolationQuality = .high
+                rCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                rCtx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+                if rotDeg == 90 {
+                    rCtx.translateBy(x: 0, y: CGFloat(outH))
+                    rCtx.rotate(by: -.pi / 2)
+                } else {
+                    rCtx.translateBy(x: CGFloat(outW), y: 0)
+                    rCtx.rotate(by: .pi / 2)
+                }
+                rCtx.draw(rawCGImg, in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
+                finalCGImg = rCtx.makeImage() ?? rawCGImg
+                imgSize = NSSize(width: crop.cropRect.height, height: crop.cropRect.width)
+            } else {
+                finalCGImg = rawCGImg
+                imgSize = NSSize(width: crop.cropRect.width, height: crop.cropRect.height)
+            }
+        } else if rotDeg == 180,
+                  let rCtx = CGContext(
+                      data: nil, width: pixelW, height: pixelH,
+                      bitsPerComponent: 8, bytesPerRow: 0,
+                      space: colorSpace, bitmapInfo: bitmapInfo.rawValue
+                  ) {
+            rCtx.interpolationQuality = .high
+            rCtx.translateBy(x: CGFloat(pixelW), y: CGFloat(pixelH))
+            rCtx.rotate(by: .pi)
+            rCtx.draw(rawCGImg, in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
+            finalCGImg = rCtx.makeImage() ?? rawCGImg
+            imgSize = NSSize(width: crop.cropRect.width, height: crop.cropRect.height)
+        } else {
+            finalCGImg = rawCGImg
+            imgSize = NSSize(width: crop.cropRect.width, height: crop.cropRect.height)
+        }
+
+        return NSImage(cgImage: finalCGImg, size: imgSize)
+    }
+
+    // MARK: - #1 Cross-Reference Hover Peek (300 DPI + Multi-Figure / Multi-Table / Mixed Grid)
+
+    public func updateHoverPeek(
+        for destination: PDFDestination?,
+        linkText: String? = nil,
+        exactLinkText: String? = nil,
+        siblingLinks: [HoverPeekSiblingLink] = [],
+        anchorPoint: CGPoint
+    ) {
         guard let dest = destination,
               let targetPage = dest.page,
               let doc = document else {
@@ -78,14 +257,17 @@ extension ReaderState {
             return
         }
 
-        let classified = HoverPeekLinkClassifier.classify(linkText: linkText, exactText: exactLinkText)
-        guard classified.kind.isHoverPeekEnabled else {
+        let multi = HoverPeekLinkClassifier.classifyMulti(linkText: linkText, exactText: exactLinkText)
+        let requested = multi.enabledItems
+        guard !requested.isEmpty else {
             dismissHoverPeek()
             return
         }
+
         let pxKey = dest.point.x.isFinite && abs(dest.point.x) < 1e7 ? Int(dest.point.x.rounded()) : -1
         let pyKey = dest.point.y.isFinite && abs(dest.point.y) < 1e7 ? Int(dest.point.y.rounded()) : -1
-        let key = "\(targetIdx)|\(pxKey)|\(pyKey)|\(classified.kind.rawValue)|\(classified.targetNumber ?? "")"
+        let itemsSig = requested.map { "\($0.kind.rawValue):\($0.baseNumber ?? $0.targetNumber ?? "")" }.joined(separator: ",")
+        let key = "\(targetIdx)|\(pxKey)|\(pyKey)|\(itemsSig)"
         if hoverPeek?.id == key {
             return
         }
@@ -97,17 +279,13 @@ extension ReaderState {
             lastHoverPeekKey = key
             hoverPeek = HoverPeekContext(
                 id: key,
-                targetPageIndex: targetIdx,
-                previewImage: cached.image,
+                items: cached.items,
                 anchorPoint: anchorPoint,
-                focusRatioFromTop: cached.focusRatioFromTop,
-                targetKind: cached.targetKind,
-                displayLabel: cached.displayLabel
+                groupSummaryLabel: cached.groupSummaryLabel
             )
             return
         }
 
-        // Avoid rescheduling if we're already debouncing/rendering this exact link
         if lastHoverPeekKey == key {
             return
         }
@@ -115,24 +293,174 @@ extension ReaderState {
         hoverPeekWorkItem?.cancel()
         hoverPeekGeneration &+= 1
         let gen = hoverPeekGeneration
+
+        let hints: [SiblingHint] = siblingLinks.compactMap { sib in
+            guard let sp = sib.destination.page else { return nil }
+            let idx = doc.index(for: sp)
+            guard idx >= 0 else { return nil }
+            return SiblingHint(exactText: sib.exactText, pageIndex: idx, destPoint: sib.destination.point)
+        }
+
         let inputs = UncheckedHoverRenderInputs(
             document: doc,
             pageIndex: targetIdx,
             destPoint: dest.point,
             linkText: linkText,
-            exactLinkText: exactLinkText
+            exactLinkText: exactLinkText,
+            requestedItems: requested,
+            groupSummaryLabel: multi.groupSummaryLabel,
+            siblingHints: hints
         )
 
         let debounce = DispatchWorkItem { [weak self] in
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let page = inputs.document.page(at: inputs.pageIndex) else { return }
-                let crop = HoverPeekGeometry.computeSmartCrop(
-                    forPage: page,
-                    destinationPoint: inputs.destPoint,
-                    linkText: inputs.linkText,
-                    exactLinkText: inputs.exactLinkText
-                )
-                guard crop.isValidTarget, crop.targetKind.isHoverPeekEnabled else {
+                let isMulti = inputs.requestedItems.count > 1
+                let directCls = HoverPeekLinkClassifier.classify(linkText: inputs.linkText, exactText: inputs.exactLinkText)
+
+                func canonicalNum(_ c: HoverPeekLinkClassification) -> String {
+                    let n = (c.kind == .equation ? (c.targetNumber ?? c.baseNumber) : (c.baseNumber ?? c.targetNumber)) ?? ""
+                    return n.uppercased()
+                }
+
+                // Pre-classify sibling links on the hovered phrase so explicit sibling destinations (e.g. "4" -> Page 5) hit in O(1)
+                var siblingMap: [String: (pageIndex: Int, point: CGPoint)] = [:]
+                for h in inputs.siblingHints {
+                    let sCls = HoverPeekLinkClassifier.classify(linkText: inputs.linkText, exactText: h.exactText)
+                    if sCls.kind.isHoverPeekEnabled {
+                        let k = "\(sCls.kind.rawValue):\(canonicalNum(sCls))"
+                        if siblingMap[k] == nil {
+                            siblingMap[k] = (h.pageIndex, h.destPoint)
+                        }
+                    }
+                    // Also index bare number tokens (e.g. "4" or "(3)") directly against any matching kind
+                    let cleanedTok = HoverPeekLinkClassifier.stripSubpanelSuffix(
+                        h.exactText.trimmingCharacters(in: CharacterSet(charactersIn: "()[].,;: \t\n"))
+                    ).uppercased()
+                    if !cleanedTok.isEmpty {
+                        for kind in [HoverPeekTargetKind.figure, .table, .equation] {
+                            let bareKey = "\(kind.rawValue):\(cleanedTok)"
+                            if siblingMap[bareKey] == nil {
+                                siblingMap[bareKey] = (h.pageIndex, h.destPoint)
+                            }
+                        }
+                    }
+                }
+
+                var renderedItems: [HoverPeekItem] = []
+                var seenRectKeys = Set<String>()
+                var runningPageIdx = inputs.pageIndex
+
+                if !isMulti, let singleReq = inputs.requestedItems.first {
+                    // Single-item path: try target page first, and if exact requested number lives on an adjacent page, resolve across doc
+                    var resolvedPageIdx = inputs.pageIndex
+                    var resolvedCrop: HoverPeekCropResult?
+                    if let page = inputs.document.page(at: inputs.pageIndex) {
+                        if let exactOnTarget = HoverPeekGeometry.computeSmartCropExactNumber(
+                            forPage: page,
+                            destinationPoint: inputs.destPoint,
+                            kind: singleReq.kind,
+                            baseNumber: singleReq.baseNumber,
+                            targetNumber: singleReq.targetNumber,
+                            displayLabel: singleReq.displayLabel
+                        ) {
+                            resolvedCrop = exactOnTarget
+                        } else if let crossHit = DocLayoutCoreMLEngine.shared.resolveTargetAcrossDocument(
+                            in: inputs.document,
+                            preferredPageIndex: inputs.pageIndex,
+                            preferredPoint: inputs.destPoint,
+                            kind: singleReq.kind,
+                            baseNumber: singleReq.baseNumber,
+                            targetNumber: singleReq.targetNumber,
+                            displayLabel: singleReq.displayLabel
+                        ) {
+                            resolvedPageIdx = crossHit.pageIndex
+                            resolvedCrop = crossHit.crop
+                        } else {
+                            let fallback = HoverPeekGeometry.computeSmartCrop(
+                                forPage: page,
+                                destinationPoint: inputs.destPoint,
+                                linkText: inputs.linkText,
+                                exactLinkText: inputs.exactLinkText
+                            )
+                            if fallback.isValidTarget && fallback.targetKind.isHoverPeekEnabled {
+                                resolvedCrop = fallback
+                            }
+                        }
+                    }
+
+                    if let crop = resolvedCrop,
+                       crop.isValidTarget,
+                       crop.targetKind.isHoverPeekEnabled,
+                       let page = inputs.document.page(at: resolvedPageIdx),
+                       let nsImg = Self.renderHighResCropImage(page: page, crop: crop, isMultiGrid: false) {
+                        renderedItems.append(HoverPeekItem(
+                            id: "\(resolvedPageIdx)|\(singleReq.kind.rawValue)|\(canonicalNum(singleReq))",
+                            targetPageIndex: resolvedPageIdx,
+                            previewImage: nsImg,
+                            focusRatioFromTop: crop.focusRatioFromTop,
+                            targetKind: crop.targetKind,
+                            displayLabel: crop.displayLabel ?? singleReq.displayLabel
+                        ))
+                    }
+                } else {
+                    // Multi-item grid path (2..9 items across same or multiple pages)
+                    let directKey = "\(directCls.kind.rawValue):\(canonicalNum(directCls))"
+                    for req in inputs.requestedItems {
+                        let reqKey = "\(req.kind.rawValue):\(canonicalNum(req))"
+                        let prefPage: Int
+                        let prefPt: CGPoint?
+                        if reqKey == directKey {
+                            prefPage = inputs.pageIndex
+                            prefPt = inputs.destPoint
+                        } else if let sib = siblingMap[reqKey] {
+                            prefPage = sib.pageIndex
+                            prefPt = sib.point
+                        } else {
+                            prefPage = runningPageIdx
+                            prefPt = nil
+                        }
+
+                        guard let hit = DocLayoutCoreMLEngine.shared.resolveTargetAcrossDocument(
+                            in: inputs.document,
+                            preferredPageIndex: prefPage,
+                            preferredPoint: prefPt,
+                            kind: req.kind,
+                            baseNumber: req.baseNumber,
+                            targetNumber: req.targetNumber,
+                            displayLabel: req.displayLabel
+                        ),
+                        hit.crop.isValidTarget,
+                        hit.crop.targetKind.isHoverPeekEnabled,
+                        let page = inputs.document.page(at: hit.pageIndex) else {
+                            continue
+                        }
+
+                        runningPageIdx = hit.pageIndex
+                        let r = hit.crop.cropRect
+                        let dedupRectKey = "\(hit.pageIndex)|\(Int((r.minX / 6.0).rounded()))|\(Int((r.minY / 6.0).rounded()))|\(Int((r.width / 6.0).rounded()))|\(Int((r.height / 6.0).rounded()))"
+                        if seenRectKeys.contains(dedupRectKey) {
+                            continue
+                        }
+                        seenRectKeys.insert(dedupRectKey)
+
+                        if let nsImg = Self.renderHighResCropImage(
+                            page: page,
+                            crop: hit.crop,
+                            isMultiGrid: inputs.requestedItems.count > 1
+                        ) {
+                            renderedItems.append(HoverPeekItem(
+                                id: "\(hit.pageIndex)|\(reqKey)",
+                                targetPageIndex: hit.pageIndex,
+                                previewImage: nsImg,
+                                focusRatioFromTop: hit.crop.focusRatioFromTop,
+                                targetKind: hit.crop.targetKind,
+                                displayLabel: hit.crop.displayLabel ?? req.displayLabel
+                            ))
+                        }
+                    }
+                }
+
+                guard !renderedItems.isEmpty else {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.hoverPeekGeneration == gen else { return }
                         self.hoverPeek = nil
@@ -140,104 +468,28 @@ extension ReaderState {
                     return
                 }
 
-                // Crisp 2x Retina rendering scaled cleanly to the tight content crop
-                let maxCropDim = max(crop.cropRect.width, crop.cropRect.height)
-                let targetMaxPixels = min(1120.0, max(560.0, maxCropDim * 2.4))
-                let scale = min(3.2, max(1.2, targetMaxPixels / max(maxCropDim, 1)))
-                let pixelW = max(1, Int((crop.cropRect.width * scale).rounded()))
-                let pixelH = max(1, Int((crop.cropRect.height * scale).rounded()))
-
-                let colorSpace = CGColorSpaceCreateDeviceRGB()
-                let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-                guard let ctx = CGContext(
-                    data: nil,
-                    width: pixelW,
-                    height: pixelH,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 0,
-                    space: colorSpace,
-                    bitmapInfo: bitmapInfo.rawValue
-                ) else { return }
-
-                ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-                ctx.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
-                ctx.scaleBy(x: scale, y: scale)
-                ctx.translateBy(x: -crop.cropRect.minX, y: -crop.cropRect.minY)
-                page.draw(with: .cropBox, to: ctx)
-
-                guard let rawCGImg = ctx.makeImage() else { return }
-
-                let rotDeg = crop.displayRotationDegrees
-                let finalCGImg: CGImage
-                let imgSize: NSSize
-                if rotDeg == 90 || rotDeg == 270 {
-                    let outW = pixelH
-                    let outH = pixelW
-                    if let rCtx = CGContext(
-                        data: nil,
-                        width: outW,
-                        height: outH,
-                        bitsPerComponent: 8,
-                        bytesPerRow: 0,
-                        space: colorSpace,
-                        bitmapInfo: bitmapInfo.rawValue
-                    ) {
-                        rCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-                        rCtx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
-                        if rotDeg == 90 {
-                            rCtx.translateBy(x: 0, y: CGFloat(outH))
-                            rCtx.rotate(by: -.pi / 2)
-                        } else {
-                            rCtx.translateBy(x: CGFloat(outW), y: 0)
-                            rCtx.rotate(by: .pi / 2)
-                        }
-                        rCtx.draw(rawCGImg, in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
-                        finalCGImg = rCtx.makeImage() ?? rawCGImg
-                        imgSize = NSSize(width: crop.cropRect.height, height: crop.cropRect.width)
-                    } else {
-                        finalCGImg = rawCGImg
-                        imgSize = NSSize(width: crop.cropRect.width, height: crop.cropRect.height)
+                let summaryLabel: String? = {
+                    if renderedItems.count == 1 {
+                        return renderedItems[0].displayLabel
                     }
-                } else if rotDeg == 180,
-                          let rCtx = CGContext(
-                              data: nil, width: pixelW, height: pixelH,
-                              bitsPerComponent: 8, bytesPerRow: 0,
-                              space: colorSpace, bitmapInfo: bitmapInfo.rawValue
-                          ) {
-                    rCtx.translateBy(x: CGFloat(pixelW), y: CGFloat(pixelH))
-                    rCtx.rotate(by: .pi)
-                    rCtx.draw(rawCGImg, in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
-                    finalCGImg = rCtx.makeImage() ?? rawCGImg
-                    imgSize = NSSize(width: crop.cropRect.width, height: crop.cropRect.height)
-                } else {
-                    finalCGImg = rawCGImg
-                    imgSize = NSSize(width: crop.cropRect.width, height: crop.cropRect.height)
-                }
+                    return renderedItems.compactMap(\.displayLabel).joined(separator: " · ")
+                }()
 
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.hoverPeekGeneration == gen else { return }
-                    let nsImg = NSImage(cgImage: finalCGImg, size: imgSize)
-                    let entry = HoverPeekCacheEntry(
-                        image: nsImg,
-                        focusRatioFromTop: crop.focusRatioFromTop,
-                        targetKind: crop.targetKind,
-                        displayLabel: crop.displayLabel
-                    )
+                    let entry = HoverPeekCacheEntry(items: renderedItems, groupSummaryLabel: summaryLabel)
                     HoverPeekImageCache.shared.setObject(entry, forKey: cacheKeyString as NSString)
                     self.hoverPeek = HoverPeekContext(
                         id: key,
-                        targetPageIndex: inputs.pageIndex,
-                        previewImage: nsImg,
+                        items: renderedItems,
                         anchorPoint: anchorPoint,
-                        focusRatioFromTop: crop.focusRatioFromTop,
-                        targetKind: crop.targetKind,
-                        displayLabel: crop.displayLabel
+                        groupSummaryLabel: summaryLabel
                     )
                 }
             }
         }
         hoverPeekWorkItem = debounce
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: debounce)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40), execute: debounce)
     }
 
     public func dismissHoverPeek() {
@@ -273,12 +525,12 @@ extension ReaderState {
             bitmapInfo: bitmapInfo.rawValue
         ) else { return }
 
+        cgCtx.interpolationQuality = .high
         cgCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         cgCtx.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
         cgCtx.scaleBy(x: scale, y: scale)
         cgCtx.translateBy(x: -rect.minX, y: -rect.minY)
 
-        // Hide the dashed selection rectangle itself so the exported formula/figure is spotless.
         let prevDisplays = ctx.page.displaysAnnotations
         ctx.page.displaysAnnotations = false
         ctx.page.draw(with: .cropBox, to: cgCtx)
@@ -431,7 +683,7 @@ extension ReaderState {
         pdfView.go(to: dest)
     }
 
-    // MARK: - Phase 3: Lazy Single-Pass Research Index (Figures/Tables/Eqs, Acronyms, Citation Backlinks)
+    // MARK: - Phase 3: Lazy Single-Pass Research Index
 
     private final class UncheckedPDFBox: @unchecked Sendable {
         let document: PDFDocument
@@ -494,7 +746,7 @@ extension ReaderState {
         }
     }
 
-    // MARK: - Background Zero-Latency CoreML Layout Pre-Indexing (DocLayout-YOLO)
+    // MARK: - Background Zero-Latency CoreML Layout Pre-Indexing (DocLayout-YOLO + MinerU Vector Snap)
 
     public func scheduleHoverPeekLayoutPrewarm(invalidateExisting: Bool = false) {
         hoverLayoutPrewarmTask?.cancel()
@@ -510,7 +762,6 @@ extension ReaderState {
         let anchorPage = currentPageIndex
 
         hoverLayoutPrewarmTask = Task.detached(priority: .utility) {
-            // Yield 200 ms so initial PDF open, outline build, and first-frame render have 100% bandwidth
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled, DocLayoutCoreMLEngine.shared.isAvailable else { return }
 
@@ -537,7 +788,7 @@ extension ReaderState {
                         guard targetIdx >= 0, targetIdx < totalPages else { continue }
 
                         let exactRect = annot.bounds.intersection(pBounds)
-                        let contextRect = annot.bounds.insetBy(dx: -28.0, dy: -2.0).intersection(pBounds)
+                        let contextRect = annot.bounds.insetBy(dx: -42.0, dy: -2.0).intersection(pBounds)
                         let exactStr = exactRect.isNull ? nil : page.selection(for: exactRect)?.string
                         let ctxStr = contextRect.isNull ? nil : page.selection(for: contextRect)?.string
                         let cls = HoverPeekLinkClassifier.classify(linkText: ctxStr, exactText: exactStr)
@@ -554,7 +805,7 @@ extension ReaderState {
             let orderedSecondary = secondaryLinkPages
                 .subtracting(highPriorityPages)
                 .sorted { abs($0 - anchorPage) < abs($1 - anchorPage) }
-            let queue = Array((orderedPrimary + orderedSecondary).prefix(24))
+            let queue = Array((orderedPrimary + orderedSecondary).prefix(32))
 
             DocLayoutCoreMLEngine.shared.warmupModel()
             for targetIdx in queue {
