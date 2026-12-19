@@ -36,10 +36,15 @@ if [[ ! -x "$BIN_PATH" ]]; then
 fi
 
 echo "==> [2/4] Generating vector AppIcon.icns..."
-ICON_TMP="$BUILD_DIR/icon_work"
+# Stage iconset in /tmp to avoid iCloud FileProvider xattrs breaking iconutil
+ICON_TMP="/tmp/${APP_NAME}_icon_work.$$"
 ICONSET="$ICON_TMP/AppIcon.iconset"
-rm -rf "$ICON_TMP"
+rm -rf "$ICON_TMP" "$BUILD_DIR/icon_work"
 mkdir -p "$ICONSET"
+cleanup_icon_tmp() {
+    rm -rf "$ICON_TMP"
+}
+trap cleanup_icon_tmp EXIT
 
 cat > "$ICON_TMP/AppIcon.svg" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
@@ -101,7 +106,6 @@ if command -v rsvg-convert >/dev/null 2>&1; then
         size2=$((size * 2))
         rsvg-convert -w "$size2" -h "$size2" "$ICON_TMP/AppIcon.svg" -o "$ICONSET/icon_${size}x${size}@2x.png"
     done
-    iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns"
 else
     echo "    rsvg-convert not in PATH; rendering vector AppIcon via native macOS CoreGraphics..."
     cat > "$ICON_TMP/render_icon.swift" <<'SWIFT'
@@ -240,7 +244,40 @@ for base in [16, 32, 128, 256, 512] {
 }
 SWIFT
     swift "$ICON_TMP/render_icon.swift" "$ICONSET"
-    iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns"
+fi
+
+xattr -cr "$ICONSET" 2>/dev/null || true
+if ! iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns" 2>/dev/null || [[ ! -s "$ICON_TMP/AppIcon.icns" ]]; then
+    echo "    iconutil unavailable or rejected iconset; packing standard PNG-backed Apple icns via Python stdlib..."
+    python3 - "$ICONSET" "$ICON_TMP/AppIcon.icns" <<'PY'
+import os, struct, sys
+iconset, out_path = sys.argv[1], sys.argv[2]
+# Standard macOS PNG-backed icns OSType chunk mapping (16px..1024px)
+slots = [
+    (b"icp4", "icon_16x16.png"),
+    (b"icp5", "icon_32x32.png"),
+    (b"icp6", "icon_32x32@2x.png"),
+    (b"ic07", "icon_128x128.png"),
+    (b"ic08", "icon_256x256.png"),
+    (b"ic09", "icon_512x512.png"),
+    (b"ic10", "icon_512x512@2x.png"),
+    (b"ic11", "icon_16x16@2x.png"),
+    (b"ic12", "icon_32x32@2x.png"),
+    (b"ic13", "icon_128x128@2x.png"),
+    (b"ic14", "icon_256x256@2x.png"),
+]
+chunks = []
+for ostype, fname in slots:
+    fpath = os.path.join(iconset, fname)
+    if not os.path.isfile(fpath):
+        raise SystemExit(f"Missing icon PNG: {fpath}")
+    with open(fpath, "rb") as f:
+        data = f.read()
+    chunks.append(struct.pack(">4sI", ostype, 8 + len(data)) + data)
+body = b"".join(chunks)
+with open(out_path, "wb") as f:
+    f.write(struct.pack(">4sI", b"icns", 8 + len(body)) + body)
+PY
 fi
 
 if [[ ! -s "$ICON_TMP/AppIcon.icns" ]]; then
@@ -416,7 +453,7 @@ BACKUP_PATH="/Applications/.${APP_NAME}.app.backup.$$"
 rm -rf "$STAGE_PATH" "$BACKUP_PATH"
 
 cleanup_staging() {
-    rm -rf "$STAGE_PATH"
+    rm -rf "$STAGE_PATH" "$ICON_TMP"
 }
 trap cleanup_staging EXIT
 
@@ -432,6 +469,8 @@ fi
 
 if mv "$STAGE_PATH" "$INSTALL_PATH"; then
     rm -rf "$BACKUP_PATH"
+    touch "$INSTALL_PATH"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_PATH" >/dev/null 2>&1 || true
 else
     echo "Install swap failed; restoring previous $INSTALL_PATH" >&2
     if [[ -e "$BACKUP_PATH" ]]; then
