@@ -12,7 +12,8 @@ public struct SelectionAnnotationBubble: View {
     let containerSize: CGSize
 
     public var body: some View {
-        let pos = clampedPosition(anchor: context.anchorPoint, bubbleWidth: 380, bubbleHeight: 46)
+        let _ = settings.annotationPaletteVersion
+        let pos = clampedPosition(anchor: context.anchorPoint, bubbleWidth: 340, bubbleHeight: 46)
         VellumGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
                 // 6-color swatches — 1 click immediately applies Highlight in that color
@@ -106,6 +107,7 @@ public struct EditAnnotationBubble: View {
     @State private var noteDraft: String = ""
 
     public var body: some View {
+        let _ = settings.annotationPaletteVersion
         let bubbleHeight: CGFloat = showNoteField ? 148 : 48
         let pos = clampedPosition(anchor: context.anchorPoint, bubbleWidth: 360, bubbleHeight: bubbleHeight)
 
@@ -154,6 +156,41 @@ public struct EditAnnotationBubble: View {
                 }
 
                 Divider().frame(height: 16)
+
+                if context.kind.isTextMarkup {
+                    Button {
+                        state.copyEditingAnnotationText()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.primary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t("复制标注文字", "Copy annotated text"))
+                } else if context.kind == .rectangle {
+                    Button {
+                        state.copyAreaAnnotationAsPNG(dpi: 300)
+                    } label: {
+                        Image(systemName: "photo.badge.arrow.down")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.primary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t("复制 300 DPI 高清图（Keynote / PPT）", "Copy 300 DPI PNG (Keynote / PPT)"))
+
+                    Button {
+                        state.copyAreaAnnotationAsPDFSlice()
+                    } label: {
+                        Image(systemName: "doc.richtext")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.primary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t("复制矢量 PDF 切片（Illustrator / LaTeX）", "Copy vector PDF slice (Illustrator / LaTeX)"))
+                }
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -309,5 +346,46 @@ public struct PureFullScreenTopBar: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
+    }
+}
+
+/// Brief animated pulse banner displayed when LaTeX Forward Sync (`vellum://sync`) jumps into the PDF.
+public struct ForwardSyncPulseBanner: View {
+    let token: Int
+    let label: String
+    @State private var isVisible: Bool = false
+
+    public init(token: Int, label: String) {
+        self.token = token
+        self.label = label
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "scope")
+                .foregroundStyle(VellumPalette.accentColor)
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .vellumGlassRounded(VellumPalette.Radius.medium, interactive: false)
+        .overlay(
+            RoundedRectangle(cornerRadius: VellumPalette.Radius.medium, style: .continuous)
+                .strokeBorder(VellumPalette.accentColor.opacity(0.65), lineWidth: 1.5)
+        )
+        .opacity(isVisible ? 1 : 0)
+        .scaleEffect(isVisible ? 1.0 : 0.96)
+        .onAppear { triggerPulse() }
+        .onChange(of: token) { _, _ in triggerPulse() }
+    }
+
+    private func triggerPulse() {
+        withAnimation(.easeOut(duration: 0.16)) { isVisible = true }
+        let captured = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            guard captured == token else { return }
+            withAnimation(.easeIn(duration: 0.35)) { isVisible = false }
+        }
     }
 }

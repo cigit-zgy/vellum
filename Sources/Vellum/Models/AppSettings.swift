@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import Foundation
 import SwiftUI
@@ -131,37 +132,63 @@ public enum DefaultZoomPreset: String, CaseIterable, Identifiable {
     }
 }
 
-/// Rich dark-series 6-color highlighter palette inspired by Claude × Dracula & Dracula At Night themes.
+/// 4-color PDF Expert-style highlighter palette with customizable HEX overrides persisted in UserDefaults.
+/// Default order & HEX values per Vellum spec: #73FDFF, #FFFC79, #04E472, #FF8AD8.
 public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendable {
-    case amberGold
-    case terracotta
-    case emerald
-    case midnightCyan
-    case draculaViolet
-    case crimsonRose
+    case cyan
+    case yellow
+    case green
+    case pink
 
     public var id: String { rawValue }
 
     public func label(english: Bool) -> String {
         switch self {
-        case .amberGold: return english ? "Dark Amber" : "暗金"
-        case .terracotta: return english ? "Terracotta" : "陶土"
-        case .emerald: return english ? "Deep Emerald" : "翠绿"
-        case .midnightCyan: return english ? "Midnight Cyan" : "深青"
-        case .draculaViolet: return english ? "Deep Violet" : "暗紫"
-        case .crimsonRose: return english ? "Crimson Rose" : "绯红"
+        case .cyan:   return english ? "Cyan" : "冰青"
+        case .yellow: return english ? "Yellow" : "亮黄"
+        case .green:  return english ? "Green" : "翠绿"
+        case .pink:   return english ? "Pink" : "粉红"
         }
     }
 
-    public var rgb: (r: CGFloat, g: CGFloat, b: CGFloat) {
+    public var defaultHex: String {
         switch self {
-        case .amberGold:     return (0.851, 0.576, 0.149) // #D99326
-        case .terracotta:    return (0.851, 0.467, 0.341) // #D97757
-        case .emerald:       return (0.184, 0.659, 0.400) // #2FA866
-        case .midnightCyan:  return (0.184, 0.557, 0.722) // #2F8EB8
-        case .draculaViolet: return (0.541, 0.361, 0.847) // #8A5CD8
-        case .crimsonRose:   return (0.839, 0.306, 0.420) // #D64E6B
+        case .cyan:   return "73FDFF"
+        case .yellow: return "FFFC79"
+        case .green:  return "04E472"
+        case .pink:   return "FF8AD8"
         }
+    }
+
+    private var customDefaultsKey: String { "vellum.annotationColorHex.\(rawValue)" }
+
+    public var hexString: String {
+        if let saved = UserDefaults.standard.string(forKey: customDefaultsKey),
+           Self.parseHex(saved) != nil {
+            return saved.uppercased()
+        }
+        return defaultHex
+    }
+
+    public var rgb: (r: CGFloat, g: CGFloat, b: CGFloat) {
+        Self.parseHex(hexString) ?? Self.parseHex(defaultHex)!
+    }
+
+    public static func parseHex(_ hex: String) -> (r: CGFloat, g: CGFloat, b: CGFloat)? {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return nil }
+        let r = CGFloat((value >> 16) & 0xFF) / 255.0
+        let g = CGFloat((value >> 8) & 0xFF) / 255.0
+        let b = CGFloat(value & 0xFF) / 255.0
+        return (r, g, b)
+    }
+
+    public static func hexFromNSColor(_ color: NSColor) -> String? {
+        guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
+        let r = Int((max(0, min(1, srgb.redComponent)) * 255).rounded())
+        let g = Int((max(0, min(1, srgb.greenComponent)) * 255).rounded())
+        let b = Int((max(0, min(1, srgb.blueComponent)) * 255).rounded())
+        return String(format: "%02X%02X%02X", r, g, b)
     }
 
     public var swiftUIColor: Color {
@@ -175,11 +202,11 @@ public enum AnnotationColor: String, CaseIterable, Identifiable, Codable, Sendab
     }
 
     public static func nearest(to color: NSColor?) -> AnnotationColor {
-        guard let srgb = color?.usingColorSpace(.sRGB) else { return .amberGold }
+        guard let srgb = color?.usingColorSpace(.sRGB) else { return .cyan }
         let r = srgb.redComponent
         let g = srgb.greenComponent
         let b = srgb.blueComponent
-        var best: AnnotationColor = .amberGold
+        var best: AnnotationColor = .cyan
         var bestDist = CGFloat.greatestFiniteMagnitude
         for candidate in AnnotationColor.allCases {
             let c = candidate.rgb
@@ -248,8 +275,9 @@ public final class AppSettings: ObservableObject {
 
     // Annotations
     @Published public var defaultAnnotationColor: AnnotationColor {
-        didSet { defaults.set(defaultAnnotationColor.rawValue, forKey: "vellum.defaultAnnotationColorV2") }
+        didSet { defaults.set(defaultAnnotationColor.rawValue, forKey: "vellum.defaultAnnotationColorV3") }
     }
+    @Published public var annotationPaletteVersion: Int = 0
     @Published public var highlightOpacity: Double {
         didSet { defaults.set(highlightOpacity, forKey: "vellum.highlightOpacityV2") }
     }
@@ -257,16 +285,10 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(autoSaveAnnotations, forKey: "vellum.autoSaveAnnotations") }
     }
 
-    // Hot Reload & SyncTeX
-    @Published public var autoHotReload: Bool {
-        didSet { defaults.set(autoHotReload, forKey: "vellum.autoHotReload") }
-    }
-    @Published public var hotReloadDebounce: Double {
-        didSet { defaults.set(hotReloadDebounce, forKey: "vellum.hotReloadDebounce") }
-    }
-    @Published public var syncTeXEditor: SyncTeXEditorChoice {
-        didSet { defaults.set(syncTeXEditor.rawValue, forKey: "vellum.syncTeXEditor") }
-    }
+    // Hot Reload & SyncTeX — locked per spec (ON, 0.15s debounce, auto-detect editor)
+    public let autoHotReload: Bool = true
+    public let hotReloadDebounce: Double = 0.15
+    public let syncTeXEditor: SyncTeXEditorChoice = .auto
 
     // Reading Defaults
     @Published public var defaultLayout: DisplayLayoutMode {
@@ -289,6 +311,20 @@ public final class AppSettings: ObservableObject {
         isEnglish ? en : zh
     }
 
+    public func setCustomColor(_ color: Color, for swatch: AnnotationColor) {
+        let nsColor = NSColor(color)
+        guard let hex = AnnotationColor.hexFromNSColor(nsColor) else { return }
+        defaults.set(hex, forKey: "vellum.annotationColorHex.\(swatch.rawValue)")
+        annotationPaletteVersion += 1
+    }
+
+    public func resetAnnotationColors() {
+        for swatch in AnnotationColor.allCases {
+            defaults.removeObject(forKey: "vellum.annotationColorHex.\(swatch.rawValue)")
+        }
+        annotationPaletteVersion += 1
+    }
+
     private init() {
         self.language = AppLanguage(rawValue: defaults.string(forKey: "vellum.language") ?? "") ?? .system
         self.appTheme = AppThemeMode(rawValue: defaults.string(forKey: "vellum.appTheme") ?? "") ?? .system
@@ -303,20 +339,18 @@ public final class AppSettings: ObservableObject {
         self.showStatusToast = (defaults.object(forKey: "vellum.showStatusToast") as? Bool) ?? true
         self.fullScreenBackground = FullScreenBackgroundStyle(rawValue: defaults.string(forKey: "vellum.fullScreenBackground") ?? "") ?? .pureInk
 
-        self.defaultAnnotationColor = AnnotationColor(rawValue: defaults.string(forKey: "vellum.defaultAnnotationColorV2") ?? "") ?? .amberGold
+        self.defaultAnnotationColor = AnnotationColor(rawValue: defaults.string(forKey: "vellum.defaultAnnotationColorV3") ?? "") ?? .cyan
         let savedOpacity = defaults.object(forKey: "vellum.highlightOpacityV2") as? Double
         self.highlightOpacity = savedOpacity ?? 0.50
         self.autoSaveAnnotations = (defaults.object(forKey: "vellum.autoSaveAnnotations") as? Bool) ?? true
 
-        self.autoHotReload = (defaults.object(forKey: "vellum.autoHotReload") as? Bool) ?? true
-        let savedDebounce = defaults.object(forKey: "vellum.hotReloadDebounce") as? Double
-        self.hotReloadDebounce = savedDebounce ?? 0.25
-        self.syncTeXEditor = SyncTeXEditorChoice(rawValue: defaults.string(forKey: "vellum.syncTeXEditor") ?? "") ?? .auto
+        defaults.set(true, forKey: "vellum.autoHotReload")
+        defaults.set(0.15, forKey: "vellum.hotReloadDebounce")
 
         self.defaultLayout = DisplayLayoutMode(rawValue: defaults.string(forKey: "vellum.defaultLayout") ?? "") ?? .continuous
         self.defaultZoomPreset = DefaultZoomPreset(rawValue: defaults.string(forKey: "vellum.defaultZoomPreset") ?? "") ?? .fitWidth
         self.rememberPosition = (defaults.object(forKey: "vellum.rememberPosition") as? Bool) ?? true
-        self.rememberWindowSize = (defaults.object(forKey: "vellum.rememberWindowSize") as? Bool) ?? true
+        self.rememberWindowSize = (defaults.object(forKey: "vellum.rememberWindowSize") as? Bool) ?? false
 
         syncAppleLanguages()
     }
@@ -362,15 +396,13 @@ public final class AppSettings: ObservableObject {
         glassTintOpacity = 0.82
         showStatusToast = true
         fullScreenBackground = .pureInk
-        defaultAnnotationColor = .amberGold
+        defaultAnnotationColor = .cyan
+        resetAnnotationColors()
         highlightOpacity = 0.50
         autoSaveAnnotations = true
-        autoHotReload = true
-        hotReloadDebounce = 0.25
-        syncTeXEditor = .auto
         defaultLayout = .continuous
         defaultZoomPreset = .fitWidth
         rememberPosition = true
-        rememberWindowSize = true
+        rememberWindowSize = false
     }
 }

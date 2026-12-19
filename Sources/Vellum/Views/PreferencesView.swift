@@ -14,23 +14,14 @@ public struct PreferencesView: View {
                     Label(settings.t("通用", "General"), systemImage: "gearshape")
                 }
 
-            appearanceTab
-                .tabItem {
-                    Label(settings.t("外观与玻璃", "Appearance"), systemImage: "sparkles")
-                }
 
             annotationsTab
                 .tabItem {
                     Label(settings.t("标注", "Annotations"), systemImage: "highlighter")
                 }
-
-            reloadSyncTeXTab
-                .tabItem {
-                    Label(settings.t("热重载与跳转", "Reload & Sync"), systemImage: "arrow.triangle.2.circlepath")
-                }
         }
         .padding(18)
-        .frame(width: 550, height: 470)
+        .frame(width: 560, height: 540)
     }
 
     private var generalTab: some View {
@@ -74,19 +65,6 @@ public struct PreferencesView: View {
                 Toggle(settings.t("记住窗口尺寸与位置", "Remember window size & position"), isOn: $settings.rememberWindowSize)
             }
 
-            HStack {
-                Spacer()
-                Button(settings.t("恢复默认设置", "Reset to Defaults")) {
-                    settings.resetToDefaults()
-                }
-            }
-            .padding(.top, 4)
-        }
-        .formStyle(.grouped)
-    }
-
-    private var appearanceTab: some View {
-        Form {
             Section(settings.t("应用界面主题（默认跟随系统）", "App Theme (Default: Follow System)")) {
                 Picker(settings.t("白天 / 黑夜模式", "Light / Dark Mode"), selection: $settings.appTheme) {
                     ForEach(AppThemeMode.allCases) { mode in
@@ -170,9 +148,18 @@ public struct PreferencesView: View {
                         .frame(width: 42, alignment: .trailing)
                 }
             }
+
+            HStack {
+                Spacer()
+                Button(settings.t("恢复默认设置", "Reset to Defaults")) {
+                    settings.resetToDefaults()
+                }
+            }
+            .padding(.top, 4)
         }
         .formStyle(.grouped)
     }
+
 
     private var glassLevelLabel: String {
         let pct = Int((settings.glassTintOpacity * 100).rounded())
@@ -186,32 +173,57 @@ public struct PreferencesView: View {
     }
 
     private var annotationsTab: some View {
-        Form {
-            Section(settings.t("荧光笔标注配色与浓度", "Highlighter Palette & Opacity")) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(settings.t("默认标注颜色（暗色系 6 色）", "Default Annotation Color (Dark 6-Color Palette)"))
-                        .font(.system(size: 12.5))
-                    HStack(spacing: 12) {
-                        ForEach(AnnotationColor.allCases) { swatch in
+        let _ = settings.annotationPaletteVersion
+        return Form {
+            Section(settings.t("荧光笔标注配色与自定义", "Highlighter Palette & Custom Colors")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(settings.t("默认标注颜色（点击圆点设为默认，右侧色块可自定义）", "Default Color (Click dot to select, use picker to customize)"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(settings.t("恢复默认配色", "Reset Colors")) {
+                            settings.resetAnnotationColors()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    ForEach(AnnotationColor.allCases) { swatch in
+                        HStack(spacing: 12) {
                             Button {
                                 settings.defaultAnnotationColor = swatch
                             } label: {
-                                VStack(spacing: 4) {
+                                HStack(spacing: 8) {
                                     Circle()
                                         .fill(swatch.swiftUIColor)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 22, height: 22)
                                         .overlay(
                                             Circle().strokeBorder(
-                                                settings.defaultAnnotationColor == swatch ? Color.primary : Color.primary.opacity(0.22),
+                                                settings.defaultAnnotationColor == swatch ? Color.primary : Color.primary.opacity(0.25),
                                                 lineWidth: settings.defaultAnnotationColor == swatch ? 2.2 : 0.8
                                             )
                                         )
                                     Text(swatch.label(english: settings.isEnglish))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 12.5, weight: settings.defaultAnnotationColor == swatch ? .semibold : .regular))
                                 }
                             }
                             .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Text("#\(swatch.hexString)")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+
+                            ColorPicker(
+                                "",
+                                selection: Binding(
+                                    get: { swatch.swiftUIColor },
+                                    set: { settings.setCustomColor($0, for: swatch) }
+                                ),
+                                supportsOpacity: false
+                            )
+                            .labelsHidden()
                         }
                     }
                 }
@@ -225,31 +237,6 @@ public struct PreferencesView: View {
                 }
 
                 Toggle(settings.t("每次标注后自动直接回写原文件", "Auto-save annotations directly back to PDF"), isOn: $settings.autoSaveAnnotations)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var reloadSyncTeXTab: some View {
-        Form {
-            Section(settings.t("重编译无缝热重载", "Seamless Hot Reload")) {
-                Toggle(settings.t("文件更新时自动无感刷新并保持原位置", "Auto-reload on disk change while preserving position"), isOn: $settings.autoHotReload)
-
-                HStack {
-                    Text(settings.t("防抖延迟", "Debounce Delay"))
-                    Slider(value: $settings.hotReloadDebounce, in: 0.15...1.0, step: 0.05)
-                    Text(String(format: "%.2f %@", settings.hotReloadDebounce, settings.t("秒", "s")))
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .frame(width: 52, alignment: .trailing)
-                }
-            }
-
-            Section(settings.t("源码反向跳转（⌘⇧ + 单击）", "Source Inverse Jump (⌘⇧ + Click)")) {
-                Picker(settings.t("目标编辑器", "Target Editor"), selection: $settings.syncTeXEditor) {
-                    ForEach(SyncTeXEditorChoice.allCases) { choice in
-                        Text(choice.label(english: settings.isEnglish)).tag(choice)
-                    }
-                }
             }
         }
         .formStyle(.grouped)

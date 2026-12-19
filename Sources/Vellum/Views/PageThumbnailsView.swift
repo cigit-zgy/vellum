@@ -454,7 +454,9 @@ public struct PageThumbnailsView: View {
                     .font(.system(size: 12.5, weight: .medium))
                 Text(title)
                     .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)

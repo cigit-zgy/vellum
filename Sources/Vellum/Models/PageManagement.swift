@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import Foundation
 import PDFKit
@@ -7,30 +8,25 @@ import PDFKit
 public final class PDFPageClipboard: ObservableObject {
     public static let shared = PDFPageClipboard()
     @Published public private(set) var copiedPageCount: Int = 0
-    public private(set) var copiedPagesData: Data?
+    private var copiedPages: [PDFPage] = []
 
     public var hasPages: Bool {
-        copiedPagesData != nil && copiedPageCount > 0
+        !copiedPages.isEmpty && copiedPageCount > 0
     }
 
+    /// Stores copied PDFPage instances directly in memory — eliminates synchronous
+    /// `dataRepresentation()` serialization lag on `@MainActor` during Contact Sheet copy/paste.
     @discardableResult
     public func copy(pages: [PDFPage]) -> Bool {
-        guard !pages.isEmpty else { return false }
-        let tempDoc = PDFDocument()
-        for (idx, page) in pages.enumerated() {
-            if let copyPage = page.copy() as? PDFPage {
-                tempDoc.insert(copyPage, at: idx)
-            }
-        }
-        guard tempDoc.pageCount > 0, let data = tempDoc.dataRepresentation() else { return false }
-        self.copiedPagesData = data
-        self.copiedPageCount = tempDoc.pageCount
+        let clones = PageStructuralOps.clonePagesInMemory(pages)
+        guard !clones.isEmpty else { return false }
+        self.copiedPages = clones
+        self.copiedPageCount = clones.count
         return true
     }
 
     public func makePagesForPaste() -> [PDFPage] {
-        guard let data = copiedPagesData, let doc = PDFDocument(data: data) else { return [] }
-        return (0..<doc.pageCount).compactMap { doc.page(at: $0) }
+        PageStructuralOps.clonePagesInMemory(copiedPages)
     }
 }
 

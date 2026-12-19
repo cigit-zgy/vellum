@@ -2,6 +2,7 @@ import AppKit
 import CoreImage
 import PDFKit
 import SwiftUI
+import VellumCore
 
 /// Native AppKit bottom-right page indicator (`3 / 22`) updated synchronously at 120Hz
 /// directly on scroll frames with ZERO SwiftUI redraw overhead, using macOS 26 `NSGlassEffectView`
@@ -183,6 +184,8 @@ public final class InteractivePDFView: PDFView {
     public var onAnnotationClicked: ((PDFAnnotation, PDFPage, CGPoint) -> Void)?
     public var onAreaRectDrawn: ((PDFPage, CGRect, CGPoint) -> Void)?
     public var onDismissPopovers: (() -> Void)?
+    public var onLinkHoverPeek: ((PDFDestination?, String?, String?, CGPoint) -> Void)?
+    public var onWillNavigateLink: (() -> Void)?
 
     public var isAreaSelectionMode: Bool = false {
         didSet {
@@ -192,7 +195,7 @@ public final class InteractivePDFView: PDFView {
             window?.invalidateCursorRects(for: self)
         }
     }
-    public var areaStrokeColor: NSColor = AnnotationColor.amberGold.nsColor(alpha: 0.95)
+    public var areaStrokeColor: NSColor = AnnotationColor.cyan.nsColor(alpha: 0.95)
 
     let scrollHUD = NativeScrollPageHUD(frame: .zero)
 
@@ -200,6 +203,7 @@ public final class InteractivePDFView: PDFView {
     private var areaDragCurrent: NSPoint?
     private var rubberBandLayer: CAShapeLayer?
     private var mouseDownPoint: NSPoint?
+    private var hoverTrackingArea: NSTrackingArea?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -253,15 +257,100 @@ public final class InteractivePDFView: PDFView {
         guard let items = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [
             .urlReadingFileURLsOnly: true
         ]) as? [URL] else { return nil }
-        return items.first { $0.pathExtension.lowercased() == "pdf" }
+        return items.first { VellumDocumentKind.from(url: $0) != nil }
+    }
+
+    // MARK: Hover Peek Tracking (#1 Cross-Reference & Citation Hover Peek)
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard !isAreaSelectionMode, document != nil else {
+            onLinkHoverPeek?(nil, nil, nil, .zero)
+            return
+        }
+        let locInView = convert(event.locationInWindow, from: nil)
+        if let hit = internalLinkHit(atViewPoint: locInView) {
+            onLinkHoverPeek?(hit.destination, hit.linkText, hit.exactText, toSwiftUIPoint(locInView))
+        } else {
+            onLinkHoverPeek?(nil, nil, nil, .zero)
+        }
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onLinkHoverPeek?(nil, nil, nil, .zero)
+    }
+
+    private func internalLinkHit(atViewPoint viewPoint: NSPoint) -> (destination: PDFDestination, linkText: String?, exactText: String?)? {
+        guard let page = page(for: viewPoint, nearest: false) else { return nil }
+        let ptOnPage = convert(viewPoint, to: page)
+        for annot in page.annotations.reversed() {
+            guard (annot.type ?? "").lowercased() == "link" else { continue }
+            guard annot.bounds.insetBy(dx: -3, dy: -3).contains(ptOnPage) else { continue }
+            if let dest = annot.destination ?? (annot.action as? PDFActionGoTo)?.destination, dest.page != nil {
+                let exactText = page.selection(for: annot.bounds)?.string
+                let pb = page.bounds(for: displayBox)
+                let isRightColumn = pb.width >= 380 && annot.bounds.minX >= pb.midX - 6.0
+                let colMinX = isRightColumn ? (pb.midX - 3.0) : pb.minX
+                let leftReach = max(colMinX, annot.bounds.minX - 78.0)
+                let expanded = CGRect(
+                    x: leftReach,
+                    y: annot.bounds.minY,
+                    width: max(annot.bounds.width + 4.0, annot.bounds.maxX - leftReach + 4.0),
+                    height: annot.bounds.height
+                )
+                var linkText = page.selection(for: expanded)?.string ?? exactText
+                // Handle line-wrapped cross-references (e.g. "Fig.\n3" or "Table\n4") when link sits at column left margin
+                if annot.bounds.minX - colMinX <= 54.0 {
+                    let colMaxX = isRightColumn ? (pb.maxX - 18.0) : min(pb.maxX - 18.0, pb.midX - 6.0)
+                    if colMaxX > colMinX + 60.0 {
+                        let prevLineTail = CGRect(
+                            x: max(colMinX, colMaxX - 72.0),
+                            y: annot.bounds.maxY + 1.0,
+                            width: min(72.0, colMaxX - colMinX),
+                            height: max(8.0, min(14.0, annot.bounds.height + 2.0))
+                        )
+                        if let prevStr = page.selection(for: prevLineTail)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !prevStr.isEmpty {
+                            linkText = prevStr + " " + (linkText ?? "")
+                        }
+                    }
+                }
+                return (dest, linkText, exactText)
+            }
+        }
+        return nil
+    }
+
+    private func internalLinkDestination(atViewPoint viewPoint: NSPoint) -> PDFDestination? {
+        internalLinkHit(atViewPoint: viewPoint)?.destination
     }
 
     // MARK: Mouse Interactions
 
     public override func mouseDown(with event: NSEvent) {
         onActivate?()
+        onLinkHoverPeek?(nil, nil, nil, .zero)
         let locInView = convert(event.locationInWindow, from: nil)
         mouseDownPoint = locInView
+        if internalLinkDestination(atViewPoint: locInView) != nil {
+            onWillNavigateLink?()
+        }
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == [.command, .shift], let doc = document {
@@ -622,6 +711,16 @@ public struct VellumPDFView: NSViewRepresentable {
         view.onDismissPopovers = { [weak coordinator] in
             Task { @MainActor in
                 coordinator?.state.dismissAnnotationPopovers()
+            }
+        }
+        view.onLinkHoverPeek = { [weak coordinator] dest, linkText, exactText, anchor in
+            Task { @MainActor in
+                coordinator?.state.updateHoverPeek(for: dest, linkText: linkText, exactLinkText: exactText, anchorPoint: anchor)
+            }
+        }
+        view.onWillNavigateLink = { [weak coordinator] in
+            Task { @MainActor in
+                coordinator?.state.recordJumpAnchorBeforeNavigation()
             }
         }
     }

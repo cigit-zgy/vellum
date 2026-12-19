@@ -176,13 +176,34 @@ struct PureFullScreenBridge: NSViewRepresentable {
                 }
             })
 
-            // AppKit allows one window per autosave name; later windows cascade instead.
+            // Default: snap newly opened reader windows to fill the left half of the screen
+            // (unless the user explicitly enabled "Remember window size & position" and already has a saved frame).
+            let hasSavedFrame = AppSettings.shared.rememberWindowSize
+                && UserDefaults.standard.string(forKey: "NSWindow Frame VellumReaderWindow") != nil
             if AppSettings.shared.rememberWindowSize,
                !NSApp.windows.contains(where: { $0 !== window && $0.frameAutosaveName == "VellumReaderWindow" }) {
                 window.setFrameAutosaveName("VellumReaderWindow")
             }
+            if !hasSavedFrame {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, self.window === window else { return }
+                    self.applyDefaultLeftHalfFrame(to: window)
+                }
+            }
 
             installMonitorsIfNeeded()
+        }
+
+        private func applyDefaultLeftHalfFrame(to window: NSWindow) {
+            guard !window.styleMask.contains(.fullScreen),
+                  let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let leftHalf = NSRect(
+                x: screenFrame.minX,
+                y: screenFrame.minY,
+                width: floor(screenFrame.width * 0.5),
+                height: screenFrame.height
+            )
+            window.setFrame(leftHalf, display: true)
         }
 
         private func installWindowDelegate(on window: NSWindow) {

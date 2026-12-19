@@ -7,18 +7,50 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "Vellum", targets: ["Vellum"])
+        .library(name: "VellumCore", targets: ["VellumCore"]),
+        .executable(name: "Vellum", targets: ["Vellum"]),
+        .executable(name: "VellumTestRunner", targets: ["VellumTestRunner"]),
     ],
     targets: [
+        .target(
+            name: "VellumCore",
+            path: "Sources/VellumCore",
+            linkerSettings: [
+                .linkedFramework("PDFKit"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("CoreVideo"),
+            ]
+        ),
         .executableTarget(
             name: "Vellum",
+            dependencies: ["VellumCore"],
             path: "Sources/Vellum",
             linkerSettings: [
                 .linkedFramework("PDFKit"),
                 .linkedFramework("Quartz"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("CoreVideo"),
             ]
-        )
+        ),
+        .executableTarget(
+            name: "VellumTestRunner",
+            dependencies: ["VellumCore"],
+            path: "Tests/VellumCoreTests",
+            linkerSettings: [
+                .linkedFramework("PDFKit"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("CoreVideo"),
+            ]
+        ),
     ]
 )

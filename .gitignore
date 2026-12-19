@@ -1,5 +1,9 @@
 .build/
 .swiftpm/
 build/
+tmp/
 *.xcodeproj
 .DS_Store
+
+assets/local-site/
+assets/logs/

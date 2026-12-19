@@ -23,10 +23,10 @@ echo "==> [1/4] Compiling Release binary (SwiftPM)..."
 # system colours Preview uses. Giving the linker the real SDK version opts the app into the
 # current system design. "14.0" mirrors the package platform in Package.swift.
 VELLUM_SDK_VERSION="$(xcrun --show-sdk-version)"
-swift build -c release \
+swift build --disable-sandbox -c release \
     -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$VELLUM_SDK_VERSION"
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+BIN_PATH="$(swift build --disable-sandbox -c release --show-bin-path)/${APP_NAME}"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "Error: compiled binary not found at $BIN_PATH" >&2
     exit 1
@@ -125,6 +125,14 @@ if [[ -f "$ICON_TMP/AppIcon.icns" ]]; then
     cp "$ICON_TMP/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
+if [[ -d "$ROOT_DIR/assets/DocLayoutYOLO.mlmodelc" ]]; then
+    echo "    Bundling self-contained CoreML layout model (DocLayoutYOLO.mlmodelc)..."
+    ditto --noextattr --norsrc "$ROOT_DIR/assets/DocLayoutYOLO.mlmodelc" "$APP_BUNDLE/Contents/Resources/DocLayoutYOLO.mlmodelc"
+else
+    echo "Error: missing required CoreML model at $ROOT_DIR/assets/DocLayoutYOLO.mlmodelc" >&2
+    exit 1
+fi
+
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -152,9 +160,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.13.3</string>
+    <string>2.15.0</string>
     <key>CFBundleVersion</key>
-    <string>24</string>
+    <string>26</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -169,6 +177,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
             <key>UTTypeConformsTo</key>
             <array>
                 <string>public.data</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>local.vellum.sync</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>vellum</string>
             </array>
         </dict>
     </array>
@@ -188,6 +207,34 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
             <key>CFBundleTypeExtensions</key>
             <array>
                 <string>pdf</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Scientific Figures &amp; Assets (PSD/SVG/TIFF/PNG/JPEG)</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.adobe.photoshop-image</string>
+                <string>public.svg-image</string>
+                <string>public.tiff</string>
+                <string>public.png</string>
+                <string>public.jpeg</string>
+                <string>org.webmproject.webp</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>psd</string>
+                <string>svg</string>
+                <string>tif</string>
+                <string>tiff</string>
+                <string>png</string>
+                <string>jpg</string>
+                <string>jpeg</string>
+                <string>webp</string>
             </array>
         </dict>
     </array>

@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import Foundation
 import PDFKit
@@ -97,9 +98,15 @@ public struct DocumentUndoEntry {
             oldType: String?,
             oldContents: String?
         )
-        /// Whole-document snapshot taken before a page edit. `bookmarkIndexMap` records where each
+        /// Whole-document snapshot taken before a destructive page edit. `bookmarkIndexMap` records where each
         /// bookmark was before the edit, so bookmarks can follow their pages when the edit is undone.
         case documentSnapshot(Data, bookmarkIndexMap: [UUID: Int])
+        /// Lightweight structural undo for page insertion/paste (avoids full-PDF serialization on MainActor).
+        case insertedPages(indices: [Int])
+        /// Lightweight structural undo for page rotation.
+        case rotatedPages(indices: [Int], deltaDegrees: Int)
+        /// Venn-merged text markup replacement (restores absorbed annotations and removes merged one).
+        case replacedAnnotations(page: PDFPage, added: PDFAnnotation, removed: [PDFAnnotation])
     }
 }
 
@@ -211,12 +218,29 @@ public enum AnnotationEngine {
         return annotation.bounds.insetBy(dx: -tolerance, dy: -tolerance).contains(pt)
     }
 
+    /// Merges overlapping or adjacent same-line rects into clean non-overlapping Venn-union intervals.
+    private static func mergeLineRects(_ rects: [CGRect]) -> [CGRect] {
+        AnnotationGeometry.mergeLineRects(rects)
+    }
+
+    private static func rectsOverlapOrTouch(_ a: [CGRect], _ b: [CGRect]) -> Bool {
+        for ra in a {
+            let expanded = ra.insetBy(dx: -4.0, dy: -1.5)
+            for rb in b {
+                if expanded.intersects(rb) { return true }
+            }
+        }
+        return false
+    }
+
+    /// Creates text markup with Venn-diagram union merging: overlapping/touching annotations of the same kind
+    /// on the same page fuse into a single clean annotation instead of stacking duplicates.
     public static func createTextMarkup(
         from selection: PDFSelection,
         kind: AnnotationKind,
         color: AnnotationColor,
         highlightOpacity: Double
-    ) -> [(page: PDFPage, annotation: PDFAnnotation)] {
+    ) -> [(page: PDFPage, annotation: PDFAnnotation, removed: [PDFAnnotation])] {
         guard kind.isTextMarkup else { return [] }
         let lineSelections = selection.selectionsByLine()
         let effectiveLines = lineSelections.isEmpty ? [selection] : lineSelections
@@ -234,17 +258,33 @@ public enum AnnotationEngine {
             }
         }
 
-        var created: [(page: PDFPage, annotation: PDFAnnotation)] = []
+        var created: [(page: PDFPage, annotation: PDFAnnotation, removed: [PDFAnnotation])] = []
         for group in rectsByPage {
-            guard let first = group.rects.first else { continue }
-            // Expand outer bounds slightly so Highlight padding isn't clipped by PDFView redraw rect,
-            // while keeping exact text quads in quadrilateralPoints for consistent style switching.
-            let textUnion = group.rects.dropFirst().reduce(first) { $0.union($1) }
+            guard !group.rects.isEmpty else { continue }
+            var combinedRects = group.rects
+            var absorbed: [PDFAnnotation] = []
+            var preservedNotes: [String] = []
+
+            for existing in group.page.annotations {
+                guard AnnotationKind.from(annotation: existing) == kind else { continue }
+                let existingQuads = quadRectsInPageSpace(for: existing)
+                if rectsOverlapOrTouch(combinedRects, existingQuads) {
+                    absorbed.append(existing)
+                    combinedRects.append(contentsOf: existingQuads)
+                    if let note = existing.contents?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                        preservedNotes.append(note)
+                    }
+                }
+            }
+
+            let mergedRects = mergeLineRects(combinedRects)
+            guard let first = mergedRects.first else { continue }
+            let textUnion = mergedRects.dropFirst().reduce(first) { $0.union($1) }
             let drawBounds = textUnion.insetBy(dx: -2.0, dy: -3.0)
             let annot = VellumMarkupAnnotation(bounds: drawBounds, forType: kind.pdfSubtype, withProperties: nil)
 
             var quadValues: [NSValue] = []
-            for r in group.rects {
+            for r in mergedRects {
                 let x0 = r.minX - drawBounds.minX
                 let x1 = r.maxX - drawBounds.minX
                 let y0 = r.minY - drawBounds.minY
@@ -255,9 +295,16 @@ public enum AnnotationEngine {
                 quadValues.append(NSValue(point: NSPoint(x: x1, y: y0)))
             }
             annot.quadrilateralPoints = quadValues
+            if !preservedNotes.isEmpty {
+                annot.contents = preservedNotes.joined(separator: "\n")
+            }
             applyStyle(to: annot, kind: kind, color: color, highlightOpacity: highlightOpacity)
+
+            for old in absorbed {
+                group.page.removeAnnotation(old)
+            }
             group.page.addAnnotation(annot)
-            created.append((page: group.page, annotation: annot))
+            created.append((page: group.page, annotation: annot, removed: absorbed))
         }
         return created
     }
@@ -272,7 +319,8 @@ public enum AnnotationEngine {
         let annot = PDFAnnotation(bounds: normalized, forType: .square, withProperties: nil)
         let border = PDFBorder()
         border.lineWidth = 2.0
-        border.style = .solid
+        border.style = .dashed
+        border.dashPattern = [5, 4]
         annot.border = border
         applyStyle(to: annot, kind: .rectangle, color: color, highlightOpacity: highlightOpacity)
         page.addAnnotation(annot)

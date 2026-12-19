@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import SwiftUI
 
@@ -7,19 +8,45 @@ final class VellumAppDelegate: NSObject, NSApplicationDelegate {
         NSWindow.allowsAutomaticWindowTabbing = false
         AppSettings.shared.applyAppTheme()
         for arg in CommandLine.arguments.dropFirst() {
-            if arg.lowercased().hasSuffix(".pdf") {
+            if arg.lowercased().hasPrefix("vellum://"), let deepURL = URL(string: arg) {
+                WindowRouter.shared.routeExternalURL(deepURL)
+            } else {
                 let url = URL(fileURLWithPath: arg)
-                if FileManager.default.fileExists(atPath: url.path) {
-                    WindowRouter.shared.routeExternalURL(url)
+                if FileManager.default.fileExists(atPath: url.path),
+                   let validated = try? VellumFileSafety.validateDocumentURL(url) {
+                    WindowRouter.shared.routeExternalURL(validated.url)
                 }
             }
         }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where url.pathExtension.lowercased() == "pdf" {
-            WindowRouter.shared.routeExternalURL(url)
+        for url in urls {
+            if url.scheme?.lowercased() == "vellum" {
+                WindowRouter.shared.routeExternalURL(url)
+            } else if let validated = try? VellumFileSafety.validateDocumentURL(url) {
+                WindowRouter.shared.routeExternalURL(validated.url)
+            }
         }
+    }
+
+    @objc func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        guard let validated = try? VellumFileSafety.validateDocumentURL(URL(fileURLWithPath: filename)) else {
+            return false
+        }
+        WindowRouter.shared.routeExternalURL(validated.url)
+        return true
+    }
+
+    @objc func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        var openedAny = false
+        for filename in filenames {
+            if let validated = try? VellumFileSafety.validateDocumentURL(URL(fileURLWithPath: filename)) {
+                WindowRouter.shared.routeExternalURL(validated.url)
+                openedAny = true
+            }
+        }
+        sender.reply(toOpenOrPrint: openedAny ? .success : .failure)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -46,7 +73,7 @@ struct ReaderWindowRoot: View {
                 }
             }
             .onOpenURL { url in
-                if url.isFileURL && url.pathExtension.lowercased() == "pdf" {
+                if url.scheme?.lowercased() == "vellum" || VellumDocumentKind.from(url: url) != nil {
                     WindowRouter.shared.routeExternalURL(url)
                 }
             }
@@ -114,7 +141,7 @@ struct VellumApp: App {
                 .preferredColorScheme(settings.appTheme.colorScheme)
                 .environment(\.locale, settings.effectiveLocale)
         }
-        .handlesExternalEvents(matching: ["vellum-open"])
+        .handlesExternalEvents(matching: [])
         .windowStyle(.hiddenTitleBar)
         .commands {
             VellumCommands()
@@ -200,6 +227,14 @@ struct VellumCommands: Commands {
                 active?.exportAsPDF()
             }
             .disabled(active?.document == nil)
+
+            Divider()
+
+            Button(settings.t("投稿前预检与匿名导出…", "Pre-Submission Preflight & Anonymize…")) {
+                workspace?.showPreflightSheet = true
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .disabled(active?.document == nil)
         }
 
         CommandGroup(replacing: .printItem) {
@@ -272,6 +307,14 @@ struct VellumCommands: Commands {
             .keyboardShortcut("6", modifiers: [.command, .option])
             .disabled(active?.document == nil)
 
+            Button(settings.t("科研索引（图表 / 缩略语 / 引文反查）", "Research Index (Figs, Glossary & Backlinks)")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    workspace?.setSidebarMode(visible: true, tab: .research)
+                }
+            }
+            .keyboardShortcut("7", modifiers: [.command, .option])
+            .disabled(active?.document == nil)
+
             Divider()
 
             Button(
@@ -287,6 +330,36 @@ struct VellumCommands: Commands {
             Button(settings.t("在分屏视图中打开 PDF…", "Open PDF in Split View…")) {
                 workspace?.promptOpenFileInSplitView()
             }
+
+            Button(
+                (workspace?.isVisualDiffEnabled ?? false)
+                    ? settings.t("关闭分屏视觉 Diff 对比", "Disable Split Visual Diff")
+                    : settings.t("开启分屏视觉 Diff 对比", "Enable Split Visual Diff")
+            ) {
+                workspace?.toggleVisualDiff()
+            }
+            .keyboardShortcut("d", modifiers: [.command, .option])
+            .disabled(active?.document == nil)
+
+            Divider()
+
+            Button(settings.t("返回跳转前位置", "Navigate Back")) {
+                active?.navigateBack()
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .disabled(!(active?.canGoBack ?? false))
+
+            Button(settings.t("前进至下一位置", "Navigate Forward")) {
+                active?.navigateForward()
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .disabled(!(active?.canGoForward ?? false))
+
+            Button(settings.t("快捷命令面板…", "Quick Command Palette…")) {
+                workspace?.showCommandPalette.toggle()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(workspace == nil)
 
             Divider()
 

@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_NAME="Vellum"
+BUILD_DIR="$ROOT_DIR/build"
+APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
+INSTALL_PATH="/Applications/${APP_NAME}.app"
+
+SKIP_BUILD=0
+NO_INSTALL=0
+CUSTOM_OUT=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
+        --no-install)
+            NO_INSTALL=1
+            shift
+            ;;
+        -o|--output)
+            CUSTOM_OUT="${2:-}"
+            shift 2
+            ;;
+        -h|--help)
+            cat <<'HELP'
+Usage: ./scripts/package_dmg.sh [options]
+
+Builds a 100% self-contained Vellum.app (with embedded DocLayoutYOLO.mlmodelc),
+atomically installs to /Applications/Vellum.app, and packages a distributable DMG.
+
+Options:
+  --skip-build     Use already-built build/Vellum.app (fast ~3s install + DMG)
+  --no-install     Package DMG only without replacing /Applications/Vellum.app
+  -o, --output     Custom output .dmg path (default: build/Vellum-<version>-macOS-arm64.dmg)
+  -h, --help       Show this help message
+HELP
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "Warning: Run WITHOUT sudo so your login Keychain signing certificate is used and .build stays owned by $(logname 2>/dev/null || echo 'your user')." >&2
+fi
+
+cd "$ROOT_DIR"
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    bash "$ROOT_DIR/scripts/build_app.sh"
+fi
+
+if [[ ! -d "$APP_BUNDLE" ]]; then
+    echo "Error: $APP_BUNDLE not found. Run without --skip-build first." >&2
+    exit 1
+fi
+
+if [[ ! -x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}" ]]; then
+    echo "Error: missing executable inside $APP_BUNDLE/Contents/MacOS/${APP_NAME}" >&2
+    exit 1
+fi
+if [[ ! -d "$APP_BUNDLE/Contents/Resources/DocLayoutYOLO.mlmodelc" ]]; then
+    echo "Error: missing bundled CoreML model inside $APP_BUNDLE/Contents/Resources/DocLayoutYOLO.mlmodelc" >&2
+    exit 1
+fi
+
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "2.14.0")"
+ARCH="$(uname -m)"
+DMG_PATH="${CUSTOM_OUT:-$BUILD_DIR/${APP_NAME}-${VERSION}-macOS-${ARCH}.dmg}"
+
+SIGN_IDENTITY="${VELLUM_SIGN_IDENTITY:-human-in-loop Local Code Signing}"
+if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+    SIGN_IDENTITY="-"
+fi
+
+echo "==> [DMG 1/3] Staging clean signed ${APP_NAME}.app (${VERSION}) + /Applications link..."
+DMG_STAGE="/tmp/${APP_NAME}_dmg_stage.$$"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE" "$(dirname "$DMG_PATH")"
+
+cleanup() {
+    rm -rf "$DMG_STAGE"
+}
+trap cleanup EXIT
+
+ditto --noextattr --norsrc "$APP_BUNDLE" "$DMG_STAGE/${APP_NAME}.app"
+xattr -cr "$DMG_STAGE/${APP_NAME}.app"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$DMG_STAGE/${APP_NAME}.app"
+codesign --verify --deep --strict "$DMG_STAGE/${APP_NAME}.app"
+
+# If --skip-build was used and --no-install was not set, also sync /Applications/Vellum.app atomically
+if [[ "$SKIP_BUILD" -eq 1 && "$NO_INSTALL" -eq 0 ]]; then
+    echo "    Syncing signed ${APP_NAME}.app (${VERSION}) to ${INSTALL_PATH}..."
+    STAGE_APP="/Applications/.${APP_NAME}.app.staging.$$"
+    BACKUP_APP="/Applications/.${APP_NAME}.app.backup.$$"
+    rm -rf "$STAGE_APP" "$BACKUP_APP"
+    ditto --noextattr --norsrc "$DMG_STAGE/${APP_NAME}.app" "$STAGE_APP"
+    if [[ -e "$INSTALL_PATH" ]]; then mv "$INSTALL_PATH" "$BACKUP_APP"; fi
+    if mv "$STAGE_APP" "$INSTALL_PATH"; then
+        rm -rf "$BACKUP_APP"
+    else
+        [[ -e "$BACKUP_APP" ]] && mv "$BACKUP_APP" "$INSTALL_PATH"
+        rm -rf "$STAGE_APP"
+        exit 1
+    fi
+fi
+
+ln -s /Applications "$DMG_STAGE/Applications"
+
+echo "==> [DMG 2/3] Building compressed UDZO disk image..."
+rm -f "$DMG_PATH"
+hdiutil create \
+    -volname "${APP_NAME} ${VERSION}" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$DMG_PATH"
+
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    codesign --force --sign "$SIGN_IDENTITY" "$DMG_PATH"
+fi
+
+echo "==> [DMG 3/3] Verifying DMG checksum..."
+DMG_SIZE="$(du -sh "$DMG_PATH" | awk '{print $1}')"
+DMG_SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+
+echo ""
+echo "============================================================"
+echo "  Self-Contained DMG Ready!"
+echo "  App    : $INSTALL_PATH (v${VERSION})"
+echo "  DMG    : $DMG_PATH"
+echo "  Size   : $DMG_SIZE (includes native DocLayoutYOLO.mlmodelc)"
+echo "  SHA256 : $DMG_SHA256"
+echo "============================================================"

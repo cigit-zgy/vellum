@@ -86,6 +86,15 @@ public struct ContentView: View {
                                 workspace.setTopChromeHidden(hidden)
                             }
                         )
+                        .overlay {
+                            if workspace.isVisualDiffEnabled, let diffImg = workspace.visualDiffOverlayImage {
+                                Image(nsImage: diffImg)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .opacity(0.75)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .id(rightState.windowID)
                         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -112,6 +121,43 @@ public struct ContentView: View {
                 }
             }
 
+            // #4 Split Visual Diff floating control pill
+            if workspace.isSplitViewActive && workspace.isVisualDiffEnabled && !workspace.isPureFullScreen {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.on.square.intersection.dashed")
+                        .foregroundStyle(VellumPalette.accentColor)
+                    Text(String(format: "Diff %.2f%%", workspace.visualDiffChangedPercent))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    Button {
+                        workspace.isLeftPaneLocked.toggle()
+                    } label: {
+                        Image(systemName: workspace.isLeftPaneLocked ? "lock.fill" : "lock.open")
+                            .foregroundStyle(workspace.isLeftPaneLocked ? VellumPalette.accentColor : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(AppSettings.shared.t("锁定左侧页码（固定图表/公式）", "Lock left pane (pin figure/equation)"))
+                    Button {
+                        workspace.refreshVisualDiff()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.plain)
+                    .help(AppSettings.shared.t("刷新像素对比", "Refresh visual diff"))
+                    Button {
+                        workspace.toggleVisualDiff()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .vellumGlassRounded(VellumPalette.Radius.medium, interactive: true)
+                .padding(.top, (chromeVisible ? chromeHeight : 0) + 10)
+                .zIndex(45)
+            }
+
             // Window-level Pure Full Screen hover-reveal bar (works cleanly in single & Split View)
             if workspace.isPureFullScreen && workspace.showFullScreenHoverBar && focusedState.document != nil {
                 PureFullScreenTopBar(
@@ -122,8 +168,19 @@ public struct ContentView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(50)
             }
+
+            // #10 ⌘K Quick Command Palette overlay
+            if workspace.showCommandPalette {
+                CommandPaletteView(workspace: workspace) {
+                    workspace.showCommandPalette = false
+                }
+                .zIndex(90)
+            }
         }
         .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $workspace.showPreflightSheet) {
+            PreflightSheetView(state: workspace.focusedState)
+        }
     }
 }
 
@@ -698,6 +755,8 @@ struct ReaderTopBar: View {
             sidebarModeButton(.outline)
             sidebarModeButton(.annotations)
             sidebarModeButton(.bookmarks)
+            Divider()
+            sidebarModeButton(.research)
         } label: {
             Image(systemName: "sidebar.leading")
         }
@@ -1113,8 +1172,88 @@ private struct ReaderPaneView: View {
                             .allowsHitTesting(false)
                             .zIndex(19)
                     }
+                } else if state.hasLoadedContent {
+                    ScientificAssetView(state: state)
+                        .padding(.top, isPureFullScreen ? 0 : topChromeHeight)
                 } else {
                     welcomeDropZone
+                }
+
+                // #1 Cross-Reference & Citation Hover Peek Card (Adaptive Aspect Ratio, Noise-Free)
+                if let peek = state.hoverPeek, state.document != nil, !state.showPageThumbnails {
+                    let imgSz = peek.previewImage.size
+                    let aspect = (imgSz.width > 1 && imgSz.height > 1) ? (imgSz.width / imgSz.height) : 1.65
+                    let headerH: CGFloat = 28
+                    let pad: CGFloat = 12
+                    let isFloat = peek.targetKind == .figure || peek.targetKind == .table
+                    let paneCapW = max(240, geo.size.width * 0.90 - pad)
+                    let naturalEqCapW = max(240, imgSz.width * 1.70)
+                    let maxImgW = isFloat ? min(680, paneCapW) : min(560, min(paneCapW, naturalEqCapW))
+                    let maxImgH = min(isFloat ? 640 : 360, max(130, geo.size.height * (isFloat ? 0.74 : 0.58) - headerH - pad))
+                    let minImgH: CGFloat = peek.targetKind == .equation ? 32 : 54
+                    let fittedSize: CGSize = {
+                        let wIfMaxH = maxImgH * aspect
+                        if wIfMaxH <= maxImgW {
+                            return CGSize(width: max(180, wIfMaxH), height: maxImgH)
+                        } else {
+                            return CGSize(width: maxImgW, height: max(minImgH, maxImgW / max(0.25, aspect)))
+                        }
+                    }()
+                    let cardW = fittedSize.width + pad
+                    let cardH = fittedSize.height + headerH + 8
+                    let px = min(max(peek.anchorPoint.x, cardW * 0.5 + 16), max(cardW * 0.5 + 16, geo.size.width - cardW * 0.5 - 16))
+                    let aboveY = peek.anchorPoint.y - cardH * 0.5 - 22
+                    let py = aboveY > (cardH * 0.5 + topChromeHeight + 12)
+                        ? aboveY
+                        : min(geo.size.height - cardH * 0.5 - 16, peek.anchorPoint.y + cardH * 0.5 + 22)
+                    let headerTitle: String = {
+                        if let lbl = peek.displayLabel, !lbl.isEmpty {
+                            return settings.t("\(lbl) · 第 \(peek.targetPageIndex + 1) 页", "\(lbl) · Page \(peek.targetPageIndex + 1)")
+                        }
+                        return settings.t("引用预览 · 第 \(peek.targetPageIndex + 1) 页", "Peek · Page \(peek.targetPageIndex + 1)")
+                    }()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Label(headerTitle, systemImage: peek.targetKind == .figure ? "photo" : (peek.targetKind == .table ? "tablecells" : (peek.targetKind == .equation ? "function" : "eye")))
+                                .font(.system(size: 11, weight: .semibold))
+                            Spacer()
+                            Text(settings.t("点击跳转", "Click to jump"))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 7)
+                        ZStack(alignment: .top) {
+                            Image(nsImage: peek.previewImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: fittedSize.width, height: fittedSize.height)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            if peek.targetKind.showsFocusBand {
+                                Rectangle()
+                                    .fill(VellumPalette.accentColor.opacity(0.18))
+                                    .frame(width: fittedSize.width, height: 16)
+                                    .offset(y: max(0, min(fittedSize.height - 16, fittedSize.height * peek.focusRatioFromTop - 8)))
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 6)
+                    }
+                    .frame(width: cardW, height: cardH)
+                    .vellumGlassRounded(VellumPalette.Radius.medium, interactive: false)
+                    .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
+                    .position(x: px, y: py)
+                    .allowsHitTesting(false)
+                    .zIndex(34)
+                }
+
+                // #7 LaTeX Forward Sync animated pulse highlight band
+                if state.forwardSyncPulseToken > 0, let syncText = state.forwardSyncLabel {
+                    ForwardSyncPulseBanner(token: state.forwardSyncPulseToken, label: syncText)
+                        .padding(.top, (isTopChromeVisible ? topChromeHeight : 0) + 14)
+                        .allowsHitTesting(false)
+                        .zIndex(36)
                 }
 
                 if let selCtx = state.selectionPopover, state.document != nil, !state.showPageThumbnails {

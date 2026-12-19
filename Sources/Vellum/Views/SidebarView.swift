@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import PDFKit
 import SwiftUI
@@ -203,7 +204,11 @@ struct SidebarView: View {
     var topContentInset: CGFloat = 0
     var isActiveTab: Bool = true
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var visibleThumbnailIndices: Set<Int> = []
+    @State private var selectedOutlineID: String? = nil
+    @State private var expandedOutlineIDs: Set<String> = []
 
     // Apple Preview-style live-reflow pointer drag state
     @State private var cellFrames: [Int: CGRect] = [:]
@@ -417,37 +422,7 @@ struct SidebarView: View {
                 }
 
             case .outline:
-                if state.outlineNodes.isEmpty {
-                    emptyHint(settings.t("该文档没有内置目录", "No Table of Contents"))
-                } else {
-                    List(state.outlineNodes, children: \.children) { node in
-                        Button {
-                            if let dest = node.destination, dest.page?.document === state.document {
-                                state.pdfView?.go(to: dest)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(node.displayLabel(english: settings.isEnglish))
-                                    .lineLimit(2)
-                                    .font(.system(size: 13))
-                                Spacer(minLength: 4)
-                                if let page = node.destination?.page, let doc = state.document {
-                                    let index = doc.index(for: page)
-                                    if index != NSNotFound {
-                                        Text("\(index + 1)")
-                                            .font(.system(size: 11))
-                                            .monospacedDigit()
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .listStyle(.sidebar)
-                    .padding(.top, topContentInset)
-                }
+                outlineTab
 
             case .annotations:
                 annotationsTab
@@ -455,6 +430,10 @@ struct SidebarView: View {
 
             case .bookmarks:
                 bookmarksTab
+                    .padding(.top, topContentInset)
+
+            case .research:
+                ResearchIndexView(state: state)
                     .padding(.top, topContentInset)
             }
         }
@@ -516,8 +495,180 @@ struct SidebarView: View {
         }
     }
 
+    private struct VisibleOutlineRow: Identifiable {
+        let node: OutlineNode
+        let depth: Int
+        var id: String { node.id }
+    }
+
+    @ViewBuilder
+    private var outlineTab: some View {
+        if state.outlineNodes.isEmpty {
+            emptyHint(settings.t("该文档没有内置目录", "No Table of Contents"))
+        } else {
+            let visibleRows = visibleOutlineRows(from: state.outlineNodes, depth: 0)
+            let activeID = selectedOutlineID ?? activeOutlineNodeID(for: state.currentPageIndex)
+            let rowFill: Color = controlActiveState == .key
+                ? VellumPalette.emphasizedSelection
+                : VellumPalette.selectionFill(colorScheme)
+            let activeTextColor: Color = controlActiveState == .key ? .white : .primary
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(visibleRows) { row in
+                            outlineRowView(
+                                row: row,
+                                isActive: row.node.id == activeID,
+                                rowFill: rowFill,
+                                activeTextColor: activeTextColor
+                            )
+                            .id(row.node.id)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.top, topContentInset + 6)
+                    .padding(.bottom, 12)
+                }
+                .onAppear {
+                    syncOutlineSelection(for: state.currentPageIndex, proxy: proxy, animated: false)
+                }
+                .onChange(of: state.currentPageIndex) { _, newPage in
+                    syncOutlineSelection(for: newPage, proxy: proxy, animated: true)
+                }
+                .onChange(of: state.pageMutationToken) { _, _ in
+                    syncOutlineSelection(for: state.currentPageIndex, proxy: proxy, animated: false)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func outlineRowView(
+        row: VisibleOutlineRow,
+        isActive: Bool,
+        rowFill: Color,
+        activeTextColor: Color
+    ) -> some View {
+        let hasChildren = !(row.node.children?.isEmpty ?? true)
+        let isExpanded = expandedOutlineIDs.contains(row.node.id)
+        HStack(spacing: 4) {
+            if hasChildren {
+                Button {
+                    if isExpanded {
+                        expandedOutlineIDs.remove(row.node.id)
+                    } else {
+                        expandedOutlineIDs.insert(row.node.id)
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isActive ? activeTextColor.opacity(0.9) : Color.secondary)
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Spacer().frame(width: 14)
+            }
+
+            Button {
+                selectedOutlineID = row.node.id
+                if let dest = row.node.destination, dest.page?.document === state.document {
+                    state.pdfView?.go(to: dest)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(row.node.displayLabel(english: settings.isEnglish))
+                        .lineLimit(2)
+                        .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                        .foregroundStyle(isActive ? activeTextColor : Color.primary)
+                    Spacer(minLength: 4)
+                    if let page = row.node.destination?.page, let doc = state.document {
+                        let index = doc.index(for: page)
+                        if index != NSNotFound {
+                            Text("\(index + 1)")
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(isActive ? activeTextColor.opacity(0.85) : Color.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, CGFloat(row.depth) * 14 + 6)
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isActive ? rowFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+    }
+
+    private func visibleOutlineRows(from nodes: [OutlineNode], depth: Int) -> [VisibleOutlineRow] {
+        var rows: [VisibleOutlineRow] = []
+        for node in nodes {
+            rows.append(VisibleOutlineRow(node: node, depth: depth))
+            if let kids = node.children, !kids.isEmpty, expandedOutlineIDs.contains(node.id) {
+                rows.append(contentsOf: visibleOutlineRows(from: kids, depth: depth + 1))
+            }
+        }
+        return rows
+    }
+
+    private func syncOutlineSelection(for pageIndex: Int, proxy: ScrollViewProxy, animated: Bool) {
+        guard let synced = activeOutlineNodeID(for: pageIndex) else { return }
+        let ancestors = OutlineSyncIndex.ancestorIDs(for: synced)
+        let needsExpand = !ancestors.isEmpty && !ancestors.allSatisfy { expandedOutlineIDs.contains($0) }
+        if needsExpand {
+            expandedOutlineIDs.formUnion(ancestors)
+        }
+        selectedOutlineID = synced
+        if needsExpand {
+            Task { @MainActor in
+                if animated {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(synced, anchor: .center)
+                    }
+                } else {
+                    proxy.scrollTo(synced, anchor: .center)
+                }
+            }
+        } else if animated {
+            withAnimation(.easeOut(duration: 0.18)) {
+                proxy.scrollTo(synced, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(synced, anchor: .center)
+        }
+    }
+
+    private func activeOutlineNodeID(for pageIndex: Int) -> String? {
+        guard let doc = state.document else { return nil }
+        var entries: [OutlineSyncEntry] = []
+        func flatten(_ nodes: [OutlineNode], depth: Int) {
+            for node in nodes {
+                if let page = node.destination?.page {
+                    let idx = doc.index(for: page)
+                    if idx != NSNotFound {
+                        entries.append(OutlineSyncEntry(id: node.id, pageIndex: idx, depth: depth))
+                    }
+                }
+                if let kids = node.children {
+                    flatten(kids, depth: depth + 1)
+                }
+            }
+        }
+        flatten(state.outlineNodes, depth: 0)
+        return OutlineSyncIndex(entries: entries).activeNodeID(for: pageIndex)
+    }
+
     private var annotationsTab: some View {
-        VStack(spacing: 0) {
+        let _ = settings.annotationPaletteVersion
+        return VStack(spacing: 0) {
             if !state.annotations.isEmpty {
                 HStack(spacing: 7) {
                     ForEach(AnnotationColor.allCases) { swatch in

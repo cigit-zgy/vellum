@@ -1,7 +1,10 @@
 import AppKit
 import Combine
 import Foundation
+import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
+import VellumCore
 
 public enum WorkspacePane: Equatable {
     case left
@@ -32,10 +35,49 @@ public final class WorkspaceController: ObservableObject {
     @Published public var showFullScreenHoverBar: Bool = false
     @Published public var isTopChromeHidden: Bool = false
 
+    // Researcher workspace features (#3/#4 Split Visual Diff, #9 Preflight, #10 Command Palette)
+    @Published public var isVisualDiffEnabled: Bool = false
+    @Published public var visualDiffOverlayImage: NSImage? = nil
+    @Published public var visualDiffChangedPercent: Double = 0.0
+    @Published public var isLeftPaneLocked: Bool = false
+    @Published public var showPreflightSheet: Bool = false
+    @Published public var showCommandPalette: Bool = false
+
+    private final class CachedVisualDiff: NSObject {
+        let image: NSImage?
+        let changedPercent: Double
+        init(image: NSImage?, changedPercent: Double) {
+            self.image = image
+            self.changedPercent = changedPercent
+        }
+    }
+
+    private final class UncheckedDiffInputs: @unchecked Sendable {
+        let leftDoc: PDFDocument
+        let rightDoc: PDFDocument
+        let leftIdx: Int
+        let rightIdx: Int
+        init(leftDoc: PDFDocument, rightDoc: PDFDocument, leftIdx: Int, rightIdx: Int) {
+            self.leftDoc = leftDoc
+            self.rightDoc = rightDoc
+            self.leftIdx = leftIdx
+            self.rightIdx = rightIdx
+        }
+    }
+
     private var sidebarBeforePureFullScreen: Bool = true
     private var sidebarBeforeContactSheet: Bool = true
     private var primaryObserver: AnyCancellable?
     private var splitObserver: AnyCancellable?
+    private var diffPageSyncObserver: AnyCancellable?
+    private var diffDebounceWorkItem: DispatchWorkItem?
+    private var diffGeneration: Int = 0
+    private let diffCache: NSCache<NSString, CachedVisualDiff> = {
+        let c = NSCache<NSString, CachedVisualDiff>()
+        c.countLimit = 24
+        return c
+    }()
+    private var isSyncingLinkedPage: Bool = false
 
     public init(primaryState: ReaderState = ReaderState()) {
         Self.nextMountOrder += 1
@@ -201,21 +243,120 @@ public final class WorkspaceController: ObservableObject {
             right.openFile(url)
         } else {
             let right = ReaderState(initialURL: url)
-            guard right.document != nil else {
+            guard right.hasLoadedContent else {
                 right.cleanup()
                 return
             }
             splitState = right
         }
         activePane = .right
+        if isVisualDiffEnabled {
+            refreshVisualDiff()
+        }
     }
 
     public func closeSplitView() {
         guard let right = splitState else { return }
         guard right.confirmDiscardOrSaveIfDirty() else { return }
+        isVisualDiffEnabled = false
+        diffDebounceWorkItem?.cancel()
+        diffDebounceWorkItem = nil
+        diffGeneration &+= 1
+        diffCache.removeAllObjects()
+        visualDiffOverlayImage = nil
+        visualDiffChangedPercent = 0
+        diffPageSyncObserver = nil
+        isLeftPaneLocked = false
         right.cleanup()
         splitState = nil
         activePane = .left
+    }
+
+    // MARK: - #4 Split Visual Diff & Linked Page Sync
+
+    public func toggleVisualDiff() {
+        if !isSplitViewActive {
+            compareSamePDF()
+        }
+        guard splitState != nil else { return }
+        isVisualDiffEnabled.toggle()
+        if isVisualDiffEnabled {
+            bindLinkedDiffSync()
+            refreshVisualDiff()
+        } else {
+            diffDebounceWorkItem?.cancel()
+            diffDebounceWorkItem = nil
+            diffGeneration &+= 1
+            diffPageSyncObserver = nil
+            visualDiffOverlayImage = nil
+            visualDiffChangedPercent = 0
+        }
+    }
+
+    private func bindLinkedDiffSync() {
+        diffPageSyncObserver = primaryState.$currentPageIndex
+            .removeDuplicates()
+            .sink { [weak self] newPage in
+                guard let self, self.isVisualDiffEnabled, !self.isSyncingLinkedPage, !self.isLeftPaneLocked else { return }
+                if let right = self.splitState, right.document != nil {
+                    self.isSyncingLinkedPage = true
+                    let clamped = max(0, min(max(0, right.pageCount - 1), newPage))
+                    if right.currentPageIndex != clamped {
+                        right.jumpToPage(clamped + 1)
+                    }
+                    self.isSyncingLinkedPage = false
+                }
+                self.scheduleDebouncedVisualDiff()
+            }
+    }
+
+    private func scheduleDebouncedVisualDiff() {
+        diffDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.refreshVisualDiff()
+        }
+        diffDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60), execute: work)
+    }
+
+    public func refreshVisualDiff() {
+        diffGeneration &+= 1
+        let token = diffGeneration
+        guard isVisualDiffEnabled,
+              let leftDoc = primaryState.document,
+              let rightDoc = splitState?.document else {
+            visualDiffOverlayImage = nil
+            visualDiffChangedPercent = 0
+            return
+        }
+        let leftIdx = max(0, min(leftDoc.pageCount - 1, primaryState.currentPageIndex))
+        let rightIdx = max(0, min(rightDoc.pageCount - 1, splitState?.currentPageIndex ?? leftIdx))
+        let cacheKeyString = "\(ObjectIdentifier(leftDoc))|\(leftIdx)|\(ObjectIdentifier(rightDoc))|\(rightIdx)"
+        if let cached = diffCache.object(forKey: cacheKeyString as NSString) {
+            visualDiffOverlayImage = cached.image
+            visualDiffChangedPercent = cached.changedPercent
+            return
+        }
+
+        let inputs = UncheckedDiffInputs(leftDoc: leftDoc, rightDoc: rightDoc, leftIdx: leftIdx, rightIdx: rightIdx)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let leftPage = inputs.leftDoc.page(at: inputs.leftIdx),
+                  let rightPage = inputs.rightDoc.page(at: inputs.rightIdx) else {
+                return
+            }
+            let result = VisualDiffEngine.computePageDiff(leftPage: leftPage, rightPage: rightPage, maxDimension: 640)
+            let percent = result.changedRatio * 100.0
+            let cgImage = result.diffImage
+            let w = result.width
+            let h = result.height
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isVisualDiffEnabled, self.diffGeneration == token else { return }
+                let nsImg = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: w, height: h)) }
+                self.diffCache.setObject(CachedVisualDiff(image: nsImg, changedPercent: percent), forKey: cacheKeyString as NSString)
+                self.visualDiffOverlayImage = nsImg
+                self.visualDiffChangedPercent = percent
+            }
+        }
     }
 
     /// Closes one side of a Split View (same PDF or two PDFs) and keeps the other.
@@ -287,7 +428,7 @@ public final class WorkspaceController: ObservableObject {
 
     public func promptOpenFileInSplitView() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf]
+        panel.allowedContentTypes = VellumSupportedContentTypes.all
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         let didChoose: (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in

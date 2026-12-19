@@ -1,3 +1,4 @@
+import VellumCore
 import AppKit
 import Combine
 import Foundation
@@ -73,6 +74,7 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
     case outline
     case annotations
     case bookmarks
+    case research
 
     public var id: String { rawValue }
 
@@ -82,6 +84,7 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
         case .outline: return english ? "Table of Contents" : "目录"
         case .annotations: return english ? "Highlights and Notes" : "高亮标记和备注"
         case .bookmarks: return english ? "Bookmarks" : "书签"
+        case .research: return english ? "Research Index" : "科研索引"
         }
     }
 }
@@ -184,8 +187,36 @@ public final class ReaderState: ObservableObject {
     public let windowID = UUID()
 
     @Published public var fileURL: URL?
+    @Published public var documentKind: VellumDocumentKind = .pdf
     @Published public var document: PDFDocument?
+    @Published public var assetImage: NSImage?
+    @Published public var svgSourceText: String?
+    @Published public var assetMetadata: ScientificAssetMetadata?
     @Published public var currentPageIndex: Int = 0
+
+    // Researcher features (#1 Hover Peek, #7 Forward Sync, #10 Navigation History)
+    @Published public var hoverPeek: HoverPeekContext? = nil
+    var hoverPeekGeneration: Int = 0
+    var hoverPeekWorkItem: DispatchWorkItem? = nil
+    var lastHoverPeekKey: String? = nil
+    var hoverLayoutPrewarmTask: Task<Void, Never>? = nil
+    @Published public var forwardSyncPulseToken: Int = 0
+    @Published public var forwardSyncLabel: String? = nil
+    @Published public var canGoBack: Bool = false
+    @Published public var canGoForward: Bool = false
+    var navHistory = NavigationHistoryStack()
+    var isNavigatingHistory: Bool = false
+
+    // Phase 3: Lazy single-pass Research Index (0 ms impact on PDF open)
+    @Published public var researchIndex: ResearchDocumentIndex = .empty
+    @Published public var isIndexingResearch: Bool = false
+    var researchIndexGeneration: Int = 0
+    var indexedResearchDocGeneration: Int = -1
+    var indexedResearchMutationToken: Int = -1
+
+    public var hasLoadedContent: Bool {
+        document != nil || assetImage != nil || svgSourceText != nil
+    }
     @Published public var pageCount: Int = 0
     @Published public var scalePercent: Int = 100
     @Published public var displayLayout: DisplayLayoutMode
@@ -228,7 +259,7 @@ public final class ReaderState: ObservableObject {
     // Unified chronological Undo (covers both annotations and page edits)
     @Published public var canUndo: Bool = false
     private var editHistory: [DocumentUndoEntry] = []
-    private var documentGeneration: Int = 0
+    var documentGeneration: Int = 0
 
     // Status toast & reload counters
     @Published public var statusMessage: String?
@@ -328,6 +359,8 @@ public final class ReaderState: ObservableObject {
     }
 
     public func cleanup() {
+        hoverLayoutPrewarmTask?.cancel()
+        hoverLayoutPrewarmTask = nil
         saveCurrentPosition(immediate: true)
         settingsCancellables.removeAll()
         watcherGeneration += 1
@@ -377,14 +410,67 @@ public final class ReaderState: ObservableObject {
 
     public func openFile(_ url: URL) {
         let canonicalNew = url.standardizedFileURL.resolvingSymlinksInPath().path
-        if let current = canonicalFilePath, current == canonicalNew, document != nil {
+        if let current = canonicalFilePath, current == canonicalNew, hasLoadedContent {
             return
         }
-        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
+        guard let validated = try? VellumFileSafety.validateDocumentURL(url) else {
+            let s = AppSettings.shared
+            showToast(s.t("不支持的文件格式或路径不安全", "Unsupported format or unsafe file path"), isError: true)
+            return
+        }
+
+        if validated.kind != .pdf {
+            guard confirmDiscardOrSaveIfDirty() else { return }
+            saveCurrentPosition(immediate: true)
+            dismissAnnotationPopovers()
+            dismissHoverPeek()
+            watcher?.stop()
+            watcher = nil
+            self.documentGeneration += 1
+            self.fileURL = validated.url
+            self.documentKind = validated.kind
+            self.document = nil
+            self.pageCount = 1
+            self.currentPageIndex = 0
+            self.outlineNodes = []
+            self.annotations = []
+            self.searchHits = []
+            self.editHistory = []
+            self.canUndo = false
+            self.hasUnsavedAnnotations = false
+            self.navHistory.reset()
+            self.canGoBack = false
+            self.canGoForward = false
+            self.hoverLayoutPrewarmTask?.cancel()
+            self.hoverLayoutPrewarmTask = nil
+            self.invalidateResearchIndex()
+            self.assetMetadata = try? ScientificAssetInspector.inspect(url: validated.url)
+            if validated.kind == .svg {
+                self.svgSourceText = try? String(contentsOf: validated.url, encoding: .utf8)
+                self.assetImage = nil
+            } else if let cg = try? ScientificAssetInspector.loadRasterCGImage(from: validated.url) {
+                self.assetImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                self.svgSourceText = nil
+            } else {
+                self.assetImage = nil
+                self.svgSourceText = nil
+            }
+            NSDocumentController.shared.noteNewRecentDocumentURL(validated.url)
+            return
+        }
+
+        guard let doc = PDFDocument(url: validated.url), doc.pageCount > 0 else {
             let s = AppSettings.shared
             showToast(s.t("无法打开文档", "Unable to open PDF file"), isError: true)
             return
         }
+        self.documentKind = .pdf
+        self.assetImage = nil
+        self.svgSourceText = nil
+        self.assetMetadata = nil
+        self.navHistory.reset()
+        self.canGoBack = false
+        self.canGoForward = false
         // Only ask to discard edits once the replacement is known to open.
         guard confirmDiscardOrSaveIfDirty() else { return }
 
@@ -435,11 +521,13 @@ public final class ReaderState: ObservableObject {
         self.isAreaSelectionMode = false
         self.selectedBookmarkID = nil
         self.editingBookmarkID = nil
+        invalidateResearchIndex()
         attachBookmarks()
         refreshAnnotationsIndex()
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
 
         startWatching(url)
+        scheduleHoverPeekLayoutPrewarm()
     }
 
     private func startWatching(_ url: URL) {
@@ -451,7 +539,7 @@ public final class ReaderState: ObservableObject {
             generation: gen,
             debounceProvider: {
                 let d = UserDefaults.standard.double(forKey: "vellum.hotReloadDebounce")
-                return d > 0.05 ? d : 0.25
+                return d > 0.05 ? d : 0.15
             },
             enabledProvider: {
                 if UserDefaults.standard.object(forKey: "vellum.autoHotReload") == nil { return true }
@@ -495,8 +583,10 @@ public final class ReaderState: ObservableObject {
             self.lastKnownDiskSignature = sig
             self.watcher?.syncKnownSignature(sig)
         }
+        invalidateResearchIndex()
         attachBookmarks()
         refreshAnnotationsIndex()
+        scheduleHoverPeekLayoutPrewarm(invalidateExisting: true)
         if !searchQuery.isEmpty {
             self.pendingSearchAfterDocumentAttach = searchQuery
         }
@@ -536,8 +626,10 @@ public final class ReaderState: ObservableObject {
         self.pageMutationToken += 1
         self.reloadTriggerCount += 1
         self.hasUnsavedAnnotations = false
+        invalidateResearchIndex()
         attachBookmarks()
         refreshAnnotationsIndex()
+        scheduleHoverPeekLayoutPrewarm(invalidateExisting: true)
 
         if !searchQuery.isEmpty {
             // Defer search re-highlighting until VellumPDFView attaches `newDoc`
@@ -602,6 +694,9 @@ public final class ReaderState: ObservableObject {
     public func jumpToPage(_ oneBasedPage: Int) {
         guard let pdfView, let doc = pdfView.document else { return }
         let idx = max(0, min(doc.pageCount - 1, oneBasedPage - 1))
+        if idx != currentPageIndex {
+            recordJumpAnchorBeforeNavigation()
+        }
         if let page = doc.page(at: idx) {
             (pdfView as? InteractivePDFView)?.onExplicitNavigation?()
             if currentPageIndex != idx { currentPageIndex = idx }
@@ -611,6 +706,7 @@ public final class ReaderState: ObservableObject {
 
     public func jumpToAnnotation(_ item: AnnotationItem) {
         guard let pdfView else { return }
+        recordJumpAnchorBeforeNavigation()
         let topPoint = NSPoint(x: item.bounds.minX, y: item.bounds.maxY + 40)
         let dest = PDFDestination(page: item.page, at: topPoint)
         pdfView.go(to: dest)
@@ -706,6 +802,38 @@ public final class ReaderState: ObservableObject {
                 showToast(s.t("已撤销标注操作", "Annotation undone"))
             }
 
+        case let .replacedAnnotations(page, added, removed):
+            page.removeAnnotation(added)
+            for old in removed {
+                page.addAnnotation(old)
+            }
+            dismissAnnotationPopovers()
+            pdfView?.needsDisplay = true
+            refreshAnnotationsIndex()
+            let saved = persistMutationAndCheck()
+            if saved || !s.autoSaveAnnotations {
+                showToast(s.t("已撤销标注操作", "Annotation undone"))
+            }
+
+        case let .insertedPages(indices):
+            guard let doc = document else { return }
+            PageStructuralOps.undoInsertedPages(indices, in: doc)
+            let nextSel = max(0, min(doc.pageCount - 1, (indices.min() ?? 0)))
+            finishPageMutation(
+                newSelection: showPageThumbnails ? [nextSel] : [],
+                toastZh: "已撤销页面插入",
+                toastEn: "Page insertion undone"
+            )
+
+        case let .rotatedPages(indices, deltaDegrees):
+            guard let doc = document else { return }
+            PageStructuralOps.rotatePages(at: indices, by: -deltaDegrees, in: doc)
+            finishPageMutation(
+                newSelection: Set(indices.filter { $0 >= 0 && $0 < doc.pageCount }),
+                toastZh: "已撤销页面旋转",
+                toastEn: "Page rotation undone"
+            )
+
         case let .documentSnapshot(snapshotData, bookmarkIndexMap):
             guard let restoredDoc = PDFDocument(data: snapshotData), restoredDoc.pageCount > 0 else { return }
             let snap = captureViewportSnapshot()
@@ -766,7 +894,11 @@ public final class ReaderState: ObservableObject {
         }
 
         for pair in created {
-            pushUndo(.addedAnnotation(page: pair.page, annotation: pair.annotation))
+            if pair.removed.isEmpty {
+                pushUndo(.addedAnnotation(page: pair.page, annotation: pair.annotation))
+            } else {
+                pushUndo(.replacedAnnotations(page: pair.page, added: pair.annotation, removed: pair.removed))
+            }
         }
         pdfView?.clearSelection()
         activeMarkupKind = kind
@@ -893,6 +1025,22 @@ public final class ReaderState: ObservableObject {
         }
     }
 
+    public func copyEditingAnnotationText() {
+        guard let ctx = editingAnnotation else { return }
+        let quads = AnnotationEngine.quadRectsInPageSpace(for: ctx.annotation)
+        let pieces = quads.isEmpty
+            ? [ctx.page.selection(for: ctx.annotation.bounds)?.string].compactMap { $0 }
+            : quads.compactMap { ctx.page.selection(for: $0.insetBy(dx: 0, dy: $0.height * 0.2))?.string }
+        let text = pieces.joined(separator: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        let s = AppSettings.shared
+        showToast(s.t("已复制标注文字", "Copied annotated text"))
+    }
+
     public func deleteEditingAnnotation() {
         guard let ctx = editingAnnotation else { return }
         deleteAnnotation(ctx.annotation, on: ctx.page)
@@ -957,7 +1105,7 @@ public final class ReaderState: ObservableObject {
 
         watcher?.beginSelfWrite()
         do {
-            try pdfData.write(to: url, options: .atomic)
+            try VellumFileSafety.atomicWriteValidatedPDF(data: pdfData, to: url)
             let newSig = PDFFileWatcher.readSignature(for: url)
             lastKnownDiskSignature = newSig
             watcher?.endSelfWrite(writtenSignature: newSig)
@@ -1235,6 +1383,8 @@ public final class ReaderState: ObservableObject {
         outlineNodes = OutlineNode.buildTree(from: doc.outlineRoot)
         refreshAnnotationsIndex()
         pageMutationToken += 1
+        invalidateResearchIndex()
+        scheduleHoverPeekLayoutPrewarm(invalidateExisting: true)
         reloadTriggerCount += 1
         pdfView?.layoutDocumentView()
         pdfView?.needsDisplay = true
@@ -1261,7 +1411,7 @@ public final class ReaderState: ObservableObject {
         let refPage = doc.page(at: max(0, min(doc.pageCount - 1, insertIdx - 1))) ?? doc.page(at: 0)
         guard let blank = PDFPageOperations.makeBlankPage(matching: refPage) else { return }
 
-        pushPageUndoSnapshot()
+        pushUndo(.insertedPages(indices: [insertIdx]))
         doc.insert(blank, at: insertIdx)
         finishPageMutation(
             newSelection: [insertIdx],
@@ -1319,7 +1469,7 @@ public final class ReaderState: ObservableObject {
         let targets = effectivePageTargets(explicit: explicitIndices)
         guard !targets.isEmpty else { return }
 
-        pushPageUndoSnapshot()
+        pushUndo(.rotatedPages(indices: targets, deltaDegrees: deltaDegrees))
         for idx in targets {
             if let page = doc.page(at: idx) {
                 page.rotation = (page.rotation + deltaDegrees + 360) % 360
@@ -1360,11 +1510,12 @@ public final class ReaderState: ObservableObject {
             return doc.pageCount
         }()
 
-        pushPageUndoSnapshot()
+        let pastedIndices = Array(insertIdx..<(insertIdx + pages.count))
+        pushUndo(.insertedPages(indices: pastedIndices))
         for (offset, page) in pages.enumerated() {
             doc.insert(page, at: insertIdx + offset)
         }
-        let pastedRange = Set(insertIdx..<(insertIdx + pages.count))
+        let pastedRange = Set(pastedIndices)
         finishPageMutation(
             newSelection: pastedRange,
             toastZh: "已粘贴 \(pages.count) 页",

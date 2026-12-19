@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="110" height="20" role="img" aria-label="release: v2.15.0">
+  <clipPath id="r"><rect width="110" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="52" height="20" fill="#24292f"/>
+    <rect x="52" width="58" height="20" fill="#D97B43"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11">
+    <text x="26.0" y="14">release</text>
+    <text x="81.0" y="14" font-weight="600">v2.15.0</text>
+  </g>
+</svg>

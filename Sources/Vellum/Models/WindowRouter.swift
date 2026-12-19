@@ -1,6 +1,12 @@
 import AppKit
 import Combine
 import UniformTypeIdentifiers
+import VellumCore
+
+enum VellumSupportedContentTypes {
+    static let psd = UTType(filenameExtension: "psd") ?? .data
+    static let all: [UTType] = [.pdf, psd, .svg, .tiff, .png, .jpeg, .webP]
+}
 
 /// Tabs own their reading state independently of the SwiftUI view mounted in the window.
 @MainActor
@@ -250,7 +256,7 @@ final class WindowRouter {
 
     func promptOpenFiles(from workspace: WorkspaceController? = nil) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf]
+        panel.allowedContentTypes = VellumSupportedContentTypes.all
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         if let workspace, let entry = entry(containing: workspace), let tabs = entry.tabs, let window = entry.window {
@@ -262,9 +268,41 @@ final class WindowRouter {
     }
 
     func routeExternalURL(_ url: URL) {
-        guard url.isFileURL, url.pathExtension.lowercased() == "pdf" else { return }
-        pendingURLs.append(url)
+        if url.scheme?.lowercased() == "vellum" {
+            routeDeepLink(url)
+            return
+        }
+        guard let validated = try? VellumFileSafety.validateDocumentURL(url) else { return }
+        pendingURLs.append(validated.url)
         routePendingURLs()
+    }
+
+    func routeDeepLink(_ url: URL) {
+        guard let deepLink = try? ForwardSyncRouter.parse(url: url) else { return }
+        switch deepLink {
+        case let .sync(fileURL, page, line, _):
+            routeExternalURL(fileURL)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self else { return }
+                let path = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+                if let (_, _, workspace, pane) = self.reader(for: path) {
+                    let state = pane == .right ? (workspace.splitState ?? workspace.primaryState) : workspace.primaryState
+                    state.applyForwardSync(page: page, line: line)
+                }
+            }
+        case let .open(fileURL, _, page):
+            routeExternalURL(fileURL)
+            if let page {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    guard let self else { return }
+                    let path = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+                    if let (_, _, workspace, pane) = self.reader(for: path) {
+                        let state = pane == .right ? (workspace.splitState ?? workspace.primaryState) : workspace.primaryState
+                        state.jumpToPage(page)
+                    }
+                }
+            }
+        }
     }
 
     /// Asks every reader window to resolve unsaved edits; used by ⌘Q.
@@ -318,9 +356,9 @@ final class WindowRouter {
                 select(window, tabs: tabs)
             } else if let entry = activeReader(), let window = entry.window, let tabs = entry.tabs {
                 pendingURLs.removeFirst()
-                let tab = tabs.active.primaryState.document == nil ? tabs.active : WorkspaceController()
+                let tab = !tabs.active.primaryState.hasLoadedContent ? tabs.active : WorkspaceController()
                 tab.primaryState.openFile(url)
-                guard tab.primaryState.document != nil else { continue }
+                guard tab.primaryState.hasLoadedContent else { continue }
                 tab.activePane = .left
                 if tab !== tabs.active { tabs.insert(tab) }
                 select(window, tabs: tabs)
@@ -339,7 +377,7 @@ final class WindowRouter {
                 guard let window = entry.window, let tabs = entry.tabs else { continue }
                 for tab in tabs.tabs {
                     let state = pane == .left ? tab.primaryState : tab.splitState
-                    if state?.canonicalFilePath == path, state?.document != nil {
+                    if state?.canonicalFilePath == path, state?.hasLoadedContent == true {
                         return (window, tabs, tab, pane)
                     }
                 }
