@@ -1,165 +1,31 @@
 <div align="center">
-  <img src="assets/icon.svg" width="108" height="108" alt="Vellum App Icon" />
-
+  <img src="../assets/branding/icon.svg" width="88" height="88" alt="Vellum" />
   <h1>Vellum</h1>
-
-  <p><strong>研究者および LaTeX / Typst 執筆者のための macOS ネイティブ学術 PDF・図版アセットリーダー</strong></p>
-
+  <p><strong>研究者と LaTeX / Typst 執筆者のための macOS ネイティブ学術 PDF リーダー</strong></p>
   <p>
-    <a href="../../../releases"><img src="assets/badge-release.svg" alt="Release v2.16.0" /></a>
-    <img src="assets/badge-platform.svg" alt="Platform macOS 14.0+" />
-    <img src="assets/badge-swift.svg" alt="Swift 6.0" />
-    <img src="assets/badge-coreml.svg" alt="CoreML DocLayout-YOLO INT8" />
-    <a href="../LICENSE"><img src="assets/badge-license.svg" alt="MIT License" /></a>
+    <a href="../../../releases"><img src="../assets/branding/badge-release.svg" alt="v2.16.0" /></a>
+    <img src="../assets/branding/badge-platform.svg" alt="macOS 14.0+" />
+    <img src="../assets/branding/badge-swift.svg" alt="Swift 6.0" />
+    <img src="../assets/branding/badge-coreml.svg" alt="CoreML INT8" />
+    <a href="../LICENSE"><img src="../assets/branding/badge-license.svg" alt="MIT" /></a>
   </p>
-
-  <p>
-    <a href="../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>日本語</strong>
-  </p>
+  <p><a href="../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>日本語</strong></p>
 </div>
 
-## 概要
-
-**Vellum** は、Retina および 5K ディスプレイ上での高密度な学術論文精読、原稿査読、ならびに LaTeX / Typst のリアルタイム執筆ワークフローに向けて設計された、完全自己完結型の macOS ネイティブ（`Swift 6` · `AppKit` · `PDFKit` · `CoreML`）PDF・学術図版リーダーです。
-
-**macOS 標準「プレビュー」に匹敵する軽快な描画とシステム配色**、**macOS Liquid Glass の空間 UI**、**PDF Expert スタイルのベン図統合型アノテーションおよび Contact Sheet ページ管理**、**再コンパイル時も表示位置を完全に維持するフリッカーレス・ホットリロード**、さらに**アプリ単体に内蔵されたオフライン Apple Neural Engine `DocLayout-YOLO` レイアウト解析エンジン**を一つに統合しています。`19 MB` の INT8 量子化 CoreML モデルを含む全機能が単一の `Vellum.app`（`26 MB`）に封入されており、Python 環境・外部サーバー・ネットワーク通信は一切不要です。
+**Vellum** は `Swift 6`・`AppKit`・`PDFKit`・`CoreML` 製リーダーです（macOS 14+）。単一 `26 MB` アプリに `19 MB` INT8 `DocLayout-YOLO` と MinerU ベクター吸着カーネルを内蔵し、外部依存ゼロで動作します。
 
 ## 主な機能
 
-### 1. 印刷品質 300 DPI オンデバイス AI ＆ MinerU ベクタースナップ並列ホバープレビュー（Hover Peek）
-- **自己完結型 CoreML ＋ MinerU ベクタースナップ・デュアルカーネル**：INT8 量子化済み `DocLayout-YOLO (DocStructBench, 1024×1024, 19 MB)` CoreML モデルに、MinerU（`magic-pdf` / `docvortex`）の **PDF ベクターストリーム＆段組純粋テキストスナップ後処理カーネル**（`CGPDFScanner` による XObject・ベクターパス境界抽出、2 段組ガター分割、キャプション完全復元、`< 0.6 ms/頁`）を融合し、単一の `Vellum.app`（約 `26 MB`）に内蔵しています。
-- **印刷品質 300 DPI Retina 高精細レンダリング（`4.17×`）**：単体最大 `3400 px`・並列サブカード最大 `2400 px` の 300 DPI オーバーサンプリングとサブピクセル文字スムージングにより、細いプロット曲線や数式の添字まで鮮明に描画します。
-- **複数図・複数表・混合参照のマルチ行グリッド並列表示（1 行最大 3 件、上下複数行レイアウト）**：`Figs. 2–4`、`Fig. 2 and 4`、`Tables 1–3`、`Equations (2) and (3)`、`Fig. 2 and Table 1` などの範囲・並列・異種混合参照を自動解析し、ページをまたいで全対象を特定。**1 行最大 3 件・4 件以上は自動的に上下複数行グリッド**で並列プレビューします（`Fig. 2a–c` など同一図のサブパネルは 1 枚の完全な `Fig. 2` に自動統合）。
-- **図全体・表全体・純粋な数式の切り出しと `12.5 pt` のゆとりある余白**：
-  - **図（Figures）**：全サブパネル（`A/B/C/D`）、軸目盛・軸ラベル、段全幅キャプションを 100% 保持し、段落途中の折り返し参照行の誤検出を防止。
-  - **表（Tables）**：表題・罫線本体・表注を完全統合し、**90° 回転した横組み大型表を自動で水平正立表示**。
-  - **独立数式（Equations）**：多段分数や右端の式番号 `(19)` を全幅保持し、純白バレー分割で前後の数式や `where` 行を分離。
-- **ヘッダ完全除去＆確実なクリックジャンプ**：学術誌ヘッダ・頁番号・透かし・査読行番号をハード除去した上で **`12.5 pt`** の美しい余白（数式は `8.0 pt`）を確保。不要な右上ラベルを廃止し、`/XYZ null` 等のリンク先へも 100% 確実にクリック移動できます（キャッシュヒット **`0.04〜0.08 ms`**）。
+- **300 DPI ホバー表示**：参照を `0.04 ms` 即時表示。`12.5 pt` 余白と並列グリッド（1 行 ≤3 枚）対応。
+- **無点滅更新 & SyncTeX**：表示位置維持の自動再読込、`⌘⇧+クリック` 逆ジャンプ、順方向同期。
+- **注釈とベクター出力**：ハイライト統合・アトミック保存、`⇧⌘B` で 300 DPI PNG / ベクター PDF コピー。
+- **分割比較と投稿検版**：並列分割（`⌘\`）、視覚差分（`⌥⌘D`）、図版検査、二重盲検出力（`⇧⌘I`）。
+- **研究索引と一覧管理**：100 頁を `33 ms` 索引化（`⌥⌘7`）、Contact Sheet（`⇧⌘T`）高速編集。
 
-### 2. フリッカーレス・ホットリロードと双方向 SyncTeX 連携
-- **表示位置ロック付き自動リロード**：タブごとに独立したファイル監視（`0.15 s` デバウンス）を備え、LaTeX・Typst・Pandoc の再コンパイル完了時に現在のページ番号・ズーム倍率・スクロール座標を維持したまま静かに再描画します（注釈の自動保存による自己再読み込みフラッシュも自動抑止）。
-- **逆方向 SyncTeX（`⌘⇧ + クリック`）**：PDF 上のクリック座標から `synctex` を介して **VS Code、Cursor、Zed、Neovim、Emacs、Sublime Text、TeXShop** の該当 `.tex` ソース行へ直接ジャンプします（起動中エディタの自動検出に対応）。
-- **順方向 Sync（`vellum://sync`）**：Fail-Closed 設計の URL ルーターにより、指定ページ・座標へジャンプすると同時に `ForwardSyncPulseBanner` パルスアニメーションで位置を明示します。
+## 導入とビルド
 
-### 3. PDF Expert スタイルの注釈と 300 DPI / ベクタースライス書き出し
-- **常駐ツールバーを排したコンテキストバブル**：テキスト選択または矩形範囲選択（`⇧⌘B`）時にのみ Liquid Glass アクションバーが浮上し、**ハイライト・下線・取り消し線・破線リージョン選択・ワンクリックコピー・折りたたみ付箋メモ**を 4 色カスタムパレット（`#73FDFF`、`#FFFC79`、`#04E472`、`#FF8AD8`）で操作できます。
-- **ベン図（Venn-Union）幾何マージ**：重なり合う、または `2 pt` 以内で隣接する同種のテキスト注釈を不動点ベン図和集合アルゴリズムで単一の美しい注釈へと自動統合（冪等性・可換性を保証）。ISO 32000 準拠のアトミック書き戻しにより macOS プレビューや PDF Expert と完全互換を保ち、`⌘Z` でいつでも取り消せます。
-- **300 DPI PNG ＆ ロスレス・ベクター PDF スライス**：破線ボックスで囲んだ数式や図表を、選択枠を含めずに **300 DPI 高解像度 PNG**（Keynote / PowerPoint 用）または**ロスレス・ベクター PDF スライス**（Adobe Illustrator / LaTeX 用）としてクリップボードへ即座にコピーできます。
+[Releases](../../../releases) の `.dmg` 導入後、初回のみ `xattr -cr /Applications/Vellum.app` を実行。ビルド：`./scripts/build_app.sh` · `./scripts/package_dmg.sh`。
 
-### 4. 分割比較ビュー、ピクセル視覚 Diff（`⌥⌘D`）と学術図版インスペクタ
-- **ゼロジャンプ常駐タブ＆ドラッグ分割**：開いている全タブをメモリ上にマウント維持し、タブ切り替え時のスクロール飛びを解消。任意のタブを下方向へドラッグすると**左右並列のペア比較ビュー（`⌘\`）**へ分割でき、**左ペインのページ固定**（左側に図表や化学量論マトリクスを固定し、右側で本文をスクロール）にも対応します。
-- **リアルタイム視覚 Diff（`⌥⌘D`）**：改訂前後の原稿を左右連動スクロールでピクセル比較（1 ページあたり約 `0.55 ms`）し、追加箇所を緑、削除箇所を赤、色調変化をアンバーでオーバーレイ表示するとともに、`Diff X.XX%` バッジをリアルタイム算出します。
-- **マルチフォーマット学術図版ビューア**：単体の `.psd`、`.svg`（JS 無効化・`default-src 'none'` CSP・厳格な XSS サニタイズ適用済みオフライン `WKWebView`）、`.tiff`、`.png`、`.jpg`、`.webp` を直接開くことができ、右下の折りたたみ式**学術誌入稿プリフライトカプセル**で 300 DPI 適合性、色空間（RGB / CMYK / Grayscale）、ビット深度、アルファチャンネルを即座に検査できます。
+## 構成とライセンス
 
-### 5. 全文リサーチインデックス（`⌥⌘7`）、二重盲検投稿プリフライト（`⇧⌘I`）と Contact Sheet（`⇧⌘T`）
-- **シングルパス・リサーチインデックス（`⌥⌘7`）**：100 ページの論文をオンデマンド約 `32 ms` で走査し、3 つの索引を自動構築します：
-  1. **図・表・数式一覧ディレクトリ**（種別フィルタ・ワンクリック移動）；
-  2. **略語・記号の初出定義ディクショナリ**；
-  3. **参考文献の双方向バックリファレンス**（`[1, 3–5]` の範囲展開や著者-年引用に対応し、各文献が本文中のどのページ・文脈で引用されているかを一覧化）。
-- **二重盲検（Double-Blind）投稿プリフライト＆匿名化書き出し（`⇧⌘I`）**：ページサイズ混在（A4 / US Letter）、未統合の注釈・フォーム、および `Author / Creator / Producer / Title` 等の識別メタデータを一括監査し、ワンクリックで**注釈統合（Flatten）＋メタデータ完全除去済み PDF** をアトミックに書き出します。
-- **Contact Sheet サムネイル管理（`⇧⌘T`）＆ 5K アイケアキャンバス**：複数選択ドラッグ並び替え、外部 PDF ドロップ挿入、回転、抽出、および `O(1)` 構造的コピー＆ペースト／Undo（全体シリアライズ比 `1000×` 以上高速）を備え、フレームレスな**ピュアフルスクリーン（`⇧⌘F`）**と 3 種の用紙モード（`オリジナル` / `ウォーム・ヴェラム` / `ダーク・アイケア`、`⇧⌘D`）で長時間の精読を支えます。
-
-## インストール方法
-
-### 方法 1：ビルド済み自己完結パッケージ（推奨）
-
-1. [**Releases**](../../../releases) ページから **`Vellum-2.16.0-macOS-arm64.dmg`**（または `Vellum-2.16.0-macOS-arm64.zip`）をダウンロードします。
-2. ディスクイメージを開き、**`Vellum.app`** を **`/Applications`（アプリケーション）** フォルダへドラッグします。
-3. コミュニティ配布ビルドはローカル／アドホック署名を使用しているため、初回起動前に一度だけターミナルで macOS Gatekeeper の検疫属性を解除してください：
-
-```bash
-xattr -cr /Applications/Vellum.app
-open -a Vellum
-```
-
-### 方法 2：ソースコードからビルド・パッケージング
-
-**動作要件**：macOS 14.0 以降（Sonoma / Sequoia / Tahoe）および **Swift 6.0 以降**を含む Xcode または Command Line Tools。
-
-```bash
-git clone <repository-url> Vellum
-cd Vellum
-
-# Release バイナリのコンパイル、CoreML モデル同梱、/Applications/Vellum.app へのアトミック導入
-./scripts/build_app.sh
-
-# 配布用 UDZO 圧縮 .dmg ディスクイメージのビルド＆SHA-256 検証パッケージ作成
-./scripts/package_dmg.sh
-
-# 全 17 スイートの決定論的プロパティ・セキュリティ・ベンチマーク回帰テストを実行
-swift build -c release --product VellumTestRunner
-./.build/release/VellumTestRunner
-```
-
-## LaTeX / Typst URL スキーム連携（`vellum://`）
-
-TeX エディタやビルドフックから Fail-Closed `vellum://` URL ルーターを呼び出すことができます：
-
-```bash
-# 1 始まりのページ番号および PDF ポイント座標 (x, y) への順方向シンク
-open "vellum://sync?file=/absolute/path/to/manuscript.pdf&page=6&x=120&y=540&src=/absolute/path/to/main.tex&line=218"
-
-# PDF または図版アセットを指定ページで直接開く
-open "vellum://open?file=/absolute/path/to/manuscript.pdf&page=10"
-```
-
-## キーボードショートカット一覧
-
-| ショートカット | 操作内容 |
-| :--- | :--- |
-| `⌘O` / `⌘T` | PDF または学術図版アセットを開く / 新規タブ |
-| `⌘K` | コマンドパレットを開く（アクション検索、目次見出し移動、`p42` ページ直接移動） |
-| `⌘[` / `⌘]` | 表示位置ジャンプ履歴の「戻る」/「進む」 |
-| `⌘\` | 現在のドキュメントを左右並列の比較ペインへ分割 |
-| `⌥⌘D` | 分割ビューでリアルタイム視覚 Diff オーバーレイを切り替え |
-| `⌥⌘7` | リサーチインデックス・サイドバー（図表数式 / 略語辞書 / 引用逆引き）を切り替え |
-| `⇧⌘T` | Contact Sheet 全画面ページ管理グリッドを切り替え |
-| `⇧⌘F` / `Esc` | ピュアフルスクリーン（枠なし読書キャンバス）の開始 / 終了 |
-| `⇧⌘B` | 破線矩形リージョン選択ツールの切り替え（300 DPI PNG / ベクター PDF コピー） |
-| `⇧⌘I` | 投稿プリフライト＆二重盲検匿名化書き出しシートを開く |
-| `⇧⌘D` | 5K 用紙外観モードを切り替え（`オリジナル` → `ウォーム・ヴェラム` → `ダーク・アイケア`） |
-| `⌃⌘S` | 左ナビゲーションサイドバーの表示 / 非表示 |
-| `⌘1` / `⌘2` / `⌘3` | 連続スクロール / 単ページ / 見開き 2 ページ表示 |
-| `⌘+` / `⌘-` / `⌘0` / `⌘9` | 拡大 / 縮小 / 実際のサイズ（100%）/ 幅に合わせる |
-| `⌘F` / `⌘G` / `⇧⌘G` | ドキュメント内検索（完全一致 Exact Match 対応）/ 次へ / 前へ |
-| `⌘R` | 表示座標を維持した手動フリッカーレス再読み込み |
-| `⌘S` / `⌘Z` | 注釈のアトミック保存 / 注釈またはページ構造編集の取り消し |
-| `⌘,` | 環境設定（Preferences）を開く |
-| `⌘⇧ + クリック` | PDF 座標から `.tex` エディタの該当行へ逆方向 SyncTeX ジャンプ |
-
-## アーキテクチャと実測ベンチマーク
-
-```text
-Vellum/
-├── Package.swift                  # Swift 6 パッケージ定義（Vellum, VellumCore, VellumTestRunner）
-├── assets/
-│   └── DocLayoutYOLO.mlmodelc/    # 19 MB INT8 ネイティブ CoreML モデル（.app 内に標準同梱）
-├── Sources/
-│   ├── VellumCore/                # UI 非依存の単一真実源（SSOT）コア幾何・セマンティックエンジン群
-│   └── Vellum/                    # AppKit + SwiftUI Liquid Glass ネイティブデスクトップ UI 層
-├── Tests/
-│   └── VellumCoreTests/           # 全 17 スイートの決定論的プロパティ・安全性・性能ベンチマークテスト
-└── scripts/
-    ├── build_app.sh               # Release ビルド・ベクターアイコン生成・/Applications アトミック導入
-    └── package_dmg.sh             # 自己完結型 UDZO .dmg パッケージ生成＆SHA-256 検証スクリプト
-```
-
-| サブシステム実測ベンチマーク（Apple Silicon, Release `-O`） | 実測レイテンシ / 高速化倍率 |
-| :--- | :--- |
-| 事前インデックス済み CoreML 相互参照ホバープレビュー検索 | **`0.043 ms`**（即時ポップアップ） |
-| コールド実行 `DocLayout-YOLO (1024×1024)` 単ページ推論・構造化 | **`~355 ms/頁`**（最大 192 頁キャッシュ） |
-| 100 ページ論文のシングルパス全文索引（図表数式 270 件＋文献 100 件） | **`32.7 ms`**（ファイル開封時の負荷 `0 ms`） |
-| 分割ビュー視覚比較 `VisualDiffEngine`（`640 px` vs `2600 px`） | **`0.55 ms/頁`**（**`11.2×`** 高速化） |
-| Contact Sheet ページコピー＆ペースト（`10 頁 × 20` 回） | **`0.124 ms`**（シリアライズ比 **`128.8×`** 高速） |
-| ページ構造編集の Undo スナップショット（`60 頁 PDF × 20` 回） | **`0.064 ms`**（全体保存比 **`1,034×`** 高速） |
-
-## リリースチェックサム（`v2.16.0`）
-
-| 配布ファイル | サイズ | SHA-256 |
-| :--- | :--- | :--- |
-| `Vellum-2.16.0-macOS-arm64.dmg` | `17 MB` | `df6fe03bd11f0846843eb8ce48b3c95ecbaaae495e5f14f5377cc5d9b8f10278` |
-| `Vellum-2.16.0-macOS-arm64.zip` | `17 MB` | `e4f088a43c80315e88d48d64f32cb489a525c53ead3727c26591110e16d90f07` |
-
-## ライセンス
-
-本ソフトウェアは [MIT License](../LICENSE) のもとで公開されています。
+`Sources/` · `assets/` · `tests/` · [設計仕様](../references/architecture.md) · [文書索引](README.md) · [MIT](../LICENSE)

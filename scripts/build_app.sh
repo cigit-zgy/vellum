@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Vellum"
-BUILD_DIR="$ROOT_DIR/build"
+BUILD_DIR="$ROOT_DIR/tmp/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
 SKIP_INSTALL=0
@@ -130,8 +130,11 @@ fi
 if [[ -d "$ROOT_DIR/assets/DocLayoutYOLO.mlmodelc" ]]; then
     echo "    Bundling self-contained CoreML layout model (DocLayoutYOLO.mlmodelc)..."
     ditto --noextattr --norsrc "$ROOT_DIR/assets/DocLayoutYOLO.mlmodelc" "$APP_BUNDLE/Contents/Resources/DocLayoutYOLO.mlmodelc"
+elif [[ -f "$ROOT_DIR/assets/DocLayoutYOLO.mlmodelc.tar.gz" ]]; then
+    echo "    Extracting & bundling self-contained CoreML layout model (DocLayoutYOLO.mlmodelc.tar.gz)..."
+    tar -xzf "$ROOT_DIR/assets/DocLayoutYOLO.mlmodelc.tar.gz" -C "$APP_BUNDLE/Contents/Resources"
 else
-    echo "Error: missing required CoreML model at $ROOT_DIR/assets/DocLayoutYOLO.mlmodelc" >&2
+    echo "Error: missing required CoreML model at $ROOT_DIR/assets/DocLayoutYOLO.mlmodelc(.tar.gz)" >&2
     exit 1
 fi
 

@@ -42,7 +42,7 @@ let package = Package(
         .executableTarget(
             name: "VellumTestRunner",
             dependencies: ["VellumCore"],
-            path: "Tests/VellumCoreTests",
+            path: "tests/VellumCoreTests",
             linkerSettings: [
                 .linkedFramework("PDFKit"),
                 .linkedFramework("AppKit"),

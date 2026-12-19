@@ -1,9 +1,15 @@
+# 临时工作区、隔离 worktree 与构建产物（受 skill-zgy 约束收拢于 tmp/）
+tmp/
+00_archive/
+
+# SwiftPM 本地构建缓存与工程元数据（已在 AGENTS.md 登记根目录授权例外）
 .build/
 .swiftpm/
-build/
-tmp/
 *.xcodeproj
-.DS_Store
 
-assets/local-site/
-assets/logs/
+# 机器本地元数据
+.DS_Store
+.vscode/
+.idea/
+
+# docs/logs/ 为永久留存的运行日志，严禁加入忽略

@@ -142,16 +142,36 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             return bundleResource
         }
 
+        func resolveFromRepoRoot(_ root: URL) -> URL? {
+            let directAssets = root.appendingPathComponent("assets/DocLayoutYOLO.mlmodelc")
+            if fm.fileExists(atPath: directAssets.path) { return directAssets }
+            let directTmp = root.appendingPathComponent("tmp/DocLayoutYOLO.mlmodelc")
+            if fm.fileExists(atPath: directTmp.path) { return directTmp }
+            let directRes = root.appendingPathComponent("Resources/DocLayoutYOLO.mlmodelc")
+            if fm.fileExists(atPath: directRes.path) { return directRes }
+
+            let archive = root.appendingPathComponent("assets/DocLayoutYOLO.mlmodelc.tar.gz")
+            if fm.fileExists(atPath: archive.path) {
+                let tmpDir = root.appendingPathComponent("tmp")
+                try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                proc.arguments = ["-xzf", archive.path, "-C", tmpDir.path]
+                if (try? proc.run()) != nil {
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0, fm.fileExists(atPath: directTmp.path) {
+                        return directTmp
+                    }
+                }
+            }
+            return nil
+        }
+
         if let execURL = Bundle.main.executableURL ?? CommandLine.arguments.first.map({ URL(fileURLWithPath: $0) }) {
             var dir = execURL.standardizedFileURL.deletingLastPathComponent()
             for _ in 0..<7 {
-                let candidateAssets = dir.appendingPathComponent("assets/DocLayoutYOLO.mlmodelc")
-                if fm.fileExists(atPath: candidateAssets.path) {
-                    return candidateAssets
-                }
-                let candidateRes = dir.appendingPathComponent("Resources/DocLayoutYOLO.mlmodelc")
-                if fm.fileExists(atPath: candidateRes.path) {
-                    return candidateRes
+                if let hit = resolveFromRepoRoot(dir) {
+                    return hit
                 }
                 let parent = dir.deletingLastPathComponent()
                 if parent.path == dir.path { break }
@@ -159,10 +179,9 @@ public final class DocLayoutCoreMLEngine: @unchecked Sendable {
             }
         }
 
-        let cwdCandidate = URL(fileURLWithPath: fm.currentDirectoryPath)
-            .appendingPathComponent("assets/DocLayoutYOLO.mlmodelc")
-        if fm.fileExists(atPath: cwdCandidate.path) {
-            return cwdCandidate
+        let cwdRoot = URL(fileURLWithPath: fm.currentDirectoryPath)
+        if let hit = resolveFromRepoRoot(cwdRoot) {
+            return hit
         }
 
         return nil

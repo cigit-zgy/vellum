@@ -93,7 +93,7 @@
 - **#10 导航历史栈（`⌘[` / `⌘]`）+ `⌘K` 快捷命令面板**：点击目录、内部链接、搜索命中与跳页自动压栈；新增 `CommandPaletteView.swift` 支持键盘 `↑`/`↓`/`↵`/`Esc` 瞬时跳转页码、目录章节与核心命令。
 
 ### 3. Release 回归测试与性能验证（零错误零警告）
-- `swift build -c release --product Vellum`：`18.82s`，**0 errors, 0 warnings**，已更新本地 `build/Vellum.app/Contents/MacOS/Vellum`。
+- `swift build -c release --product Vellum`：`18.82s`，**0 errors, 0 warnings**，已更新本地 `tmp/build/Vellum.app/Contents/MacOS/Vellum`。
 - `VellumTestRunner`（Release）：**13 passed, 0 failed**（含 150 组悬停裁剪几何随机测试、VisualDiff 对称性与加速基准、SVG XSS 净化与 CSP 校验、ForwardSync Fail-Closed 注入拦截、Preflight 匿名展平往返验证、历史栈与命令面板排序测试）。
 - **实测基准（Release）**：
   - `VisualDiff (1 page)`：全分辨率 `2600px` `8.40 ms` → 降采样 `640px` `0.74 ms`（**11.4× 提速**，亚毫秒级交互响应）
@@ -145,7 +145,7 @@
 
 ### 3. 15 篇跨学科真实学术论文目视巡检与回归验证
 - 覆盖 **15 篇真实学术 PDF**（`Casagli 2021` 含第 6 页 90° 横排宽表 `Table 3`、`Nordio 2024` 页顶表与连排跨栏/单栏公式、`RWQM1`、`PCLake`、`ASM`、`ADM1`、`Lei 2025` 多面板长图注、`Nature 2025 TextGrad`、`Wang 2026 AutoWWTP`、`Miao 2026 Paper2Agent`、`Henderson 2024`、`Shi 2025` 19 组密集双栏公式、`Holgerson 2022` 底色表含表注、`Biochar DFT`、`Ni-Fe/CaO Pyrolysis`）逐张导出 PNG 并完成目视核验。
-- **构建与测试结果**：Swift 6 Release 编译 **`0 errors, 0 warnings`**；`VellumTestRunner` **`17 passed, 0 failed`**（新增 `Phase5/CroppingTenUserRulesHeaderEquationAndLandscape` 自动化回归测试，预索引热命中 `0.043 ms`）；自包含单包 `build/Vellum.app`（**`26 MB`**，内含 `7.5 MB` 原生可执行文件 + `19 MB` `DocLayoutYOLO.mlmodelc`）通过 `codesign --verify --deep --strict` 严格校验。
+- **构建与测试结果**：Swift 6 Release 编译 **`0 errors, 0 warnings`**；`VellumTestRunner` **`17 passed, 0 failed`**（新增 `Phase5/CroppingTenUserRulesHeaderEquationAndLandscape` 自动化回归测试，预索引热命中 `0.043 ms`）；自包含单包 `tmp/build/Vellum.app`（**`26 MB`**，内含 `7.5 MB` 原生可执行文件 + `19 MB` `DocLayoutYOLO.mlmodelc`）通过 `codesign --verify --deep --strict` 严格校验。
 
 ---
 
@@ -168,3 +168,8 @@
   - `HoverPeekOverlayCard` 按 `partitionGridRows(maxPerRow: 3)` 严格执行**一行最多排 3 个、4 项及以上自动上下多行匀称排布**（`1×2`、`1×3`、`2×2`、`3+2`、`3+3`、`3×3`），彻底移除右上角 `Click to jump` 文字。
 - **100% 可靠正文链接点击跳转**：`InteractivePDFView.mouseUp` 检测原生 `PDFView` 未发生跳页/滚动（如 `-3.5 pt` 边缘容差点击、`/XYZ null` `Inf/NaN` 目标点或重叠高亮拦截）时，自动净化坐标并调用 `go(to:)` 直达目标页。
 - **GitHub 远端历史冲突修复与三语文档同步**：`scripts/publish_github_release.sh` 升级 `--force` 同步 `cigit-zgy/vellum` 的 `main` 分支与 `v2.16.0` 标签；英文默认 `README.md`、简体中文 `docs/README.zh-CN.md`、日文 `docs/README.ja.md` 及 `docs/RELEASE_NOTES_v2.16.0.md` 全量对齐 `v2.16.0`；`VellumTestRunner` **`18 / 18` 全部通过**，Release 编译 **`0 errors, 0 warnings`**。
+
+## 2026-12-20 — `skill-zgy` 目录治理收敛（v1 契约验收）
+
+- **标准七目录对齐**：引入 `AGENTS.md`（`<!-- skill-zgy-layout: v1 -->`），登记 `Package.swift`、`Sources`、`LICENSE`、`.build`、`.swiftpm` 五项根目录授权例外；`Tests/` 统一为小写 `tests/`，`DEV_DIARY.md` 归入 `docs/DEV_DIARY.md`，`docs/assets/*.svg` 归入 `assets/branding/`，构建输出统一收拢至 `tmp/build/`，补齐 `00_archive/` 与 `references/`。
+- **过程资产无损入库**：将历史 `assets/local-site/worklog/*`（5 张日卡）与 `assets/logs/2612/*`（15 份运行日志）全量迁入 `docs/worklog/` 与 `docs/logs/2612/` 并补齐 `261219`、`261220` 记录，永久纳入版本库追踪。

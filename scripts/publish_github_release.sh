@@ -64,14 +64,14 @@ fi
 OWNER="$(gh api user -q .login)"
 FULL_REPO="${OWNER}/${REPO_NAME}"
 
-VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/build/Vellum.app/Contents/Info.plist" 2>/dev/null || echo "2.16.0")"
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/tmp/build/Vellum.app/Contents/Info.plist" 2>/dev/null || echo "2.16.0")"
 if [[ -z "$TAG" ]]; then
     TAG="v${VERSION}"
 fi
 ARCH="$(uname -m)"
 
-DMG_FILE="$ROOT_DIR/build/Vellum-${VERSION}-macOS-${ARCH}.dmg"
-ZIP_FILE="$ROOT_DIR/build/Vellum-${VERSION}-macOS-${ARCH}.zip"
+DMG_FILE="$ROOT_DIR/tmp/build/Vellum-${VERSION}-macOS-${ARCH}.dmg"
+ZIP_FILE="$ROOT_DIR/tmp/build/Vellum-${VERSION}-macOS-${ARCH}.zip"
 NOTES_FILE="$ROOT_DIR/docs/RELEASE_NOTES_${TAG}.md"
 
 if [[ ! -f "$DMG_FILE" ]]; then
@@ -79,9 +79,9 @@ if [[ ! -f "$DMG_FILE" ]]; then
     bash "$ROOT_DIR/scripts/package_dmg.sh" --skip-build
 fi
 
-if [[ ! -f "$ZIP_FILE" && -d "$ROOT_DIR/build/Vellum.app" ]]; then
+if [[ ! -f "$ZIP_FILE" && -d "$ROOT_DIR/tmp/build/Vellum.app" ]]; then
     echo "    Creating ZIP archive at $ZIP_FILE..."
-    ditto -c -k --sequesterRsrc --keepParent "$ROOT_DIR/build/Vellum.app" "$ZIP_FILE"
+    ditto -c -k --sequesterRsrc --keepParent "$ROOT_DIR/tmp/build/Vellum.app" "$ZIP_FILE"
 fi
 
 echo "==> [2/4] Ensuring GitHub repository ${FULL_REPO} exists..."
@@ -118,7 +118,7 @@ ASSETS=()
 [[ -f "$ZIP_FILE" ]] && ASSETS+=("$ZIP_FILE")
 
 if [[ "${#ASSETS[@]}" -eq 0 ]]; then
-    echo "Error: No release artifacts (.dmg / .zip) found in $ROOT_DIR/build/" >&2
+    echo "Error: No release artifacts (.dmg / .zip) found in $ROOT_DIR/tmp/build/" >&2
     exit 1
 fi
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Vellum"
-BUILD_DIR="$ROOT_DIR/build"
+BUILD_DIR="$ROOT_DIR/tmp/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
 
@@ -33,9 +33,9 @@ Builds a 100% self-contained Vellum.app (with embedded DocLayoutYOLO.mlmodelc),
 atomically installs to /Applications/Vellum.app, and packages a distributable DMG.
 
 Options:
-  --skip-build     Use already-built build/Vellum.app (fast ~3s install + DMG)
+  --skip-build     Use already-built tmp/build/Vellum.app (fast ~3s install + DMG)
   --no-install     Package DMG only without replacing /Applications/Vellum.app
-  -o, --output     Custom output .dmg path (default: build/Vellum-<version>-macOS-arm64.dmg)
+  -o, --output     Custom output .dmg path (default: tmp/build/Vellum-<version>-macOS-arm64.dmg)
   -h, --help       Show this help message
 HELP
             exit 0
