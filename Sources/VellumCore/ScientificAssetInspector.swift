@@ -38,7 +38,8 @@ public enum ScientificAssetViewportGeometry {
     }
 }
 
-/// Fail-closed binary parser for Adobe Photoshop (`.psd` `8BPS` v1) headers and `8BIM 0x03ED` ResolutionInfo.
+/// Fail-closed binary parser for Adobe Photoshop (`.psd` `8BPS` v1) headers, `8BIM` resources,
+/// and Layer Info signed layer-count transparency semantics.
 public struct PSDHeaderInfo: Equatable, Sendable {
     public let width: Int
     public let height: Int
@@ -47,6 +48,20 @@ public struct PSDHeaderInfo: Equatable, Sendable {
     public let colorModeCode: UInt16
     public let dpiX: Double?
     public let dpiY: Double?
+    public let hasNamedAlphaChannels: Bool
+    public let layerSectionLength: Int
+    public let signedLayerCount: Int16?
+    public let imageDataOffset: Int?
+    public let iccProfileData: Data?
+
+    public var baseChannelCount: Int {
+        switch colorModeCode {
+        case 0, 1, 2, 8: return 1
+        case 3, 9: return 3
+        case 4: return 4
+        default: return max(1, channels)
+        }
+    }
 
     public var colorModelName: String {
         switch colorModeCode {
@@ -62,13 +77,26 @@ public struct PSDHeaderInfo: Equatable, Sendable {
         }
     }
 
-    public var hasAlpha: Bool {
-        switch colorModeCode {
-        case 1, 8: return channels >= 2
-        case 3, 9: return channels >= 4
-        case 4: return channels >= 5
-        default: return false
+    /// Adobe Photoshop File Format Specification (Layer Info -> Layer count):
+    /// - When `layerCount < 0`, the first extra channel in the merged composite IS true document transparency.
+    /// - When `layerCount >= 0`, the merged composite is opaque and extra channels are saved selections / spot masks.
+    /// - For flattened PSDs (`layerSectionLength == 0`), extra channels are transparency unless named alpha channels exist.
+    public var compositeHasTransparency: Bool {
+        guard channels > baseChannelCount else { return false }
+        if layerSectionLength > 0, let count = signedLayerCount {
+            return count < 0
         }
+        return !hasNamedAlphaChannels
+    }
+
+    /// True when the PSD contains extra selection/mask/spot channels on an opaque merged composite.
+    /// macOS ImageIO erroneously premultiplies the first extra channel as alpha in this case, erasing the subject.
+    public var hasOpaqueCompositeWithExtraChannels: Bool {
+        channels > baseChannelCount && !compositeHasTransparency
+    }
+
+    public var hasAlpha: Bool {
+        compositeHasTransparency
     }
 
     public static func parse(from data: Data) -> PSDHeaderInfo? {
@@ -95,10 +123,15 @@ public struct PSDHeaderInfo: Equatable, Sendable {
         let colorMode = readU16(24)
         guard width > 0, height > 0, channels > 0, depth > 0 else { return nil }
 
-        // Skip Color Mode Data section to reach Image Resources section (`8BIM` blocks).
         var dpiX: Double?
         var dpiY: Double?
-        if data.count >= 34 {
+        var hasNamedAlpha = false
+        var iccData: Data?
+        var layerSectionLen = 0
+        var signedLayerCount: Int16?
+        var imageDataOffset: Int?
+
+        if data.count >= 30 {
             let colorDataLen = Int(readU32(26))
             let resLenOffset = 30 + colorDataLen
             if colorDataLen >= 0, resLenOffset + 4 <= data.count {
@@ -118,8 +151,8 @@ public struct PSDHeaderInfo: Equatable, Sendable {
                     let payloadStart = sizeOffset + 4
                     guard blockSize >= 0, payloadStart + blockSize <= resEnd else { break }
 
-                    // 0x03ED (1005): ResolutionInfo — 16 bytes: hRes (Fixed 16.16), hResUnit (2), widthUnit (2), vRes (Fixed 16.16), vResUnit (2), heightUnit (2)
-                    if resourceID == 0x03ED, blockSize >= 16 {
+                    switch resourceID {
+                    case 0x03ED where blockSize >= 16:
                         let hFixed = Double(readU32(payloadStart)) / 65536.0
                         let hUnit = readU16(payloadStart + 4)
                         let vFixed = Double(readU32(payloadStart + 8)) / 65536.0
@@ -128,10 +161,31 @@ public struct PSDHeaderInfo: Equatable, Sendable {
                         let vDPI = (vUnit == 2) ? (vFixed * 2.54) : vFixed
                         if hDPI > 0, hDPI.isFinite { dpiX = hDPI }
                         if vDPI > 0, vDPI.isFinite { dpiY = vDPI }
+                    case 0x03EE, 0x0415, 0x041D:
+                        if blockSize > 0 { hasNamedAlpha = true }
+                    case 0x040F where blockSize > 0 && blockSize <= 4_194_304:
+                        iccData = data.subdata(in: payloadStart..<(payloadStart + blockSize))
+                    default:
                         break
                     }
                     let paddedPayload = blockSize + (blockSize % 2)
                     cursor = payloadStart + paddedPayload
+                }
+
+                let layerLenOffset = resStart + max(0, resSectionLen)
+                if layerLenOffset + 4 <= data.count {
+                    layerSectionLen = Int(readU32(layerLenOffset))
+                    let layerBodyStart = layerLenOffset + 4
+                    if layerSectionLen >= 6, layerBodyStart + 6 <= data.count {
+                        let layerInfoLen = Int(readU32(layerBodyStart))
+                        if layerInfoLen >= 2 {
+                            signedLayerCount = Int16(bitPattern: readU16(layerBodyStart + 4))
+                        }
+                    }
+                    let candidateImgOffset = layerBodyStart + max(0, layerSectionLen)
+                    if candidateImgOffset + 2 <= data.count {
+                        imageDataOffset = candidateImgOffset
+                    }
                 }
             }
         }
@@ -143,8 +197,253 @@ public struct PSDHeaderInfo: Equatable, Sendable {
             bitDepth: depth,
             colorModeCode: colorMode,
             dpiX: dpiX,
-            dpiY: dpiY
+            dpiY: dpiY,
+            hasNamedAlphaChannels: hasNamedAlpha,
+            layerSectionLength: layerSectionLen,
+            signedLayerCount: signedLayerCount,
+            imageDataOffset: imageDataOffset,
+            iccProfileData: iccData
         )
+    }
+}
+
+/// Fail-closed, bounds-checked native Adobe PSD v1 composite decoder (Raw & PackBits RLE, 8/16-bit RGB / Gray / CMYK).
+/// Correctly honors Photoshop's signed `layerCount` so saved selection/cutout alpha channels never erase opaque subjects.
+public enum PSDCompositeDecoder {
+    private static let maxPixels: Int64 = 100_000_000
+
+    public static func decode(data: Data, header: PSDHeaderInfo) -> CGImage? {
+        guard let imgOffset = header.imageDataOffset,
+              imgOffset + 2 <= data.count,
+              header.width > 0, header.height > 0,
+              Int64(header.width) * Int64(header.height) <= maxPixels,
+              header.bitDepth == 8 || header.bitDepth == 16,
+              header.colorModeCode == 1 || header.colorModeCode == 3 || header.colorModeCode == 4 else {
+            return nil
+        }
+
+        let w = header.width
+        let h = header.height
+        let bytesPerSample = header.bitDepth / 8
+        let rowByteLen = w * bytesPerSample
+        let baseCh = header.baseChannelCount
+        let useAlpha = header.compositeHasTransparency && header.channels > baseCh
+        let neededPlanes = baseCh + (useAlpha ? 1 : 0)
+        guard header.channels >= neededPlanes else { return nil }
+
+        let compression = (UInt16(data[imgOffset]) << 8) | UInt16(data[imgOffset + 1])
+        guard compression == 0 || compression == 1 else { return nil }
+
+        guard let planes = decodePlanes8Bit(
+            data: data,
+            startOffset: imgOffset + 2,
+            totalChannels: header.channels,
+            neededPlanes: neededPlanes,
+            width: w,
+            height: h,
+            bytesPerSample: bytesPerSample,
+            rowByteLen: rowByteLen,
+            isRLE: compression == 1
+        ) else {
+            return nil
+        }
+
+        let pixelCount = w * h
+        switch header.colorModeCode {
+        case 3: // RGB
+            var rgba = Data(count: pixelCount * 4)
+            rgba.withUnsafeMutableBytes { rawOut in
+                guard let dst = rawOut.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let r = planes[0]
+                let g = planes[1]
+                let b = planes[2]
+                let a = useAlpha ? planes[3] : nil
+                for i in 0..<pixelCount {
+                    let o = i * 4
+                    dst[o] = r[i]
+                    dst[o + 1] = g[i]
+                    dst[o + 2] = b[i]
+                    dst[o + 3] = a?[i] ?? 255
+                }
+            }
+            let iccSpace = header.iccProfileData.flatMap { CGColorSpace(iccData: $0 as CFData) }
+            let colorSpace = (iccSpace?.model == .rgb ? iccSpace : nil) ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            let alphaInfo: CGImageAlphaInfo = useAlpha ? .last : .noneSkipLast
+            guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+            return CGImage(
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+
+        case 1: // Grayscale
+            var rgba = Data(count: pixelCount * 4)
+            rgba.withUnsafeMutableBytes { rawOut in
+                guard let dst = rawOut.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let gray = planes[0]
+                let a = useAlpha ? planes[1] : nil
+                for i in 0..<pixelCount {
+                    let o = i * 4
+                    let v = gray[i]
+                    dst[o] = v
+                    dst[o + 1] = v
+                    dst[o + 2] = v
+                    dst[o + 3] = a?[i] ?? 255
+                }
+            }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+            let alphaInfo: CGImageAlphaInfo = useAlpha ? .last : .noneSkipLast
+            guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+            return CGImage(
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+
+        case 4: // CMYK (Adobe PSD stores inverted 0=100% ink, 255=0% ink)
+            var cmyk = Data(count: pixelCount * 4)
+            cmyk.withUnsafeMutableBytes { rawOut in
+                guard let dst = rawOut.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let c = planes[0]
+                let m = planes[1]
+                let y = planes[2]
+                let k = planes[3]
+                for i in 0..<pixelCount {
+                    let o = i * 4
+                    dst[o] = 255 &- c[i]
+                    dst[o + 1] = 255 &- m[i]
+                    dst[o + 2] = 255 &- y[i]
+                    dst[o + 3] = 255 &- k[i]
+                }
+            }
+            let iccSpace = header.iccProfileData.flatMap { CGColorSpace(iccData: $0 as CFData) }
+            let colorSpace = (iccSpace?.model == .cmyk ? iccSpace : nil) ?? CGColorSpace(name: CGColorSpace.genericCMYK)!
+            guard let provider = CGDataProvider(data: cmyk as CFData) else { return nil }
+            return CGImage(
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+
+        default:
+            return nil
+        }
+    }
+
+    private static func decodePlanes8Bit(
+        data: Data,
+        startOffset: Int,
+        totalChannels: Int,
+        neededPlanes: Int,
+        width: Int,
+        height: Int,
+        bytesPerSample: Int,
+        rowByteLen: Int,
+        isRLE: Bool
+    ) -> [[UInt8]]? {
+        let pixelCount = width * height
+        var planes: [[UInt8]] = []
+        planes.reserveCapacity(neededPlanes)
+
+        return data.withUnsafeBytes { rawBuf -> [[UInt8]]? in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let totalLen = rawBuf.count
+
+            if !isRLE {
+                let planeBytes = rowByteLen * height
+                let requiredEnd = startOffset + neededPlanes * planeBytes
+                guard requiredEnd <= totalLen else { return nil }
+                for c in 0..<neededPlanes {
+                    var plane = [UInt8](repeating: 0, count: pixelCount)
+                    let pStart = startOffset + c * planeBytes
+                    if bytesPerSample == 1 {
+                        for i in 0..<pixelCount { plane[i] = base[pStart + i] }
+                    } else {
+                        for i in 0..<pixelCount { plane[i] = base[pStart + i * 2] }
+                    }
+                    planes.append(plane)
+                }
+                return planes
+            }
+
+            let rowTableEntries = totalChannels * height
+            let rowTableBytes = rowTableEntries * 2
+            guard startOffset + rowTableBytes <= totalLen else { return nil }
+
+            var cursor = startOffset + rowTableBytes
+            var rowScratch = [UInt8](repeating: 0, count: rowByteLen)
+
+            for c in 0..<neededPlanes {
+                var plane = [UInt8](repeating: 0, count: pixelCount)
+                for y in 0..<height {
+                    let tablePos = startOffset + (c * height + y) * 2
+                    let rleLen = (Int(base[tablePos]) << 8) | Int(base[tablePos + 1])
+                    let rleEnd = cursor + rleLen
+                    guard rleEnd <= totalLen else { return nil }
+
+                    var src = cursor
+                    var dst = 0
+                    while src < rleEnd && dst < rowByteLen {
+                        let headerByte = Int8(bitPattern: base[src])
+                        src += 1
+                        if headerByte >= 0 {
+                            let runLen = Int(headerByte) + 1
+                            guard src + runLen <= rleEnd else { break }
+                            let copyCount = min(runLen, rowByteLen - dst)
+                            for k in 0..<copyCount {
+                                rowScratch[dst + k] = base[src + k]
+                            }
+                            src += runLen
+                            dst += copyCount
+                        } else if headerByte != -128 {
+                            let runLen = 1 - Int(headerByte)
+                            guard src < rleEnd else { break }
+                            let val = base[src]
+                            src += 1
+                            let fillCount = min(runLen, rowByteLen - dst)
+                            for k in 0..<fillCount {
+                                rowScratch[dst + k] = val
+                            }
+                            dst += fillCount
+                        }
+                    }
+                    cursor = rleEnd
+
+                    let rowOutBase = y * width
+                    if bytesPerSample == 1 {
+                        for x in 0..<width { plane[rowOutBase + x] = rowScratch[x] }
+                    } else {
+                        for x in 0..<width { plane[rowOutBase + x] = rowScratch[x * 2] }
+                    }
+                }
+                planes.append(plane)
+            }
+            return planes
+        }
     }
 }
 
@@ -197,6 +496,7 @@ public struct ScientificAssetMetadata: Equatable, Sendable {
 
 /// Pure inspector, display-safe sRGB normalizer & precompiled SVG offline sanitizer for scientific assets (PSD / SVG / TIFF / PNG / JPEG / WebP).
 public enum ScientificAssetInspector {
+    private static let maxPSDBytesForNativeDecode: Int64 = 256 * 1024 * 1024
     private static let dangerousSVGRegexes: [NSRegularExpression] = [
         #"(?is)<script\b[^>]*>.*?</script>"#,
         #"(?is)<foreignObject\b[^>]*>.*?</foreignObject>"#,
@@ -250,6 +550,10 @@ public enum ScientificAssetInspector {
             ?? (tiffDict?[kCGImagePropertyTIFFYResolution] as? NSNumber)?.doubleValue
             ?? psdHeader?.dpiY
 
+        let resolvedAlpha: Bool? = (kind == .psd ? psdHeader?.compositeHasTransparency : nil)
+            ?? (props?[kCGImagePropertyHasAlpha] as? NSNumber)?.boolValue
+            ?? psdHeader?.hasAlpha
+
         return ScientificAssetMetadata(
             kind: kind,
             pixelWidth: finalWidth,
@@ -258,13 +562,14 @@ public enum ScientificAssetInspector {
             dpiY: dpiY,
             colorModel: (props?[kCGImagePropertyColorModel] as? String) ?? psdHeader?.colorModelName,
             bitDepth: (props?[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? psdHeader?.bitDepth,
-            hasAlpha: (props?[kCGImagePropertyHasAlpha] as? NSNumber)?.boolValue ?? psdHeader?.hasAlpha,
+            hasAlpha: resolvedAlpha,
             fileSizeBytes: fileSize
         )
     }
 
-    /// Multi-stage fail-safe raster/PSD loader that normalizes CMYK, 16-bit/32-bit float, Lab, Grayscale,
-    /// and EXIF-rotated assets into a SwiftUI/Metal-safe 8-bit sRGB premultiplied RGBA `CGImage`.
+    /// Multi-stage fail-safe raster/PSD loader that honors Photoshop's signed layer-count alpha semantics,
+    /// prevents macOS ImageIO from erasing subjects via saved selection masks, and normalizes CMYK, 16-bit/32-bit,
+    /// Lab, Grayscale, and EXIF-rotated assets into a SwiftUI/Metal-safe 8-bit sRGB premultiplied RGBA `CGImage`.
     public static func loadRasterCGImage(
         from url: URL,
         allowedRoot: URL? = nil,
@@ -273,6 +578,24 @@ public enum ScientificAssetInspector {
         let (safeURL, kind) = try VellumFileSafety.validateDocumentURL(url, allowedRoot: allowedRoot)
         guard kind == .psd || kind == .rasterImage else { return nil }
         let safeMaxDim = max(256, min(16384, maxPixelDimension))
+
+        var psdData: Data?
+        var psdHeader: PSDHeaderInfo?
+        if kind == .psd {
+            let fileSize = ((try? FileManager.default.attributesOfItem(atPath: safeURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            if fileSize > 26 && fileSize <= maxPSDBytesForNativeDecode,
+               let loaded = try? Data(contentsOf: safeURL, options: .mappedIfSafe),
+               let parsed = PSDHeaderInfo.parse(from: loaded) {
+                psdData = loaded
+                psdHeader = parsed
+                // Bypass ImageIO when extra selection/mask channels sit on an opaque composite.
+                if parsed.hasOpaqueCompositeWithExtraChannels,
+                   let native = PSDCompositeDecoder.decode(data: loaded, header: parsed),
+                   let normalized = normalizeToDisplayRGBA(native, orientation: 1, maxPixelDimension: safeMaxDim) {
+                    return normalized
+                }
+            }
+        }
 
         if let source = CGImageSourceCreateWithURL(safeURL as CFURL, nil) {
             let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
@@ -299,6 +622,12 @@ public enum ScientificAssetInspector {
                let normalized = normalizeToDisplayRGBA(thumb, orientation: 1, maxPixelDimension: safeMaxDim) {
                 return normalized
             }
+        }
+
+        if let data = psdData, let header = psdHeader,
+           let native = PSDCompositeDecoder.decode(data: data, header: header),
+           let normalized = normalizeToDisplayRGBA(native, orientation: 1, maxPixelDimension: safeMaxDim) {
+            return normalized
         }
         return nil
     }
@@ -366,7 +695,7 @@ public enum ScientificAssetInspector {
             ctx.scaleBy(x: -1, y: 1)
             targetRect = CGRect(x: 0, y: 0, width: drawH, height: drawW)
         case 8: // Rotate 90 CCW
-            ctx.translateBy(x: drawW, y: 0)
+            ctx.translateBy(x: 0, y: 0)
             ctx.rotate(by: .pi / 2)
             targetRect = CGRect(x: 0, y: 0, width: drawH, height: drawW)
         default:
@@ -380,7 +709,8 @@ public enum ScientificAssetInspector {
     private static func readPSDHeaderPrefix(from url: URL) -> PSDHeaderInfo? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        guard let prefix = try? handle.read(upToCount: 65_536), !prefix.isEmpty else { return nil }
+        // Read up to 2 MB so large Image Resources (XMP + ICC + thumbnails) still include Layer Info's signed layerCount.
+        guard let prefix = try? handle.read(upToCount: 2_097_152), !prefix.isEmpty else { return nil }
         return PSDHeaderInfo.parse(from: prefix)
     }
 

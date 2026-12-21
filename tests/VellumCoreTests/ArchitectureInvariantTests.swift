@@ -1367,14 +1367,81 @@ extension VellumTestRunner {
         try assertInv(cmykCG.bitsPerComponent == 8 && cmykCG.colorSpace?.name == CGColorSpace.sRGB,
                       "CMYK PSD must be normalized to 8-bit sRGB for Metal/SwiftUI rendering")
 
-        // 3. Corrupt PSD must fail closed (nil, zero crash)
+        // 3. Regression: 4-channel RGB PSD with POSITIVE layerCount (+1) and inverted saved-selection mask in Ch4
+        // (Ch4 == 0 on crimson subject, Ch4 == 255 on background). macOS ImageIO erroneously erases the subject
+        // into alpha=0; VellumCore must honor Adobe's signed layerCount spec and render the subject opaque!
+        func makeMaskChannelPSD(signedLayerCount: Int16) -> Data {
+            let w = 64, h = 64
+            var out = Data()
+            func u16(_ v: UInt16) { var be = v.bigEndian; withUnsafeBytes(of: &be) { out.append(contentsOf: $0) } }
+            func u32(_ v: UInt32) { var be = v.bigEndian; withUnsafeBytes(of: &be) { out.append(contentsOf: $0) } }
+            out.append(contentsOf: [0x38, 0x42, 0x50, 0x53]) // 8BPS
+            u16(1); out.append(Data(repeating: 0, count: 6))
+            u16(4); u32(UInt32(h)); u32(UInt32(w)); u16(8); u16(3)
+            u32(0) // color mode data
+            u32(0) // image resources
+            // Minimal Layer & Mask Info section containing signed layerCount
+            u32(6) // layerSectionLen
+            u32(2) // layerInfoLen
+            u16(UInt16(bitPattern: signedLayerCount))
+            // Raw uncompressed planar image data (compression = 0)
+            u16(0)
+            out.append(Data(repeating: 215, count: w * h)) // R
+            out.append(Data(repeating: 40, count: w * h))  // G
+            out.append(Data(repeating: 50, count: w * h))  // B
+            out.append(Data(repeating: 0, count: w * h))   // Ch4: 0 everywhere (inverted mask or transparent)
+            return out
+        }
+
+        func readCenterRGBA(_ cg: CGImage) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+            var px = [UInt8](repeating: 0, count: 4)
+            let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+            if let ctx = CGContext(
+                data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) {
+                ctx.draw(cg, in: CGRect(x: -CGFloat(cg.width / 2), y: -CGFloat(cg.height / 2), width: CGFloat(cg.width), height: CGFloat(cg.height)))
+            }
+            return (px[0], px[1], px[2], px[3])
+        }
+
+        let maskPSDURL = tmpDir.appendingPathComponent("id_photo_mask_channel.psd")
+        let maskPSDData = makeMaskChannelPSD(signedLayerCount: 1)
+        try maskPSDData.write(to: maskPSDURL)
+        let maskHeader = PSDHeaderInfo.parse(from: maskPSDData)
+        try assertInv(maskHeader?.signedLayerCount == 1 && maskHeader?.compositeHasTransparency == false && maskHeader?.hasOpaqueCompositeWithExtraChannels == true,
+                      "Positive layerCount PSD must report opaque composite with extra channels: \(String(describing: maskHeader))")
+        let maskMeta = try ScientificAssetInspector.inspect(url: maskPSDURL, allowedRoot: tmpDir)
+        try assertInv(maskMeta.hasAlpha == false, "Positive layerCount PSD must report hasAlpha == false")
+        guard let maskCG = try ScientificAssetInspector.loadRasterCGImage(from: maskPSDURL, allowedRoot: tmpDir) else {
+            throw InvariantFailure(message: "Failed to decode positive-layerCount PSD with extra selection channel")
+        }
+        let centerOpaque = readCenterRGBA(maskCG)
+        try assertInv(centerOpaque.r >= 200 && centerOpaque.g <= 55 && centerOpaque.a == 255,
+                      "Extra selection channel erased opaque subject! Got RGBA=\(centerOpaque)")
+
+        // Negative layerCount (-1) MUST preserve genuine transparency (A == 0 when Ch4 == 0)
+        let transPSDURL = tmpDir.appendingPathComponent("true_alpha_negative_layers.psd")
+        let transPSDData = makeMaskChannelPSD(signedLayerCount: -1)
+        try transPSDData.write(to: transPSDURL)
+        let transHeader = PSDHeaderInfo.parse(from: transPSDData)
+        try assertInv(transHeader?.compositeHasTransparency == true && transHeader?.hasOpaqueCompositeWithExtraChannels == false,
+                      "Negative layerCount PSD must report compositeHasTransparency == true")
+        if let transCG = PSDCompositeDecoder.decode(data: transPSDData, header: transHeader!) {
+            let centerTrans = readCenterRGBA(transCG)
+            try assertInv(centerTrans.a == 0, "Negative layerCount PSD must preserve alpha=0, got \(centerTrans)")
+        } else {
+            throw InvariantFailure(message: "PSDCompositeDecoder failed on negative-layerCount PSD")
+        }
+
+        // 4. Corrupt PSD must fail closed (nil, zero crash)
         let corruptURL = tmpDir.appendingPathComponent("corrupt.psd")
         try Data("NOT_A_PSD_HEADER".utf8).write(to: corruptURL)
         try assertInv(PSDHeaderInfo.parse(from: Data("NOT_A_PSD_HEADER".utf8)) == nil, "Corrupt header must return nil")
         let corruptCG = try ScientificAssetInspector.loadRasterCGImage(from: corruptURL, allowedRoot: tmpDir)
         try assertInv(corruptCG == nil, "Corrupt PSD must fail closed to nil")
 
-        // 4. 200-trial property test for ScientificAssetViewportGeometry.fitScale & clampedZoom
+        // 5. 200-trial property test for ScientificAssetViewportGeometry.fitScale & clampedZoom
         var rng = InvariantRNG(seed: 0x2026_1221_10)
         for trial in 0..<200 {
             let iw = rng.nextCGFloat(in: 32...9000)
