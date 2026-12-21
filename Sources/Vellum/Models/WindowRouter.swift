@@ -4,8 +4,18 @@ import UniformTypeIdentifiers
 import VellumCore
 
 enum VellumSupportedContentTypes {
-    static let psd = UTType("com.adobe.photoshop-image") ?? UTType(filenameExtension: "psd") ?? .data
-    static let all: [UTType] = [.pdf, psd, .svg, .tiff, .png, .jpeg, .webP]
+    static let psdTypes: [UTType] = {
+        let candidates: [UTType?] = [
+            UTType("com.adobe.photoshop-image"),
+            UTType(filenameExtension: "psd"),
+            UTType(tag: "psd", tagClass: .filenameExtension, conformingTo: .image),
+            UTType(tag: "psd", tagClass: .filenameExtension, conformingTo: .data),
+        ]
+        var seen: Set<String> = []
+        return candidates.compactMap { $0 }.filter { seen.insert($0.identifier).inserted }
+    }()
+
+    static let all: [UTType] = [.pdf] + psdTypes + [.svg, .tiff, .png, .jpeg, .webP]
 }
 
 @MainActor

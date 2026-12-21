@@ -64,10 +64,16 @@ func loadOrderedSupportedURLs(from providers: [NSItemProvider]) async -> [URL] {
     for provider in fileProviders {
         let url: URL? = await withCheckedContinuation { cont in
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                let parsed: URL? = if let data = item as? Data {
+                let parsed: URL? = if let url = item as? URL {
+                    url
+                } else if let data = item as? Data {
                     URL(dataRepresentation: data, relativeTo: nil)
+                        ?? String(data: data, encoding: .utf8).flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                } else if let str = item as? String {
+                    URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
+                        ?? URL(fileURLWithPath: str)
                 } else {
-                    item as? URL
+                    nil
                 }
                 if let parsed, VellumDocumentKind.from(url: parsed) != nil {
                     cont.resume(returning: parsed)

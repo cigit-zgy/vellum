@@ -363,6 +363,31 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
             </array>
         </dict>
     </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.adobe.photoshop-image</string>
+            <key>UTTypeDescription</key>
+            <string>Adobe Photoshop Document</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.image</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>psd</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>image/vnd.adobe.photoshop</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
