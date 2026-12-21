@@ -72,6 +72,13 @@ public struct CommandPaletteView: View {
                 shortcut: "⇧⌘I", iconName: "shield.lefthalf.filled.badge.checkmark", category: .research
             ),
             CommandPaletteItem(
+                id: "cmd:compress",
+                title: en ? "Compress Document, Figures & Archive Bundle…" : "压缩文档/图表与投稿归档打包…",
+                subtitle: en ? "300/150 DPI PDF, TinyPNG-grade 8-bit PNG, LZW-TIFF, SVG minify & .zip/.tar.gz/.tar.xz" : "支持 PDF 分级瘦身、PNG 8-bit 量化、LZW-TIFF、SVG 精简与 .zip/.tar.gz/.tar.xz 打包",
+                keywords: ["compress", "zip", "tar", "xz", "slim", "optimize", "psd", "png", "tiff", "svg", "压缩", "瘦身", "打包", "归档"],
+                shortcut: "⌥⌘C", iconName: "archivebox.fill", category: .file
+            ),
+            CommandPaletteItem(
                 id: "cmd:nav-back", title: en ? "Navigate Back" : "返回跳转前位置",
                 subtitle: en ? "Return to previous reading anchor" : "回到上一次目录/链接跳转前的视口",
                 keywords: ["back", "history", "返回", "后退"], shortcut: "⌘[", iconName: "chevron.backward", category: .navigation
@@ -264,6 +271,7 @@ public struct CommandPaletteView: View {
         case "cmd:visual-diff": workspace.toggleVisualDiff()
         case "cmd:research-index": workspace.setSidebarMode(visible: true, tab: .research)
         case "cmd:preflight": workspace.showPreflightSheet = true
+        case "cmd:compress": workspace.showCompressionSheet = true
         case "cmd:nav-back": active.navigateBack()
         case "cmd:nav-forward": active.navigateForward()
         case "cmd:paper":

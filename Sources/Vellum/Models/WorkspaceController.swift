@@ -33,6 +33,7 @@ public final class WorkspaceController: ObservableObject {
     @Published public var visualDiffChangedPercent: Double = 0.0
     @Published public var isLeftPaneLocked: Bool = false
     @Published public var showPreflightSheet: Bool = false
+    @Published public var showCompressionSheet: Bool = false
     @Published public var showCommandPalette: Bool = false
 
     private final class CachedVisualDiff: NSObject {

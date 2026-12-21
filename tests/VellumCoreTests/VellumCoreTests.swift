@@ -109,6 +109,7 @@ struct VellumTestRunner {
             ("Phase9/OutlineSyncAndPageDragIndexSpeedupBenchmarks", testOutlineSyncAndPageDragIndexSpeedupBenchmarks),
             ("Phase9/PreparedCommandPaletteCatalogEquivalenceAndSpeedup", testPreparedCommandPaletteCatalogEquivalenceAndSpeedup),
             ("Phase10/PSDDecodeNormalizeCMYKAlphaAndViewportFitInvariants", testPSDDecodeNormalizeCMYKAlphaAndViewportFitInvariants),
+            ("Phase11/CompressionEnginePNG8QuantizeTIFFLZWSVGAndArchiveInvariants", testCompressionEnginePNG8TIFFLZWSVGAndArchiveInvariants),
         ]
 
         var passed = 0

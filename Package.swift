@@ -17,12 +17,14 @@ let package = Package(
             path: "Sources/VellumCore",
             linkerSettings: [
                 .linkedFramework("PDFKit"),
+                .linkedFramework("Quartz"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Accelerate"),
+                .linkedLibrary("compression"),
             ]
         ),
         .executableTarget(
@@ -38,6 +40,7 @@ let package = Package(
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
+                .linkedLibrary("compression"),
             ]
         ),
         .executableTarget(
@@ -46,11 +49,13 @@ let package = Package(
             path: "tests/VellumCoreTests",
             linkerSettings: [
                 .linkedFramework("PDFKit"),
+                .linkedFramework("Quartz"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
+                .linkedLibrary("compression"),
             ]
         ),
     ]

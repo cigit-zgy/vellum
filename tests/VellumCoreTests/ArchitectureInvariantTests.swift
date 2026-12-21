@@ -1,4 +1,5 @@
 import AppKit
+import Compression
 import CoreGraphics
 import Foundation
 @preconcurrency import PDFKit
@@ -1479,5 +1480,175 @@ extension VellumTestRunner {
                       "Quick Look thumbnail bounds/alpha mismatch: \(qlThumb)")
         let thumbCenter = readCenterRGBA(qlThumb.image)
         try assertInv(thumbCenter.r >= 200 && thumbCenter.a == 255, "Quick Look thumbnail lost opaque subject: \(thumbCenter)")
+    }
+
+    // MARK: - Phase 11: Unified Compression & Archive Engine Invariants (PDF, PNG8, LZW-TIFF, SVG, ZIP/TAR.GZ/TAR.XZ)
+
+    static func testCompressionEnginePNG8TIFFLZWSVGAndArchiveInvariants() throws {
+        // 1. PDF Tiered Compression: non-expansion, page-count conservation & optional metadata stripping
+        let pdfDoc = PDFDocument()
+        let media = CGRect(x: 0, y: 0, width: 595, height: 842)
+        for p in 0..<2 {
+            let pageData = NSMutableData()
+            var box = media
+            let cons = CGDataConsumer(data: pageData as CFMutableData)!
+            let ctx = CGContext(consumer: cons, mediaBox: &box, nil)!
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(media)
+            // Embed a 400x400 synthetic raster figure on page 0
+            if p == 0, let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+               let bmp = CGContext(
+                   data: nil, width: 400, height: 400, bitsPerComponent: 8, bytesPerRow: 1600,
+                   space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+               ) {
+                for band in 0..<16 {
+                    bmp.setFillColor(CGColor(srgbRed: CGFloat(band) / 16.0, green: 0.35, blue: 0.72, alpha: 1.0))
+                    bmp.fill(CGRect(x: 0, y: band * 25, width: 400, height: 25))
+                }
+                if let embedded = bmp.makeImage() {
+                    ctx.draw(embedded, in: CGRect(x: 100, y: 300, width: 200, height: 200))
+                }
+            }
+            ctx.endPDFPage()
+            ctx.closePDF()
+            pdfDoc.insert(PDFDocument(data: pageData as Data)!.page(at: 0)!, at: pdfDoc.pageCount)
+        }
+        pdfDoc.documentAttributes = [
+            PDFDocumentAttribute.authorAttribute: "Dr. Researcher",
+            PDFDocumentAttribute.creatorAttribute: "LaTeX",
+        ]
+        guard let rawPDF = pdfDoc.dataRepresentation() else {
+            throw InvariantFailure(message: "Failed serializing synthetic 2-page PDF")
+        }
+
+        for tier in PDFCompressionTier.allCases {
+            guard let comp = VellumCompressionEngine.compressPDF(data: rawPDF, tier: tier, stripIdentifyingMetadata: false),
+                  let parsed = PDFDocument(data: comp) else {
+                throw InvariantFailure(message: "compressPDF returned invalid PDF for tier \(tier)")
+            }
+            try assertInv(parsed.pageCount == 2, "Page count changed under tier \(tier)")
+            try assertInv(comp.count <= rawPDF.count, "Monotonic non-expansion violated under tier \(tier): \(comp.count) > \(rawPDF.count)")
+        }
+
+        guard let strippedPDF = VellumCompressionEngine.compressPDF(data: rawPDF, tier: .losslessStructure, stripIdentifyingMetadata: true),
+              let strippedDoc = PDFDocument(data: strippedPDF) else {
+            throw InvariantFailure(message: "Metadata-stripped PDF compression failed")
+        }
+        let authorAfter = (strippedDoc.documentAttributes?[PDFDocumentAttribute.authorAttribute] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        try assertInv(authorAfter.isEmpty, "Expected stripped Author metadata, got '\(authorAfter)'")
+
+        // 2. Scientific Figure Compression: PNG8 256-color RGBA Median-Cut Quantizer + LZW-TIFF + Single-Page 300 DPI PDF
+        let figW = 320, figH = 240
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let figCtx = CGContext(
+            data: nil, width: figW, height: figH, bitsPerComponent: 8, bytesPerRow: figW * 4,
+            space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            throw InvariantFailure(message: "Failed creating figure CGContext")
+        }
+        // Leave outer 20px border transparent (alpha=0), draw 8 colored scientific series bars inside
+        figCtx.clear(CGRect(x: 0, y: 0, width: figW, height: figH))
+        for k in 0..<8 {
+            figCtx.setFillColor(CGColor(
+                srgbRed: CGFloat((k * 31) % 255) / 255.0,
+                green: CGFloat((90 + k * 23) % 255) / 255.0,
+                blue: CGFloat((180 - k * 19) % 255) / 255.0,
+                alpha: k == 0 ? 0.5 : 1.0
+            ))
+            figCtx.fill(CGRect(x: 20 + k * 35, y: 20, width: 30, height: 200))
+        }
+        let figCG = figCtx.makeImage()!
+
+        guard let png8 = VellumCompressionEngine.encodeCompressedCGImage(figCG, format: .pngQuantized8Bit, dpi: 300.0, hasAlpha: true),
+              let png32 = VellumCompressionEngine.encodeCompressedCGImage(figCG, format: .pngLossless, dpi: 300.0, hasAlpha: true),
+              let tiffLZW = VellumCompressionEngine.encodeCompressedCGImage(figCG, format: .tiffLZW, dpi: 300.0, hasAlpha: true),
+              let jpgData = VellumCompressionEngine.encodeCompressedCGImage(figCG, format: .jpeg, dpi: 300.0, quality: 0.80, hasAlpha: true),
+              let figPDF = VellumCompressionEngine.encodeCompressedCGImage(figCG, format: .pdfFigure, dpi: 300.0, hasAlpha: true) else {
+            throw InvariantFailure(message: "One or more raster figure encoders returned nil")
+        }
+
+        // Verify ImageIO decodes PNG8 cleanly with exact dimensions, semi-transparency, and 300 DPI pHYs
+        guard let png8Src = CGImageSourceCreateWithData(png8 as CFData, nil),
+              let png8Decoded = CGImageSourceCreateImageAtIndex(png8Src, 0, nil) else {
+            throw InvariantFailure(message: "ImageIO failed decoding quantized PNG8 output")
+        }
+        let png8Props = CGImageSourceCopyPropertiesAtIndex(png8Src, 0, nil) as? [CFString: Any]
+        let png8DPI = (png8Props?[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue ?? 0
+        try assertInv(png8Decoded.width == figW && png8Decoded.height == figH, "PNG8 dimensions mismatch")
+        try assertInv(abs(png8DPI - 300.0) <= 1.0, "PNG8 300 DPI pHYs lost, got \(png8DPI)")
+        try assertInv(png8.count < png32.count || png8.count < (figW * figH), "PNG8 size unexpectedly bloated: \(png8.count)")
+
+        // Verify LZW-TIFF lossless compression ratio vs raw uncompressed RGBA (320*240*4 = 307,200 bytes)
+        let rawUncompressedBytes = figW * figH * 4
+        try assertInv(tiffLZW.count < rawUncompressedBytes / 4,
+                      "LZW-TIFF failed to compress uniform scientific figure (\(tiffLZW.count) vs \(rawUncompressedBytes))")
+        try assertInv(CGImageSourceCreateWithData(tiffLZW as CFData, nil) != nil, "Invalid LZW-TIFF output")
+        try assertInv(CGImageSourceCreateWithData(jpgData as CFData, nil) != nil, "Invalid JPEG output")
+        try assertInv(VellumFileSafety.isValidPDFData(figPDF), "Invalid single-page figure PDF output")
+
+        // 3. SVG Lossless Vector Minifier: strips editor bloat, folds decimals, strictly preserves <text>
+        let bloatedSVG = """
+        <!-- Exported from Inkscape 1.3 -->
+        <svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" width="600" height="400" viewBox="0 0 600.000000 400.000000" inkscape:version="1.3">
+          <metadata><rdf:RDF> bloated author metadata </rdf:RDF></metadata>
+          <sodipodi:namedview inkscape:zoom="1.41421356" />
+          <g inkscape:label="Layer 1">
+            <path d="M 12.3456789 45.6789123 L 298.7654321 199.9999999" stroke="#1f77b4" stroke-width="1.500000" />
+            <text x="40.1234567" y="80.9876543">R2 = 0.99876543 (ASM3-NODE)</text>
+          </g>
+        </svg>
+        """
+        let minSVG = VellumCompressionEngine.minifySVG(bloatedSVG, coordinateDecimals: 2)
+        try assertInv(minSVG.utf8.count < bloatedSVG.utf8.count * 7 / 10,
+                      "SVG minifier achieved insufficient reduction: \(minSVG.utf8.count) vs \(bloatedSVG.utf8.count)")
+        try assertInv(!minSVG.contains("<!--") && !minSVG.contains("<metadata") && !minSVG.contains("sodipodi:namedview"),
+                      "SVG minifier leaked comments or editor metadata: \(minSVG)")
+        try assertInv(minSVG.contains("R2 = 0.99876543 (ASM3-NODE)"),
+                      "SVG minifier corrupted scientific <text> literal! Got: \(minSVG)")
+
+        // 4. Multi-Format Archive Packager (.zip, .tar.gz, .tar.xz) & Zip-Slip Fail-Closed Security
+        var usedNames: Set<String> = []
+        let safe1 = VellumCompressionEngine.sanitizeArchiveEntryName("../../../etc/passwd", usedNames: &usedNames)
+        let safe2 = VellumCompressionEngine.sanitizeArchiveEntryName("/var/tmp/passwd", usedNames: &usedNames)
+        let safe3 = VellumCompressionEngine.sanitizeArchiveEntryName("一寸-董荣录.png", usedNames: &usedNames)
+        try assertInv(safe1 == "passwd" && safe2 == "passwd-2" && safe3 == "一寸-董荣录.png",
+                      "Zip-Slip sanitization or collision deduplication failed: \(safe1), \(safe2), \(safe3)")
+
+        let entries: [ArchiveEntryItem] = [
+            ArchiveEntryItem(filename: "../manuscript.pdf", data: strippedPDF),
+            ArchiveEntryItem(filename: "一寸-Figure1.png", data: png8),
+            ArchiveEntryItem(filename: "notes.md", data: Data(repeating: 0x41, count: 4096)),
+        ]
+
+        guard let zipBytes = VellumCompressionEngine.buildArchive(entries: entries, format: .zip),
+              let tgzBytes = VellumCompressionEngine.buildArchive(entries: entries, format: .tarGz),
+              let txzBytes = VellumCompressionEngine.buildArchive(entries: entries, format: .tarXz) else {
+            throw InvariantFailure(message: "buildArchive returned nil for .zip / .tar.gz / .tar.xz")
+        }
+
+        // PKZIP signature `PK\x03\x04`, GZIP signature `\x1F\x8B\x08`, XZ signature `\xFD7zXZ\x00`
+        try assertInv(zipBytes.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04]), "Invalid ZIP magic header")
+        try assertInv(tgzBytes.prefix(3) == Data([0x1F, 0x8B, 0x08]), "Invalid GZIP (.tar.gz) magic header")
+        try assertInv(txzBytes.prefix(6) == Data([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]), "Invalid XZ (.tar.xz) magic header")
+
+        // Verify real round-trip decompression of .tar.xz via Apple's native COMPRESSION_LZMA decoder
+        var decodedTar = Data(count: strippedPDF.count + png8.count + 16_384)
+        let decodedTarLen = txzBytes.withUnsafeBytes { srcBuf in
+            decodedTar.withUnsafeMutableBytes { dstBuf in
+                compression_decode_buffer(
+                    dstBuf.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    dstBuf.count,
+                    srcBuf.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    srcBuf.count,
+                    nil,
+                    COMPRESSION_LZMA
+                )
+            }
+        }
+        try assertInv(decodedTarLen > strippedPDF.count + png8.count && decodedTarLen % 512 == 0,
+                      "Decoded USTAR from .tar.xz invalid length: \(decodedTarLen)")
+        let ustarTag = String(data: decodedTar.subdata(in: 257..<262), encoding: .ascii)
+        try assertInv(ustarTag == "ustar", "Decoded USTAR magic mismatch: \(String(describing: ustarTag))")
     }
 }

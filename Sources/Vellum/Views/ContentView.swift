@@ -120,6 +120,9 @@ public struct ContentView: View {
         .sheet(isPresented: $workspace.showPreflightSheet) {
             PreflightSheetView(state: workspace.focusedState)
         }
+        .sheet(isPresented: $workspace.showCompressionSheet) {
+            CompressionSheetView(workspace: workspace)
+        }
     }
 
     private var visualDiffPill: some View {
@@ -789,6 +792,10 @@ private struct ReaderTabButton: View {
         Button(settings.t("在访达中显示", "Show File in Finder")) { tab.showFileInFinder(state.fileURL) }
             .disabled(state.fileURL == nil)
         Button(settings.t("打开文件…", "Open File…")) { WindowRouter.shared.promptOpenFiles(from: tab) }
+        Button(settings.t("压缩与归档打包…", "Compress & Package Archive…")) {
+            focusSegment(pane)
+            tab.showCompressionSheet = true
+        }
         Button(settings.t("导出…", "Export…")) {
             focusSegment(pane)
             state.exportDocument()

@@ -174,6 +174,9 @@ struct VellumCommands: Commands {
             Divider()
             cmd("导出…", "Export…", disabled: noDoc) { active?.exportDocument() }
             cmd("导出为 PDF…", "Export as PDF…", disabled: noDoc) { active?.exportAsPDF() }
+            cmd("压缩与归档打包…", "Compress & Package Archive…", key: "c", mods: [.command, .option], disabled: workspace == nil) {
+                workspace?.showCompressionSheet = true
+            }
             Divider()
             cmd("投稿前预检与匿名导出…", "Pre-Submission Preflight & Anonymize…", key: "i", mods: [.command, .shift], disabled: noDoc) {
                 workspace?.showPreflightSheet = true

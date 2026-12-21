@@ -337,6 +337,12 @@ public struct ScientificAssetView: View {
                         .help(settings.t("复制图像到剪贴板", "Copy image to clipboard"))
                 }
 
+                Button { WindowRouter.shared.lastActiveWorkspace?.showCompressionSheet = true } label: {
+                    Image(systemName: "archivebox")
+                }
+                .buttonStyle(.plain)
+                .help(settings.t("压缩素材或打包归档 (⌥⌘C)", "Compress asset or package archive (⌥⌘C)"))
+
                 Divider().frame(height: 14)
                 Button { withAnimation(.easeInOut(duration: 0.16)) { showPreflightDetails.toggle() } } label: {
                     HStack(spacing: 5) {
