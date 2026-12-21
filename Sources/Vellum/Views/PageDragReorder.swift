@@ -56,19 +56,20 @@ final class ThumbnailImageCache {
     }
 }
 
-/// Ordered multi-file URL loader ensuring dropped Finder PDFs insert in exact drag order in one undo step.
+/// Ordered multi-file URL loader accepting any Vellum-supported document or scientific graphic asset.
 @MainActor
-func loadOrderedPDFURLs(from providers: [NSItemProvider]) async -> [URL] {
+func loadOrderedSupportedURLs(from providers: [NSItemProvider]) async -> [URL] {
     let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
     var results: [URL] = []
     for provider in fileProviders {
         let url: URL? = await withCheckedContinuation { cont in
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data,
-                   let parsed = URL(dataRepresentation: data, relativeTo: nil),
-                   parsed.pathExtension.lowercased() == "pdf" {
-                    cont.resume(returning: parsed)
-                } else if let parsed = item as? URL, parsed.pathExtension.lowercased() == "pdf" {
+                let parsed: URL? = if let data = item as? Data {
+                    URL(dataRepresentation: data, relativeTo: nil)
+                } else {
+                    item as? URL
+                }
+                if let parsed, VellumDocumentKind.from(url: parsed) != nil {
                     cont.resume(returning: parsed)
                 } else {
                     cont.resume(returning: nil)
@@ -78,6 +79,12 @@ func loadOrderedPDFURLs(from providers: [NSItemProvider]) async -> [URL] {
         if let url { results.append(url) }
     }
     return results
+}
+
+/// Ordered multi-file URL loader ensuring dropped Finder PDFs insert in exact drag order in one undo step.
+@MainActor
+func loadOrderedPDFURLs(from providers: [NSItemProvider]) async -> [URL] {
+    (await loadOrderedSupportedURLs(from: providers)).filter { VellumDocumentKind.from(url: $0) == .pdf }
 }
 
 @MainActor

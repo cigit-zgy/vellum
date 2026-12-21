@@ -129,6 +129,9 @@ public final class ReaderState: ObservableObject {
     @Published public var assetImage: NSImage?
     @Published public var svgSourceText: String?
     @Published public var assetMetadata: ScientificAssetMetadata?
+    @Published public var assetLoadError: String? = nil
+    @Published public var assetZoomScale: CGFloat = 1.0
+    @Published public var assetAutoFit: Bool = true
     @Published public var currentPageIndex: Int = 0
 
     @Published public var hoverPeek: HoverPeekContext? = nil
@@ -149,7 +152,7 @@ public final class ReaderState: ObservableObject {
     var indexedResearchDocGeneration: Int = -1
     var indexedResearchMutationToken: Int = -1
 
-    public var hasLoadedContent: Bool { document != nil || assetImage != nil || svgSourceText != nil }
+    public var hasLoadedContent: Bool { document != nil || assetImage != nil || svgSourceText != nil || assetLoadError != nil }
     @Published public var pageCount: Int = 0
     @Published public var scalePercent: Int = 100
     @Published public var displayLayout: DisplayLayoutMode
@@ -275,6 +278,9 @@ public final class ReaderState: ObservableObject {
         assetImage = nil
         svgSourceText = nil
         assetMetadata = nil
+        assetLoadError = nil
+        assetZoomScale = 1.0
+        assetAutoFit = true
         pendingRestorePosition = restorePosition
         if let sig = signature {
             lastKnownDiskSignature = sig
@@ -370,17 +376,7 @@ public final class ReaderState: ObservableObject {
             canUndo = false
             hasUnsavedAnnotations = false
             invalidateResearchIndex()
-            assetMetadata = try? ScientificAssetInspector.inspect(url: validated.url)
-            if validated.kind == .svg {
-                svgSourceText = try? String(contentsOf: validated.url, encoding: .utf8)
-                assetImage = nil
-            } else if let cg = try? ScientificAssetInspector.loadRasterCGImage(from: validated.url) {
-                assetImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                svgSourceText = nil
-            } else {
-                assetImage = nil
-                svgSourceText = nil
-            }
+            loadScientificAsset(at: validated.url, kind: validated.kind, resetZoom: true)
             NSDocumentController.shared.noteNewRecentDocumentURL(validated.url)
             return
         }
@@ -440,8 +436,54 @@ public final class ReaderState: ObservableObject {
         installPDFDocument(syncedDoc, url: url, restorePosition: snapshot, signature: signature, preserveSearch: true, bumpReloadTrigger: true, invalidatePrewarmCache: true)
     }
 
+    private func loadScientificAsset(at url: URL, kind: VellumDocumentKind, resetZoom: Bool) {
+        assetMetadata = try? ScientificAssetInspector.inspect(url: url)
+        if resetZoom {
+            assetAutoFit = true
+            assetZoomScale = 1.0
+        }
+        if kind == .svg {
+            if let rawSVG = try? String(contentsOf: url, encoding: .utf8), !rawSVG.isEmpty {
+                svgSourceText = rawSVG
+                assetImage = nil
+                assetLoadError = nil
+            } else {
+                svgSourceText = nil
+                assetImage = nil
+                let msg = tr("无法读取 SVG 矢量源码", "Unable to read SVG source file")
+                assetLoadError = msg
+                showToast(msg, isError: true)
+            }
+            return
+        }
+
+        svgSourceText = nil
+        let decodedCG: CGImage? = (try? ScientificAssetInspector.loadRasterCGImage(from: url)) ?? {
+            guard let fallbackImg = NSImage(contentsOf: url),
+                  let rawCG = fallbackImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            return ScientificAssetInspector.normalizeToDisplayRGBA(rawCG)
+        }()
+        if let cg = decodedCG {
+            assetImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            assetLoadError = nil
+        } else {
+            assetImage = nil
+            let msg = kind == .psd
+                ? tr("无法解码此 PSD 文件：请在 Photoshop 保存时勾选「最大兼容性」以写入合成图像层", "Unable to decode PSD: enable 'Maximize Compatibility' in Photoshop to embed a composite image")
+                : tr("无法解码该科研素材图像文件", "Unable to decode scientific raster asset")
+            assetLoadError = msg
+            showToast(msg, isError: true)
+        }
+    }
+
     public func reloadCurrentDocumentPreservingPosition(fromExternalWatcher: Bool = false) {
         guard let url = fileURL else { return }
+        if documentKind != .pdf {
+            guard let validated = try? VellumFileSafety.validateDocumentURL(url) else { return }
+            loadScientificAsset(at: validated.url, kind: validated.kind, resetZoom: false)
+            if assetLoadError == nil { showToast(tr("素材已刷新", "Asset reloaded")) }
+            return
+        }
         if hasUnsavedAnnotations {
             if fromExternalWatcher {
                 showToast(tr("磁盘文档已更新，当前有未保存修改未自动覆盖", "File updated on disk · Skipped reload to protect unsaved edits"))
@@ -528,10 +570,40 @@ public final class ReaderState: ObservableObject {
         saveCurrentPosition()
     }
 
-    public func zoomIn() { if let pdfView { applyScaleFactor(pdfView.scaleFactor * 1.15) } }
-    public func zoomOut() { if let pdfView { applyScaleFactor(pdfView.scaleFactor / 1.15) } }
-    public func zoomToFit() { applyScaleFactor(nil) }
-    public func zoomActualSize() { applyScaleFactor(1.0) }
+    public func zoomIn() {
+        if let pdfView {
+            applyScaleFactor(pdfView.scaleFactor * 1.15)
+        } else if documentKind != .pdf, hasLoadedContent {
+            assetAutoFit = false
+            assetZoomScale = ScientificAssetViewportGeometry.clampedZoom(assetZoomScale * 1.2)
+        }
+    }
+
+    public func zoomOut() {
+        if let pdfView {
+            applyScaleFactor(pdfView.scaleFactor / 1.15)
+        } else if documentKind != .pdf, hasLoadedContent {
+            assetAutoFit = false
+            assetZoomScale = ScientificAssetViewportGeometry.clampedZoom(assetZoomScale / 1.2)
+        }
+    }
+
+    public func zoomToFit() {
+        if pdfView != nil {
+            applyScaleFactor(nil)
+        } else if documentKind != .pdf, hasLoadedContent {
+            assetAutoFit = true
+        }
+    }
+
+    public func zoomActualSize() {
+        if pdfView != nil {
+            applyScaleFactor(1.0)
+        } else if documentKind != .pdf, hasLoadedContent {
+            assetAutoFit = false
+            assetZoomScale = 1.0
+        }
+    }
 
     // MARK: - Unified Chronological Undo & Annotations
 

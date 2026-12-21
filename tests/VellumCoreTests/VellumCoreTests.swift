@@ -108,6 +108,7 @@ struct VellumTestRunner {
             ("Phase9/PreflightFlattenAndVisualDiffCropBoxRotationInvariance", testPreflightFlattenAndVisualDiffCropBoxRotationInvariance),
             ("Phase9/OutlineSyncAndPageDragIndexSpeedupBenchmarks", testOutlineSyncAndPageDragIndexSpeedupBenchmarks),
             ("Phase9/PreparedCommandPaletteCatalogEquivalenceAndSpeedup", testPreparedCommandPaletteCatalogEquivalenceAndSpeedup),
+            ("Phase10/PSDDecodeNormalizeCMYKAlphaAndViewportFitInvariants", testPSDDecodeNormalizeCMYKAlphaAndViewportFitInvariants),
         ]
 
         var passed = 0

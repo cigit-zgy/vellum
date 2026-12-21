@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import VellumCore
 
 enum VellumSupportedContentTypes {
-    static let psd = UTType(filenameExtension: "psd") ?? .data
+    static let psd = UTType("com.adobe.photoshop-image") ?? UTType(filenameExtension: "psd") ?? .data
     static let all: [UTType] = [.pdf, psd, .svg, .tiff, .png, .jpeg, .webP]
 }
 

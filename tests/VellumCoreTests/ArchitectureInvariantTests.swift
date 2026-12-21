@@ -1274,4 +1274,121 @@ extension VellumTestRunner {
         try assertInv(legacyResults == fastResults, "PreparedCommandPaletteCatalog ranking diverged from legacy reference")
         try assertInv(speedup >= 15.0, "Expected >=15x Command Palette keystroke speedup, got \(speedup)x")
     }
+
+    // MARK: - Phase 10: PSD Header/DPI Inspection, CMYK/RGBA sRGB Normalization & Viewport Fit Invariants
+
+    static func testPSDDecodeNormalizeCMYKAlphaAndViewportFitInvariants() throws {
+        func makeSyntheticPSD(width: Int, height: Int, channels: Int, bitDepth: Int, colorMode: UInt16, dpi: Double) -> Data {
+            var out = Data()
+            func appendU16(_ v: UInt16) {
+                var be = v.bigEndian
+                withUnsafeBytes(of: &be) { out.append(contentsOf: $0) }
+            }
+            func appendU32(_ v: UInt32) {
+                var be = v.bigEndian
+                withUnsafeBytes(of: &be) { out.append(contentsOf: $0) }
+            }
+            // 1. Header: "8BPS", v1, 6x0, channels, height, width, depth, mode
+            out.append(contentsOf: [0x38, 0x42, 0x50, 0x53])
+            appendU16(1)
+            out.append(Data(repeating: 0, count: 6))
+            appendU16(UInt16(channels))
+            appendU32(UInt32(height))
+            appendU32(UInt32(width))
+            appendU16(UInt16(bitDepth))
+            appendU16(colorMode)
+            // 2. Empty Color Mode Data
+            appendU32(0)
+            // 3. Image Resources: 8BIM 0x03ED ResolutionInfo
+            var res = Data()
+            func appendResU16(_ v: UInt16) {
+                var be = v.bigEndian
+                withUnsafeBytes(of: &be) { res.append(contentsOf: $0) }
+            }
+            func appendResU32(_ v: UInt32) {
+                var be = v.bigEndian
+                withUnsafeBytes(of: &be) { res.append(contentsOf: $0) }
+            }
+            res.append(contentsOf: [0x38, 0x42, 0x49, 0x4D]) // "8BIM"
+            appendResU16(0x03ED)
+            res.append(contentsOf: [0, 0]) // empty pascal string padded to even
+            appendResU32(16)
+            let fixedDPI = UInt32((dpi * 65536.0).rounded())
+            appendResU32(fixedDPI)
+            appendResU16(1) // px/inch
+            appendResU16(1)
+            appendResU32(fixedDPI)
+            appendResU16(1)
+            appendResU16(1)
+            appendU32(UInt32(res.count))
+            out.append(res)
+            // 4. Empty Layer and Mask Info
+            appendU32(0)
+            // 5. Uncompressed planar Image Data (compression = 0)
+            appendU16(0)
+            let pixelsPerPlane = width * height
+            for ch in 0..<channels {
+                let sample: UInt8 = (colorMode == 4)
+                    ? (ch == 0 ? 0 : (ch == 1 ? 220 : (ch == 2 ? 220 : 0))) // CMYK vivid red
+                    : (ch == 0 ? 220 : (ch == 1 ? 45 : (ch == 2 ? 60 : 255))) // RGB(A) vivid crimson
+                out.append(Data(repeating: sample, count: pixelsPerPlane * max(1, bitDepth / 8)))
+            }
+            return out
+        }
+
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("vellum-psd-invariants-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 1. RGBA 300 DPI PSD inspection & sRGB normalization
+        let rgbaURL = tmpDir.appendingPathComponent("figure_rgba.psd")
+        try makeSyntheticPSD(width: 120, height: 80, channels: 4, bitDepth: 8, colorMode: 3, dpi: 300.0).write(to: rgbaURL)
+        let rgbaMeta = try ScientificAssetInspector.inspect(url: rgbaURL, allowedRoot: tmpDir)
+        try assertInv(rgbaMeta.kind == .psd && rgbaMeta.pixelWidth == 120 && rgbaMeta.pixelHeight == 80, "RGBA PSD dims mismatch: \(rgbaMeta)")
+        try assertInv(rgbaMeta.isJournalPrintReady, "300 DPI PSD must be print ready: \(rgbaMeta)")
+        try assertInv(rgbaMeta.hasAlpha == true, "4-channel RGB PSD must report hasAlpha == true")
+
+        guard let rgbaCG = try ScientificAssetInspector.loadRasterCGImage(from: rgbaURL, allowedRoot: tmpDir) else {
+            throw InvariantFailure(message: "Failed to decode synthetic RGBA PSD")
+        }
+        try assertInv(rgbaCG.width == 120 && rgbaCG.height == 80, "Decoded RGBA PSD size mismatch")
+        try assertInv(rgbaCG.bitsPerComponent == 8 && rgbaCG.colorSpace?.name == CGColorSpace.sRGB,
+                      "Decoded PSD must be normalized to 8-bit sRGB, got bpc=\(rgbaCG.bitsPerComponent), cs=\(String(describing: rgbaCG.colorSpace?.name))")
+
+        // 2. CMYK 300 DPI PSD must normalize to 8-bit sRGB (never leak raw CMYK texture to SwiftUI/Metal!)
+        let cmykURL = tmpDir.appendingPathComponent("journal_cmyk.psd")
+        try makeSyntheticPSD(width: 96, height: 64, channels: 4, bitDepth: 8, colorMode: 4, dpi: 300.0).write(to: cmykURL)
+        let cmykMeta = try ScientificAssetInspector.inspect(url: cmykURL, allowedRoot: tmpDir)
+        try assertInv(cmykMeta.colorModel == "CMYK" && cmykMeta.isJournalPrintReady, "CMYK PSD metadata mismatch: \(cmykMeta)")
+        guard let cmykCG = try ScientificAssetInspector.loadRasterCGImage(from: cmykURL, allowedRoot: tmpDir) else {
+            throw InvariantFailure(message: "Failed to decode synthetic CMYK PSD")
+        }
+        try assertInv(cmykCG.bitsPerComponent == 8 && cmykCG.colorSpace?.name == CGColorSpace.sRGB,
+                      "CMYK PSD must be normalized to 8-bit sRGB for Metal/SwiftUI rendering")
+
+        // 3. Corrupt PSD must fail closed (nil, zero crash)
+        let corruptURL = tmpDir.appendingPathComponent("corrupt.psd")
+        try Data("NOT_A_PSD_HEADER".utf8).write(to: corruptURL)
+        try assertInv(PSDHeaderInfo.parse(from: Data("NOT_A_PSD_HEADER".utf8)) == nil, "Corrupt header must return nil")
+        let corruptCG = try ScientificAssetInspector.loadRasterCGImage(from: corruptURL, allowedRoot: tmpDir)
+        try assertInv(corruptCG == nil, "Corrupt PSD must fail closed to nil")
+
+        // 4. 200-trial property test for ScientificAssetViewportGeometry.fitScale & clampedZoom
+        var rng = InvariantRNG(seed: 0x2026_1221_10)
+        for trial in 0..<200 {
+            let iw = rng.nextCGFloat(in: 32...9000)
+            let ih = rng.nextCGFloat(in: 32...9000)
+            let vw = rng.nextCGFloat(in: 240...2560)
+            let vh = rng.nextCGFloat(in: 200...1600)
+            let fit = ScientificAssetViewportGeometry.fitScale(imageSize: CGSize(width: iw, height: ih), viewportSize: CGSize(width: vw, height: vh))
+            try assertInv(fit.isFinite && fit >= ScientificAssetViewportGeometry.minZoom && fit <= 1.0,
+                          "fitScale out of [minZoom, 1.0] on trial \(trial): \(fit)")
+            let disp = ScientificAssetViewportGeometry.displaySize(imageSize: CGSize(width: iw, height: ih), scale: fit)
+            try assertInv(disp.width.isFinite && disp.height.isFinite && disp.width >= 32 && disp.height >= 32,
+                          "displaySize invalid on trial \(trial): \(disp)")
+        }
+        try assertInv(ScientificAssetViewportGeometry.clampedZoom(.nan) == 1.0, "NaN zoom must fail closed to 1.0")
+        try assertInv(ScientificAssetViewportGeometry.clampedZoom(-5.0) == 1.0, "Negative zoom must fail closed to 1.0")
+    }
 }

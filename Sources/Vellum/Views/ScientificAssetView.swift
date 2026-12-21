@@ -51,24 +51,86 @@ private struct OfflineSVGWebView: NSViewRepresentable {
     }
 }
 
+private enum AssetCanvasBackdrop: String, CaseIterable {
+    case checkerboard, white, dark
+
+    var iconName: String {
+        switch self {
+        case .checkerboard: return "checkerboard.rectangle"
+        case .white: return "square.fill"
+        case .dark: return "moon.fill"
+        }
+    }
+
+    func next() -> AssetCanvasBackdrop {
+        switch self {
+        case .checkerboard: return .white
+        case .white: return .dark
+        case .dark: return .checkerboard
+        }
+    }
+}
+
+private struct TransparencyCheckerboard: View {
+    let cellSize: CGFloat = 12
+
+    var body: some View {
+        Canvas { ctx, size in
+            let light = Color(white: 0.96)
+            let mid = Color(white: 0.85)
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(light))
+            let cols = Int(ceil(size.width / cellSize))
+            let rows = Int(ceil(size.height / cellSize))
+            var darkSquares = Path()
+            for r in 0..<rows {
+                for c in 0..<cols where (r + c) % 2 == 1 {
+                    darkSquares.addRect(CGRect(x: CGFloat(c) * cellSize, y: CGFloat(r) * cellSize, width: cellSize, height: cellSize))
+                }
+            }
+            ctx.fill(darkSquares, with: .color(mid))
+        }
+    }
+}
+
 /// Multi-format Scientific Asset Viewer for PSD, SVG, TIFF, PNG, JPEG, and WebP.
+/// Supports Fit-to-Window auto-scaling, centered scroll canvas, pinch-to-zoom, double-click Fit/100%,
+/// keyboard zoom (`⌘+`/`⌘-`/`⌘0`/`⌘9`), and transparency checkerboard backdrop.
 public struct ScientificAssetView: View {
     @ObservedObject var state: ReaderState
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
-    @State private var zoom: CGFloat = 1.0
     @State private var showPreflightDetails: Bool = false
     @State private var cachedSVGHTML: String = ""
+    @State private var viewportSize: CGSize = .zero
+    @State private var pinchBaseZoom: CGFloat? = nil
+    @State private var backdrop: AssetCanvasBackdrop = .checkerboard
 
     public init(state: ReaderState) {
         self.state = state
     }
 
+    private func effectiveScale(for imageSize: CGSize) -> CGFloat {
+        if state.assetAutoFit, viewportSize.width > 32, viewportSize.height > 32 {
+            return ScientificAssetViewportGeometry.fitScale(imageSize: imageSize, viewportSize: viewportSize, padding: 48)
+        }
+        return ScientificAssetViewportGeometry.clampedZoom(state.assetZoomScale)
+    }
+
     public var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            canvasContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(colorScheme == .dark ? Color(white: 0.11) : Color(white: 0.94))
+            GeometryReader { geo in
+                canvasContent(viewport: geo.size)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(colorScheme == .dark ? Color(white: 0.11) : Color(white: 0.94))
+                    .onAppear {
+                        viewportSize = geo.size
+                        syncInitialBackdrop()
+                    }
+                    .onChange(of: geo.size) { _, newSize in
+                        viewportSize = newSize
+                        syncAutoFitZoomIfNeeded()
+                    }
+            }
 
             if let meta = state.assetMetadata {
                 preflightPill(meta: meta)
@@ -76,9 +138,31 @@ public struct ScientificAssetView: View {
                     .padding(.bottom, 18)
             }
         }
-        .onAppear { refreshSanitizedSVG() }
+        .onAppear {
+            refreshSanitizedSVG()
+            syncInitialBackdrop()
+            syncAutoFitZoomIfNeeded()
+        }
         .onChange(of: state.svgSourceText) { _, _ in refreshSanitizedSVG() }
+        .onChange(of: state.fileURL) { _, _ in
+            syncInitialBackdrop()
+            syncAutoFitZoomIfNeeded()
+        }
+        .onChange(of: state.assetAutoFit) { _, _ in syncAutoFitZoomIfNeeded() }
         .onChange(of: colorScheme) { _, _ in refreshSanitizedSVG() }
+    }
+
+    private func syncInitialBackdrop() {
+        let hasAlpha = state.assetMetadata?.hasAlpha ?? (state.documentKind == .psd)
+        backdrop = hasAlpha ? .checkerboard : .white
+    }
+
+    private func syncAutoFitZoomIfNeeded() {
+        guard state.assetAutoFit, let img = state.assetImage, viewportSize.width > 32, viewportSize.height > 32 else { return }
+        let fit = ScientificAssetViewportGeometry.fitScale(imageSize: img.size, viewportSize: viewportSize, padding: 48)
+        if abs(state.assetZoomScale - fit) > 0.005 {
+            state.assetZoomScale = fit
+        }
     }
 
     private func refreshSanitizedSVG() {
@@ -90,25 +174,83 @@ public struct ScientificAssetView: View {
     }
 
     @ViewBuilder
-    private var canvasContent: some View {
+    private func canvasContent(viewport: CGSize) -> some View {
         if state.documentKind == .svg, state.svgSourceText != nil {
-            OfflineSVGWebView(html: cachedSVGHTML, zoom: zoom)
+            OfflineSVGWebView(html: cachedSVGHTML, zoom: ScientificAssetViewportGeometry.clampedZoom(state.assetZoomScale))
         } else if let nsImage = state.assetImage {
+            let scale = effectiveScale(for: nsImage.size)
+            let display = ScientificAssetViewportGeometry.displaySize(imageSize: nsImage.size, scale: scale)
+            let pinch = MagnifyGesture()
+                .onChanged { value in
+                    if pinchBaseZoom == nil { pinchBaseZoom = scale }
+                    state.assetAutoFit = false
+                    state.assetZoomScale = ScientificAssetViewportGeometry.clampedZoom((pinchBaseZoom ?? scale) * value.magnification)
+                }
+                .onEnded { _ in
+                    pinchBaseZoom = nil
+                }
+
             ScrollView([.horizontal, .vertical]) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: max(64, nsImage.size.width * zoom), height: max(64, nsImage.size.height * zoom))
-                    .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
-                    .padding(48)
+                ZStack {
+                    Color.clear
+                        .frame(
+                            minWidth: max(viewport.width, display.width + 96),
+                            minHeight: max(viewport.height, display.height + 96)
+                        )
+                    ZStack {
+                        imageBackdrop
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .antialiased(true)
+                            .aspectRatio(contentMode: .fit)
+                    }
+                    .frame(width: display.width, height: display.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if state.assetAutoFit {
+                                state.assetAutoFit = false
+                                state.assetZoomScale = 1.0
+                            } else {
+                                state.assetAutoFit = true
+                                syncAutoFitZoomIfNeeded()
+                            }
+                        }
+                    }
+                }
             }
+            .gesture(pinch)
         } else {
-            VStack(spacing: 10) {
-                Image(systemName: "photo.badge.exclamationmark").font(.system(size: 32)).foregroundStyle(.secondary)
-                Text(settings.t("无法解析该科研素材文件", "Unable to render scientific asset"))
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
+            VStack(spacing: 12) {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.secondary)
+                Text(state.assetLoadError ?? settings.t("无法解析该科研素材文件", "Unable to render scientific asset"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                Button(settings.t("重新加载", "Reload")) {
+                    state.reloadCurrentDocumentPreservingPosition(fromExternalWatcher: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
+            .padding(32)
+        }
+    }
+
+    @ViewBuilder
+    private var imageBackdrop: some View {
+        switch backdrop {
+        case .checkerboard:
+            TransparencyCheckerboard()
+        case .white:
+            Color.white
+        case .dark:
+            Color(white: 0.14)
         }
     }
 
@@ -133,6 +275,10 @@ public struct ScientificAssetView: View {
 
     private func preflightPill(meta: ScientificAssetMetadata) -> some View {
         let ready = meta.isJournalPrintReady
+        let displayedZoom: CGFloat = {
+            if let img = state.assetImage { return effectiveScale(for: img.size) }
+            return ScientificAssetViewportGeometry.clampedZoom(state.assetZoomScale)
+        }()
         return VStack(alignment: .trailing, spacing: 8) {
             if showPreflightDetails {
                 VStack(alignment: .leading, spacing: 6) {
@@ -164,18 +310,34 @@ public struct ScientificAssetView: View {
             }
 
             HStack(spacing: 8) {
-                Button { zoom = max(0.25, zoom / 1.2) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
-                Button { zoom = 1.0 } label: {
-                    Text("\(Int((zoom * 100).rounded()))%").font(.system(size: 11.5, design: .monospaced)).frame(minWidth: 40)
+                Button { state.zoomOut() } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
+                Button { state.zoomActualSize() } label: {
+                    Text("\(Int((displayedZoom * 100).rounded()))%").font(.system(size: 11.5, design: .monospaced)).frame(minWidth: 42)
                 }
                 .buttonStyle(.plain)
-                Button { zoom = min(8.0, zoom * 1.2) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)
-                Divider().frame(height: 14)
+                .help(settings.t("100% 实际像素大小 (⌘0)", "Actual Size 100% (⌘0)"))
+                Button { state.zoomIn() } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)
+                Button {
+                    state.zoomToFit()
+                    syncAutoFitZoomIfNeeded()
+                } label: {
+                    Image(systemName: state.assetAutoFit ? "arrow.down.right.and.arrow.up.left.circle.fill" : "arrow.down.right.and.arrow.up.left")
+                        .foregroundStyle(state.assetAutoFit ? VellumPalette.accentColor : .primary)
+                }
+                .buttonStyle(.plain)
+                .help(settings.t("适应窗口 (⌘9)", "Fit to Window (⌘9)"))
+
                 if state.assetImage != nil {
+                    Divider().frame(height: 14)
+                    Button { backdrop = backdrop.next() } label: { Image(systemName: backdrop.iconName) }
+                        .buttonStyle(.plain)
+                        .help(settings.t("切换画布底纹（棋盘格 / 白色 / 深色）", "Cycle canvas backdrop (Checkerboard / White / Dark)"))
                     Button { state.copyScientificAssetToPasteboard() } label: { Image(systemName: "doc.on.doc") }
                         .buttonStyle(.plain)
                         .help(settings.t("复制图像到剪贴板", "Copy image to clipboard"))
                 }
+
+                Divider().frame(height: 14)
                 Button { withAnimation(.easeInOut(duration: 0.16)) { showPreflightDetails.toggle() } } label: {
                     HStack(spacing: 5) {
                         Circle().fill(ready ? Color.green : Color.orange).frame(width: 7, height: 7)

@@ -168,7 +168,7 @@ struct VellumCommands: Commands {
             }
             Divider()
             cmd("保存标注至文件", "Save Annotations", key: "s", disabled: noDoc) { active?.saveAnnotationsToPDF(silent: false) }
-            cmd("无感刷新（保持位置）", "Hot Reload (Keep Position)", key: "r", disabled: noDoc) {
+            cmd("无感刷新（保持位置）", "Hot Reload (Keep Position)", key: "r", disabled: active?.hasLoadedContent != true) {
                 active?.reloadCurrentDocumentPreservingPosition(fromExternalWatcher: false)
             }
             Divider()

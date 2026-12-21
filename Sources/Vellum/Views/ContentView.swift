@@ -1265,7 +1265,7 @@ private struct ReaderPaneView: View {
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return false }
         Task { @MainActor in
-            let urls = await loadOrderedPDFURLs(from: providers)
+            let urls = await loadOrderedSupportedURLs(from: providers)
             if let first = urls.first {
                 onActivatePane()
                 state.openFile(first)
