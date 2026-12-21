@@ -676,6 +676,7 @@ ditto --noextattr --norsrc "$APP_BUNDLE" "$SIGN_STAGE/${APP_NAME}.app"
 sign_vellum_bundle "$SIGN_STAGE/${APP_NAME}.app" "$SIGN_STAGE/appex.entitlements"
 rm -rf "$APP_BUNDLE"
 ditto --noextattr --norsrc "$SIGN_STAGE/${APP_NAME}.app" "$APP_BUNDLE"
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 rm -rf "$SIGN_STAGE"
 test -x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 

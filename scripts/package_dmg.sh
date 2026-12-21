@@ -121,9 +121,26 @@ if [[ "$SKIP_BUILD" -eq 1 && "$NO_INSTALL" -eq 0 ]]; then
     BACKUP_APP="/Applications/.${APP_NAME}.app.backup.$$"
     rm -rf "$STAGE_APP" "$BACKUP_APP"
     ditto --noextattr --norsrc "$DMG_STAGE/${APP_NAME}.app" "$STAGE_APP"
+    if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+        killall "$APP_NAME" 2>/dev/null || true
+        sleep 0.3
+    fi
+    xattr -cr "$STAGE_APP" 2>/dev/null || true
     if [[ -e "$INSTALL_PATH" ]]; then mv "$INSTALL_PATH" "$BACKUP_APP"; fi
     if mv "$STAGE_APP" "$INSTALL_PATH"; then
         rm -rf "$BACKUP_APP"
+        touch "$INSTALL_PATH"
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -R -f -trusted "$INSTALL_PATH" >/dev/null 2>&1 || true
+        if command -v pluginkit >/dev/null 2>&1; then
+            pluginkit -a "$INSTALL_PATH/Contents/PlugIns/VellumQuickLookPreview.appex" >/dev/null 2>&1 || true
+            pluginkit -a "$INSTALL_PATH/Contents/PlugIns/VellumQuickLookThumbnail.appex" >/dev/null 2>&1 || true
+            pluginkit -e use -i local.vellum.pdfreader.QuickLookPreview >/dev/null 2>&1 || true
+            pluginkit -e use -i local.vellum.pdfreader.QuickLookThumbnail >/dev/null 2>&1 || true
+        fi
+        if command -v qlmanage >/dev/null 2>&1; then
+            qlmanage -r >/dev/null 2>&1 || true
+            qlmanage -r cache >/dev/null 2>&1 || true
+        fi
     else
         [[ -e "$BACKUP_APP" ]] && mv "$BACKUP_APP" "$INSTALL_PATH"
         rm -rf "$STAGE_APP"
