@@ -122,7 +122,7 @@ if [[ "${#ASSETS[@]}" -eq 0 ]]; then
     exit 1
 fi
 
-TITLE="Vellum ${TAG} — MinerU Vector-Snap Kernel, 300 DPI & Multi-Item Grid Hover Peek"
+TITLE="Vellum ${TAG} — Native PSD Quick Look, Compression & Archive Studio, and 300 DPI Hover Peek"
 NOTES_ARGS=()
 if [[ -f "$NOTES_FILE" ]]; then
     NOTES_ARGS=(--notes-file "$NOTES_FILE")

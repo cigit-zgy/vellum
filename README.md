@@ -12,15 +12,15 @@
   <p><strong>English</strong> · <a href="docs/README.zh-CN.md">简体中文</a> · <a href="docs/README.ja.md">日本語</a></p>
 </div>
 
-**Vellum** is a self-contained native macOS (`Swift 6` · `AppKit` · `PDFKit` · `CoreML`, macOS 14+) PDF and figure reader. A single `26 MB` app bundles a `19 MB` INT8 `DocLayout-YOLO` model and MinerU vector-snap kernel with zero external dependencies.
+**Vellum** is a self-contained native macOS (`Swift 6` · `AppKit` · `PDFKit` · `CoreML`, macOS 14+) scientific PDF & figure reader bundling a `19 MB` INT8 `DocLayout-YOLO` model, MinerU vector-snap kernel, Finder Quick Look PSD extensions, and zero-dependency compression engine.
 
 ## Highlights
 
-- **300 DPI Hover Peek**: `0.04 ms` cross-reference preview, `12.5 pt` margins, and multi-figure/table grids (`≤ 3`/row).
+- **300 DPI Hover Peek**: Sub-millisecond cross-reference preview, `12.5 pt` margins, and multi-figure/table grids (`≤ 3`/row).
 - **Live Reload & SyncTeX**: Flicker-free viewport-locked reload, `⌘⇧+Click` reverse SyncTeX, and deep-link forward sync.
-- **Annotations & Slices**: Venn-union highlights with atomic save, plus `⇧⌘B` 300 DPI PNG and vector PDF copy.
-- **Split Diff & Preflight**: Paired split (`⌘\`), pixel diff (`⌥⌘D`), print preflight, and double-blind export (`⇧⌘I`).
-- **Research Index & Grid**: `33 ms` 100-page figure/acronym/citation index (`⌥⌘7`) and Contact Sheet (`⇧⌘T`).
+- **Native PSD & Quick Look**: Pure-Swift PSD composite decoder (signed `layerCount` & `8BIM` DPI) plus bundled Finder Spacebar & thumbnail `.appex` plugins.
+- **Compression & Archive (`⌥⌘C`)**: Tiered PDF slimming, 256-color RGBA PNG8 quantization, lossless LZW-TIFF, SVG minifier, and in-process `.zip` / `.tar.gz` / `.tar.xz` packaging.
+- **Annotations, Diff & Index**: Venn-union highlights, `⇧⌘B` 300 DPI slices, split diff (`⌥⌘D`), double-blind export (`⇧⌘I`), and `2.6 ms` 100-page index (`⌥⌘7`).
 
 ## Install & Build
 

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="../assets/branding/icon.svg" width="88" height="88" alt="Vellum" />
   <h1>Vellum</h1>
-  <p><strong>面向科研与 LaTeX / Typst 写作的 macOS 原生学术 PDF 阅读器</strong></p>
+  <p><strong>面向科研与 LaTeX / Typst 写作的 macOS 原生学术 PDF 与科研图表阅读器</strong></p>
   <p>
     <a href="../../../releases"><img src="../assets/branding/badge-release.svg" alt="v2.16.0" /></a>
     <img src="../assets/branding/badge-platform.svg" alt="macOS 14.0+" />
@@ -12,15 +12,15 @@
   <p><a href="../README.md">English</a> · <strong>简体中文</strong> · <a href="README.ja.md">日本語</a></p>
 </div>
 
-**Vellum** 基于 `Swift 6`、`AppKit`、`PDFKit` 与 `CoreML` 构建（macOS 14+）。单包 `26 MB` 内置 `19 MB` INT8 `DocLayout-YOLO` 与 MinerU 矢量吸附内核，零外部依赖。
+**Vellum** 基于 `Swift 6`、`AppKit`、`PDFKit` 与 `CoreML` 构建（macOS 14+），单包内置 `19 MB` INT8 `DocLayout-YOLO`、MinerU 矢量吸附内核、Finder Quick Look PSD 双扩展与零外部依赖压缩归档引擎。
 
 ## 核心特性
 
-- **300 DPI 悬停预览**：引用 `0.04 ms` 瞬时响应，`12.5 pt` 留白，多图表并列（每行 ≤3 张）。
-- **热重载与 SyncTeX**：重编译零闪烁保位，支持 `⌘⇧+单击` 反向跳转与正向同步定位。
-- **韦恩标注与切片**：重叠高亮自动合并并原子保存，`⇧⌘B` 复制 300 DPI PNG 或矢量 PDF。
-- **分屏差分与预检**：配对分屏（`⌘\`）、像素对比（`⌥⌘D`）、图版预检与双盲匿名导出（`⇧⌘I`）。
-- **科研索引与缩图墙**：百页 `33 ms` 提取图表/缩略语/引文反查（`⌥⌘7`），Contact Sheet 编排（`⇧⌘T`）。
+- **300 DPI 悬停预览**：交叉引用亚毫秒瞬时弹出，`12.5 pt` 留白，多图表并列（每行 ≤3 张）。
+- **热重载与 SyncTeX**：重编译零闪烁保位，支持 `⌘⇧+单击` 反向跳转与深链正向同步。
+- **原生 PSD 与空格预览**：纯 Swift 复合解码器（有符号 `layerCount` 与 `8BIM` DPI），内置 Finder 空格预览与缩略图双扩展。
+- **压缩与归档打包（`⌥⌘C`）**：PDF 四档瘦身、256 色 RGBA PNG8 量化、无损 LZW-TIFF、SVG 精简，以及进程内 `.zip` / `.tar.gz` / `.tar.xz` 打包。
+- **标注、差分与索引**：韦恩融合高亮、`⇧⌘B` 300 DPI 切片、分屏视觉对比（`⌥⌘D`）、双盲去指纹导出（`⇧⌘I`）与百页 `2.6 ms` 科研索引（`⌥⌘7`）。
 
 ## 安装与构建
 

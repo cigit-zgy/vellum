@@ -173,3 +173,20 @@
 
 - **标准七目录对齐**：引入 `AGENTS.md`（`<!-- skill-zgy-layout: v1 -->`），登记 `Package.swift`、`Sources`、`LICENSE`、`.build`、`.swiftpm` 五项根目录授权例外；`Tests/` 统一为小写 `tests/`，`DEV_DIARY.md` 归入 `docs/DEV_DIARY.md`，`docs/assets/*.svg` 归入 `assets/branding/`，构建输出统一收拢至 `tmp/build/`，补齐 `00_archive/` 与 `references/`。
 - **过程资产无损入库**：将历史 `assets/local-site/worklog/*`（5 张日卡）与 `assets/logs/2612/*`（15 份运行日志）全量迁入 `docs/worklog/` 与 `docs/logs/2612/` 并补齐 `261219`、`261220` 记录，永久纳入版本库追踪。
+
+## 2026-12-20 — Wave 1–3：全仓三轮架构瘦身、直立几何内核与数量级加速（`33 / 33` 形式化验证）
+
+- **全仓结构性瘦身（`-27.76%`）**：跨三轮独立工作树重构将全仓 `Sources/` 从 `21,860` 行净减 `6,068` 行至 `15,792` 行（零分号压行、`0` 编译警告），完整确立 `VellumCore` 单一真相源内核。
+- **核心性能与正确性跃迁**：
+  - Wave 1：确立 `UprightPageSpace` 双射坐标系与 `DocLayoutCoreMLEngine` 并发单飞锁、`vImage` 灰度加速与 $O(1)$ 锚点路由（跨页定位 `9.2×` 提速）。
+  - Wave 2：零回溯 UTF-16 `ResearchDocumentIndexer`（百页 `2.64 ms`，`14.5×` 提速）、$O(1)$ 单页跳转（`993×`–`1026×` 提速）、失败闭合原子落盘沙箱与显式阅读器状态流转机。
+  - Wave 3：预索引 `OutlineSyncIndex`（`32.5×`）、不可变二分 `PageDragLayoutIndex`（`196.7×`）、零分配 UTF-8 `PreparedCommandPaletteCatalog`（`21.5×`）、直立几何投稿预检/视觉差分与双盲导出原地等长 `/Producer` 指纹抹除。
+
+## 2026-12-21 — Phase 10–11：原生 PSD 复合解码、Finder Quick Look 双扩展与零外部依赖压缩归档引擎（`35 / 35`）
+
+- **纯 Swift 原生 PSD 复合解码器（`PSDCompositeDecoder`）**：严格遵循 Adobe PSD 规范解析有符号 `int16 layerCount`（`layerCount >= 0` 时第 4 通道及后续通道按保存选区蒙版处理，根治 macOS `ImageIO` 误作预乘 Alpha 导致人像主体镂空的系统级缺陷；`layerCount < 0` 按真实透明通道合成），补齐 `8BIM 0x03ED` 印刷级 DPI 提取、sRGB 归一化、Fit-to-Window 视口几何与侧边栏资产缩略图卡片。
+- **Finder 原生 Quick Look 预览与缩略图双扩展**：内嵌沙盒化 `VellumQuickLookPreview.appex` 与 `VellumQuickLookThumbnail.appex` 至 `Contents/PlugIns/` 并实施分层独立签名（避免 `--deep` 覆盖 `.appex` 沙盒 entitlements），将 `com.adobe.photoshop-image` 声明于 `public.composite-content` + `public.data` 下，彻底打通 Finder 空格预览与图标缩略图。
+- **零外部依赖科研压缩与多格式归档引擎（`VellumCompressionEngine` + `CompressionSheetView`，`⌥⌘C`）**：
+  - **PDF 四档瘦身**：无损结构重组、`300 DPI` 投稿级、`150 DPI` 审稿级、`96 DPI` 轻量级（原生 `QuartzFilter` + 单调不膨胀守卫 + 可选元数据擦除）。
+  - **PSD / 光栅插图压缩**：纯 Swift 确定性 256 色 RGBA Median-Cut **PNG8** 量化器（保留 `PLTE`/`tRNS` 半透明表、`pHYs` DPI 块与自适应扫描线滤波，多通道 PSD 实测缩减 `98.8%`）、无损 **LZW-TIFF**、32-bit PNG、硬件 **HEIC/JPEG** 与单页物理 DPI 论文插图 PDF。
+  - **SVG 矢量无损精简与进程内归档打包**：几何属性坐标精简且严格保护 `<text>` 原文；基于系统 `libcompression` 进程内生成 PKZIP 2.0（`.zip`）与 POSIX `ustar`（`.tar.gz` / `.tar.xz`），内置 Zip-Slip 路径消毒，外部 `/usr/bin/unzip -t` 与 `/usr/bin/tar` 交叉校验及 **`35 / 35`** 形式化测试全部通过。
