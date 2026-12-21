@@ -1457,5 +1457,27 @@ extension VellumTestRunner {
         }
         try assertInv(ScientificAssetViewportGeometry.clampedZoom(.nan) == 1.0, "NaN zoom must fail closed to 1.0")
         try assertInv(ScientificAssetViewportGeometry.clampedZoom(-5.0) == 1.0, "Negative zoom must fail closed to 1.0")
+
+        // 6. Quick Look Preview & Finder Thumbnail renderer invariants (valid PNG header, opaque mask preservation & aspectFit bounds)
+        guard let qlPreview = PSDQuickLookRenderer.renderPreviewPNG(for: maskPSDURL, allowedRoot: tmpDir) else {
+            throw InvariantFailure(message: "PSDQuickLookRenderer.renderPreviewPNG returned nil on selection-mask PSD")
+        }
+        let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        try assertInv(qlPreview.pngData.prefix(8) == pngMagic, "Quick Look preview output must be valid PNG")
+        try assertInv(qlPreview.pixelSize == CGSize(width: 64, height: 64), "Quick Look preview size mismatch: \(qlPreview.pixelSize)")
+        try assertInv(qlPreview.title.contains("64×64") && qlPreview.title.contains("RGB"), "Quick Look title missing metadata: \(qlPreview.title)")
+
+        guard let qlThumb = PSDQuickLookRenderer.renderThumbnailCGImage(
+            for: maskPSDURL,
+            allowedRoot: tmpDir,
+            maximumSize: CGSize(width: 128, height: 96),
+            scale: 2.0
+        ) else {
+            throw InvariantFailure(message: "PSDQuickLookRenderer.renderThumbnailCGImage returned nil")
+        }
+        try assertInv(qlThumb.hasAlpha == false && qlThumb.contextSize.width <= 128 && qlThumb.contextSize.height <= 96,
+                      "Quick Look thumbnail bounds/alpha mismatch: \(qlThumb)")
+        let thumbCenter = readCenterRGBA(qlThumb.image)
+        try assertInv(thumbCenter.r >= 200 && thumbCenter.a == 255, "Quick Look thumbnail lost opaque subject: \(thumbCenter)")
     }
 }

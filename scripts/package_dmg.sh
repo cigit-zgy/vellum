@@ -91,8 +91,27 @@ cleanup() {
 trap cleanup EXIT
 
 ditto --noextattr --norsrc "$APP_BUNDLE" "$DMG_STAGE/${APP_NAME}.app"
+find "$DMG_STAGE/${APP_NAME}.app" -name "._*" -delete
 xattr -cr "$DMG_STAGE/${APP_NAME}.app"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$DMG_STAGE/${APP_NAME}.app"
+cat > "$DMG_STAGE/appex.entitlements" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.files.user-selected.read-only</key>
+    <true/>
+</dict>
+</plist>
+ENT
+for appex in "$DMG_STAGE/${APP_NAME}.app"/Contents/PlugIns/*.appex; do
+    if [[ -d "$appex" ]]; then
+        codesign --force --entitlements "$DMG_STAGE/appex.entitlements" --sign "$SIGN_IDENTITY" "$appex"
+    fi
+done
+rm -f "$DMG_STAGE/appex.entitlements"
+codesign --force --sign "$SIGN_IDENTITY" "$DMG_STAGE/${APP_NAME}.app"
 codesign --verify --deep --strict "$DMG_STAGE/${APP_NAME}.app"
 
 # If --skip-build was used and --no-install was not set, also sync /Applications/Vellum.app atomically

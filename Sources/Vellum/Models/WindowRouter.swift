@@ -8,6 +8,7 @@ enum VellumSupportedContentTypes {
         let candidates: [UTType?] = [
             UTType("com.adobe.photoshop-image"),
             UTType(filenameExtension: "psd"),
+            UTType(tag: "psd", tagClass: .filenameExtension, conformingTo: .compositeContent),
             UTType(tag: "psd", tagClass: .filenameExtension, conformingTo: .image),
             UTType(tag: "psd", tagClass: .filenameExtension, conformingTo: .data),
         ]

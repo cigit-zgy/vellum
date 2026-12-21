@@ -220,8 +220,90 @@ struct SidebarView: View {
             .coordinateSpace(name: dragCoordSpace)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { dragSession.viewportSize = $0 }
             .onDisappear { dragSession.cancel() }
+        } else if state.assetImage != nil || state.svgSourceText != nil {
+            assetSidebarThumbnailCard
         } else {
             emptyHint(settings.t("打开文档后显示页面缩略图", "Open a PDF to browse thumbnails"))
+        }
+    }
+
+    private var assetSidebarThumbnailCard: some View {
+        let ratio: CGFloat = {
+            if let img = state.assetImage, img.size.height > 0 { return img.size.width / img.size.height }
+            if let w = state.assetMetadata?.pixelWidth, let h = state.assetMetadata?.pixelHeight, h > 0 {
+                return CGFloat(w) / CGFloat(h)
+            }
+            return 0.75
+        }()
+        let clampedRatio = min(2.2, max(0.35, ratio))
+        let thumbW = min(ReaderSidebarMetrics.thumbnailWidth, 186 * clampedRatio)
+        let thumbH = max(56, min(200, thumbW / clampedRatio))
+        let cardFill = controlActiveState == .key ? VellumPalette.emphasizedSelection : VellumPalette.selectionFill(colorScheme)
+
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 10) {
+                Button {
+                    state.zoomToFit()
+                } label: {
+                    VStack(spacing: 6) {
+                        ZStack {
+                            Color.white
+                            if let img = state.assetImage {
+                                Image(nsImage: img)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .scaledToFit()
+                            } else {
+                                Image(systemName: "square.on.circle")
+                                    .font(.system(size: 28, weight: .light))
+                                    .foregroundStyle(VellumPalette.accentColor)
+                            }
+                        }
+                        .frame(width: thumbW, height: thumbH)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(Color.white, lineWidth: 2)
+                        }
+                        .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
+
+                        Text("1")
+                            .font(.system(size: NSFont.systemFontSize(for: .small), weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(controlActiveState == .key ? .white : .primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 1.5)
+                    }
+                    .padding(.vertical, 11)
+                    .padding(.horizontal, ReaderSidebarMetrics.horizontalPadding)
+                    .frame(maxWidth: .infinity)
+                    .background(cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if let meta = state.assetMetadata {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(meta.kind.rawValue.uppercased())
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(VellumPalette.accentColor)
+                        if let w = meta.pixelWidth, let h = meta.pixelHeight {
+                            Text("\(w) × \(h) px")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        if let dx = meta.dpiX, dx > 0 {
+                            Text("\(Int(dx.rounded())) DPI\(meta.colorModel.map { " · \($0)" } ?? "")")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                }
+            }
+            .padding(.top, topContentInset + 8)
+            .padding(.horizontal, 6)
+            .padding(.bottom, 12)
         }
     }
 

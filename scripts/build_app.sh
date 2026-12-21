@@ -252,7 +252,6 @@ if ! iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns" 2>/dev/null || [[ !
     python3 - "$ICONSET" "$ICON_TMP/AppIcon.icns" <<'PY'
 import os, struct, sys
 iconset, out_path = sys.argv[1], sys.argv[2]
-# Standard macOS PNG-backed icns OSType chunk mapping (16px..1024px)
 slots = [
     (b"icp4", "icon_16x16.png"),
     (b"icp5", "icon_32x32.png"),
@@ -285,11 +284,201 @@ if [[ ! -s "$ICON_TMP/AppIcon.icns" ]]; then
     exit 1
 fi
 
-echo "==> [3/4] Assembling ${APP_NAME}.app bundle..."
+echo "==> [3/4] Assembling ${APP_NAME}.app bundle & Quick Look PlugIns..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj" "$APP_BUNDLE/Contents/Resources/en.lproj"
+mkdir -p \
+    "$APP_BUNDLE/Contents/MacOS" \
+    "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookPreview.appex/Contents/MacOS" \
+    "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookThumbnail.appex/Contents/MacOS" \
+    "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj" \
+    "$APP_BUNDLE/Contents/Resources/en.lproj"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 chmod +x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+
+echo "    Compiling native Finder Quick Look Preview & Thumbnail extensions (.appex)..."
+QL_SHARED_SOURCES=(
+    "$ROOT_DIR/Sources/VellumCore/VellumFileSafety.swift"
+    "$ROOT_DIR/Sources/VellumCore/ScientificAssetInspector.swift"
+    "$ROOT_DIR/Sources/VellumCore/PSDQuickLookRenderer.swift"
+)
+
+APPEX_TARGET="$(uname -m)-apple-macos14.0"
+
+swiftc -swift-version 6 -O -target "$APPEX_TARGET" -parse-as-library -application-extension \
+    "${QL_SHARED_SOURCES[@]}" \
+    "$ROOT_DIR/Sources/VellumQuickLookPreview/VellumPSDPreviewProvider.swift" \
+    -framework Foundation -framework CoreGraphics -framework ImageIO -framework PDFKit \
+    -framework QuickLookUI -framework UniformTypeIdentifiers \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookPreview.appex/Contents/MacOS/VellumQuickLookPreview"
+
+swiftc -swift-version 6 -O -target "$APPEX_TARGET" -parse-as-library -application-extension \
+    "${QL_SHARED_SOURCES[@]}" \
+    "$ROOT_DIR/Sources/VellumQuickLookThumbnail/VellumPSDThumbnailProvider.swift" \
+    -framework Foundation -framework CoreGraphics -framework ImageIO -framework PDFKit \
+    -framework QuickLookThumbnailing -framework UniformTypeIdentifiers \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookThumbnail.appex/Contents/MacOS/VellumQuickLookThumbnail"
+
+chmod +x \
+    "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookPreview.appex/Contents/MacOS/VellumQuickLookPreview" \
+    "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookThumbnail.appex/Contents/MacOS/VellumQuickLookThumbnail"
+
+cat > "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookPreview.appex/Contents/Info.plist" <<'QL_PREV_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Vellum PSD Quick Look Preview</string>
+    <key>CFBundleExecutable</key>
+    <string>VellumQuickLookPreview</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.vellum.pdfreader.QuickLookPreview</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>VellumQuickLookPreview</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.16.0</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>CFBundleVersion</key>
+    <string>28</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.adobe.photoshop-image</string>
+            <key>UTTypeDescription</key>
+            <string>Adobe Photoshop Document</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.composite-content</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>psd</string>
+                    <string>PSD</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>image/vnd.adobe.photoshop</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
+    <key>NSExtension</key>
+    <dict>
+        <key>com.apple.showsInExtensionsManager</key>
+        <true/>
+        <key>NSExtensionAttributes</key>
+        <dict>
+            <key>QLIsDataBasedPreview</key>
+            <true/>
+            <key>QLSupportedContentTypes</key>
+            <array>
+                <string>com.adobe.photoshop-image</string>
+            </array>
+            <key>QLSupportsSearchableItems</key>
+            <false/>
+        </dict>
+        <key>NSExtensionPointIdentifier</key>
+        <string>com.apple.quicklook.preview</string>
+        <key>NSExtensionPrincipalClass</key>
+        <string>VellumPSDPreviewProvider</string>
+    </dict>
+</dict>
+</plist>
+QL_PREV_PLIST
+
+cat > "$APP_BUNDLE/Contents/PlugIns/VellumQuickLookThumbnail.appex/Contents/Info.plist" <<'QL_THUMB_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Vellum PSD Quick Look Thumbnail</string>
+    <key>CFBundleExecutable</key>
+    <string>VellumQuickLookThumbnail</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.vellum.pdfreader.QuickLookThumbnail</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>VellumQuickLookThumbnail</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.16.0</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>CFBundleVersion</key>
+    <string>28</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.adobe.photoshop-image</string>
+            <key>UTTypeDescription</key>
+            <string>Adobe Photoshop Document</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.composite-content</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>psd</string>
+                    <string>PSD</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>image/vnd.adobe.photoshop</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
+    <key>NSExtension</key>
+    <dict>
+        <key>com.apple.showsInExtensionsManager</key>
+        <true/>
+        <key>NSExtensionAttributes</key>
+        <dict>
+            <key>QLSupportedContentTypes</key>
+            <array>
+                <string>com.adobe.photoshop-image</string>
+            </array>
+            <key>QLThumbnailMinimumDimension</key>
+            <integer>0</integer>
+        </dict>
+        <key>NSExtensionPointIdentifier</key>
+        <string>com.apple.quicklook.thumbnail</string>
+        <key>NSExtensionPrincipalClass</key>
+        <string>VellumPSDThumbnailProvider</string>
+    </dict>
+</dict>
+</plist>
+QL_THUMB_PLIST
 
 cat > "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STR'
 "CFBundleDisplayName" = "Vellum";
@@ -345,7 +534,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key>
     <string>2.16.0</string>
     <key>CFBundleVersion</key>
-    <string>27</string>
+    <string>28</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -372,7 +561,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
             <string>Adobe Photoshop Document</string>
             <key>UTTypeConformsTo</key>
             <array>
-                <string>public.image</string>
+                <string>public.composite-content</string>
                 <string>public.data</string>
             </array>
             <key>UTTypeTagSpecification</key>
@@ -380,6 +569,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
                 <key>public.filename-extension</key>
                 <array>
                     <string>psd</string>
+                    <string>PSD</string>
                 </array>
                 <key>public.mime-type</key>
                 <array>
@@ -450,18 +640,40 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# The bundle is signed once, in the staging copy below. This project lives in an iCloud-synced
-# folder, where FileProvider attaches Finder attributes to a new .app within about a second and
-# codesign rejects them ("resource fork, Finder information, or similar detritus not allowed").
+# Sign nested Quick Look .appex bundles individually with App Sandbox entitlements FIRST,
+# then sign the outer Vellum.app WITHOUT --deep so inner .appex entitlements remain intact.
+sign_vellum_bundle() {
+    local target_app="$1"
+    local ent_file="$2"
+    find "$target_app" -name "._*" -delete
+    xattr -cr "$target_app"
+    for appex in "$target_app"/Contents/PlugIns/*.appex; do
+        if [[ -d "$appex" ]]; then
+            codesign --force --entitlements "$ent_file" --sign "$SIGN_IDENTITY" "$appex"
+        fi
+    done
+    codesign --force --sign "$SIGN_IDENTITY" "$target_app"
+    codesign --verify --deep --strict "$target_app"
+}
 
 SIGN_STAGE="/tmp/${APP_NAME}_sign_stage.$$"
 rm -rf "$SIGN_STAGE"
 mkdir -p "$SIGN_STAGE"
+cat > "$SIGN_STAGE/appex.entitlements" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.files.user-selected.read-only</key>
+    <true/>
+</dict>
+</plist>
+ENT
+
 ditto --noextattr --norsrc "$APP_BUNDLE" "$SIGN_STAGE/${APP_NAME}.app"
-find "$SIGN_STAGE/${APP_NAME}.app" -name "._*" -delete
-xattr -cr "$SIGN_STAGE/${APP_NAME}.app"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$SIGN_STAGE/${APP_NAME}.app"
-codesign --verify --deep --strict "$SIGN_STAGE/${APP_NAME}.app"
+sign_vellum_bundle "$SIGN_STAGE/${APP_NAME}.app" "$SIGN_STAGE/appex.entitlements"
 rm -rf "$APP_BUNDLE"
 ditto --noextattr --norsrc "$SIGN_STAGE/${APP_NAME}.app" "$APP_BUNDLE"
 rm -rf "$SIGN_STAGE"
@@ -475,18 +687,39 @@ fi
 echo "==> [4/4] Staging & atomically installing to $INSTALL_PATH..."
 STAGE_PATH="/Applications/.${APP_NAME}.app.staging.$$"
 BACKUP_PATH="/Applications/.${APP_NAME}.app.backup.$$"
-rm -rf "$STAGE_PATH" "$BACKUP_PATH"
+ENT_STAGE="/tmp/${APP_NAME}_appex_ent.$$"
+rm -rf "$STAGE_PATH" "$BACKUP_PATH" "$ENT_STAGE"
 
 cleanup_staging() {
-    rm -rf "$STAGE_PATH" "$ICON_TMP"
+    rm -rf "$STAGE_PATH" "$ICON_TMP" "$ENT_STAGE"
 }
 trap cleanup_staging EXIT
 
+cat > "$ENT_STAGE" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.files.user-selected.read-only</key>
+    <true/>
+</dict>
+</plist>
+ENT
+
 ditto --noextattr --norsrc "$APP_BUNDLE" "$STAGE_PATH"
-xattr -cr "$STAGE_PATH"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_PATH"
-codesign --verify --deep --strict "$STAGE_PATH"
+sign_vellum_bundle "$STAGE_PATH" "$ENT_STAGE"
 test -x "$STAGE_PATH/Contents/MacOS/${APP_NAME}"
+
+if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+    echo "    Stopping running ${APP_NAME} instance so updated binary takes effect..."
+    killall "$APP_NAME" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+        pgrep -x "$APP_NAME" >/dev/null 2>&1 || break
+        sleep 0.2
+    done
+fi
 
 if [[ -e "$INSTALL_PATH" ]]; then
     mv "$INSTALL_PATH" "$BACKUP_PATH"
@@ -495,7 +728,17 @@ fi
 if mv "$STAGE_PATH" "$INSTALL_PATH"; then
     rm -rf "$BACKUP_PATH"
     touch "$INSTALL_PATH"
-    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_PATH" >/dev/null 2>&1 || true
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -R -f -trusted "$INSTALL_PATH" >/dev/null 2>&1 || true
+    if command -v pluginkit >/dev/null 2>&1; then
+        pluginkit -a "$INSTALL_PATH/Contents/PlugIns/VellumQuickLookPreview.appex" >/dev/null 2>&1 || true
+        pluginkit -a "$INSTALL_PATH/Contents/PlugIns/VellumQuickLookThumbnail.appex" >/dev/null 2>&1 || true
+        pluginkit -e use -i local.vellum.pdfreader.QuickLookPreview >/dev/null 2>&1 || true
+        pluginkit -e use -i local.vellum.pdfreader.QuickLookThumbnail >/dev/null 2>&1 || true
+    fi
+    if command -v qlmanage >/dev/null 2>&1; then
+        qlmanage -r >/dev/null 2>&1 || true
+        qlmanage -r cache >/dev/null 2>&1 || true
+    fi
 else
     echo "Install swap failed; restoring previous $INSTALL_PATH" >&2
     if [[ -e "$BACKUP_PATH" ]]; then
@@ -504,4 +747,4 @@ else
     exit 1
 fi
 
-echo "Done! Atomically installed at $INSTALL_PATH"
+echo "Done! Atomically installed at $INSTALL_PATH (with Finder Quick Look Preview & Thumbnail extensions)"
