@@ -208,7 +208,6 @@ struct VellumCommands: Commands {
                 withAnimation(.easeInOut(duration: 0.18)) { workspace?.setSidebarMode(visible: false) }
             }
             ForEach(0..<4, id: \.self) { idx in sidebarTabButton(Self.sidebarTabShortcuts[idx]) }
-            cmd("缩图清单", "Contact Sheet", key: "6", mods: [.command, .option], disabled: noDoc) { workspace?.toggleContactSheet() }
             sidebarTabButton(Self.sidebarTabShortcuts[4])
 
             Divider()
@@ -289,7 +288,7 @@ struct VellumCommands: Commands {
 
         CommandMenu(settings.t("页面", "Pages")) {
             let noRotateTarget = noDoc || ((active?.showPageThumbnails ?? false) && (active?.selectedPageIndices.isEmpty ?? true))
-            cmd("缩图清单", "Contact Sheet", disabled: noDoc) { workspace?.toggleContactSheet() }
+            cmd("缩图清单", "Contact Sheet", key: "6", mods: [.command, .option], disabled: noDoc) { workspace?.toggleContactSheet() }
             Divider()
             cmd("插入空白页", "Insert Blank Page", disabled: noDoc) { active?.insertBlankPage() }
             cmd("追加文件…", "Append File…", disabled: noDoc) { active?.promptAppendPDFFile() }
