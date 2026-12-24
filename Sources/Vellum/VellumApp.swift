@@ -109,6 +109,7 @@ private struct ReaderWindowBody: View {
         .ignoresSafeArea(.container, edges: .top)
         .background(PureFullScreenBridge(tabs: tabs, workspace: workspace, windowRequestID: requestID))
         .focusedSceneObject(workspace)
+        .focusedSceneObject(tabs)
     }
 }
 
@@ -137,6 +138,7 @@ struct VellumApp: App {
 
 struct VellumCommands: Commands {
     @FocusedObject private var focusedWorkspace: WorkspaceController?
+    @FocusedObject private var focusedTabs: ReaderWindowTabs?
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var clipboard = PDFPageClipboard.shared
 
@@ -264,6 +266,12 @@ struct VellumCommands: Commands {
             }
             cmd("查找下一个", "Find Next", key: "g") { active?.nextSearchHit() }
             cmd("查找上一个", "Find Previous", key: "g", mods: [.command, .shift]) { active?.previousSearchHit() }
+        }
+
+        CommandGroup(after: .windowArrangement) {
+            cmd("移到新窗口", "Move to New Window", disabled: (focusedTabs?.tabs.count ?? 0) < 2) {
+                if let tab = focusedTabs?.active { WindowRouter.shared.detachTab(tab) }
+            }
         }
 
         CommandMenu(settings.t("标注", "Annotations")) {

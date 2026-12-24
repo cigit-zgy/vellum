@@ -309,9 +309,11 @@ struct ReaderTopBar: View {
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject var splitDrag: TabSplitDragController
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var tabFrames: [Int: CGRect] = [:]
     @State private var tabStripFrameInWindow: CGRect = .zero
+    @State private var isOpenButtonHovered = false
     @State private var drag = TabBarDragState()
     @State private var settlingTabID: UUID?
     @State private var settlingOffsetX: CGFloat = 0
@@ -383,9 +385,58 @@ struct ReaderTopBar: View {
                 }
                 .layoutPriority(1)
             }
+            if workspace.isSplitViewActive {
+                splitViewMenu
+            }
+            openFileButton
             WindowDragHandle().frame(width: 18)
         }
         .frame(height: Self.height)
+    }
+
+    private var openFileButton: some View {
+        let title = settings.t("打开文件…", "Open File…")
+        return Button {
+            WindowRouter.shared.promptOpenFiles(from: workspace)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isOpenButtonHovered ? Color.primary : Color.secondary)
+                .frame(width: 30, height: 25)
+                .background {
+                    if isOpenButtonHovered {
+                        RoundedRectangle(cornerRadius: 8).fill(VellumPalette.selectionFill(colorScheme))
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .onHover { isOpenButtonHovered = $0 }
+        .accessibilityLabel(title)
+        .help("\(title) (⌘O)")
+    }
+
+    private var splitViewMenu: some View {
+        let title = settings.t("分屏视图选项", "Split View Options")
+        return Menu {
+            Button(settings.t("交换左右视图", "Swap Left & Right")) { workspace.swapSplitPanes() }
+            if workspace.hasDistinctComparison {
+                Button(settings.t("拆分为两个标签页", "Separate into Two Tabs")) {
+                    tabs.separateSplitViewIntoTabs(workspace)
+                }
+            }
+            Divider()
+            Button(settings.t("关闭分屏", "Close Split View")) { workspace.closeSplitView() }
+        } label: {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.system(size: 13, weight: .medium))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(width: 30, height: 25)
+        .accessibilityLabel(title)
+        .help(title)
     }
 
     private func tabCell(idx: Int, tab: WorkspaceController, liveOffset: CGFloat) -> some View {
@@ -791,14 +842,14 @@ private struct ReaderTabButton: View {
     private func tabMenu(_ pane: WorkspacePane, state: ReaderState) -> some View {
         Button(settings.t("在访达中显示", "Show File in Finder")) { tab.showFileInFinder(state.fileURL) }
             .disabled(state.fileURL == nil)
-        Button(settings.t("打开文件…", "Open File…")) { WindowRouter.shared.promptOpenFiles(from: tab) }
-        Button(settings.t("压缩与归档打包…", "Compress & Package Archive…")) {
-            focusSegment(pane)
-            tab.showCompressionSheet = true
-        }
         Button(settings.t("导出…", "Export…")) {
             focusSegment(pane)
             state.exportDocument()
+        }
+        .disabled(state.document == nil)
+        Button(settings.t("缩图清单", "Contact Sheet")) {
+            focusSegment(pane)
+            tab.toggleContactSheet()
         }
         .disabled(state.document == nil)
         Button(settings.t("在分屏视图中对比 PDF", "Compare PDF in Split View")) {
@@ -810,21 +861,7 @@ private struct ReaderTabButton: View {
             tabs.select(tab)
             tab.promptOpenFileInSplitView()
         }
-        if tab.isSplitViewActive {
-            Button(settings.t("交换左右视图", "Swap Left & Right")) { tab.swapSplitPanes() }
-            if hasPair {
-                Button(settings.t("拆分为两个标签页", "Separate into Two Tabs")) { tabs.separateSplitViewIntoTabs(tab) }
-            }
-            Button(settings.t("关闭分屏", "Close Split View")) { tab.closeSplitView() }
-        }
-        if tabs.tabs.count > 1 {
-            Button(settings.t("移到新窗口", "Move to New Window")) { WindowRouter.shared.detachTab(tab) }
-        }
-        Button(settings.t("缩图清单", "Contact Sheet")) {
-            focusSegment(pane)
-            tab.toggleContactSheet()
-        }
-        .disabled(state.document == nil)
+        Divider()
         Button(settings.t("关闭标签页", "Close Tab")) { WindowRouter.shared.closeTab(tab, pane: pane) }
     }
 }
