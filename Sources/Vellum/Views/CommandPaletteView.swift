@@ -4,7 +4,9 @@ import VellumCore
 private struct CatalogCacheKey: Equatable {
     let isEnglish: Bool
     let isSplitActive: Bool
+    let canShowVisualDiff: Bool
     let isVisualDiffEnabled: Bool
+    let hasPrimaryContent: Bool
     let appearance: ReadingAppearance
     let hasDocument: Bool
     let pageMutationToken: Int
@@ -34,7 +36,9 @@ public struct CommandPaletteView: View {
         CatalogCacheKey(
             isEnglish: settings.isEnglish,
             isSplitActive: workspace.isSplitViewActive,
+            canShowVisualDiff: workspace.canShowVisualDiff,
             isVisualDiffEnabled: workspace.isVisualDiffEnabled,
+            hasPrimaryContent: workspace.primaryState.hasLoadedContent,
             appearance: active.appearance,
             hasDocument: active.document != nil,
             pageMutationToken: active.pageMutationToken,
@@ -44,19 +48,33 @@ public struct CommandPaletteView: View {
 
     private func buildCatalog() -> PreparedCommandPaletteCatalog {
         let en = settings.isEnglish
-        var items: [CommandPaletteItem] = [
-            CommandPaletteItem(
-                id: "cmd:split-same",
-                title: workspace.isSplitViewActive ? (en ? "Close Split View" : "关闭分屏对照") : (en ? "Same-Document Split View" : "同文档分屏对照（固定图表/公式）"),
-                subtitle: en ? "Split current PDF side-by-side" : "左右独立浏览同一篇论文",
+        var items: [CommandPaletteItem] = []
+        if workspace.isSplitViewActive || active.document != nil {
+            items.append(CommandPaletteItem(
+                id: "cmd:toggle-split",
+                title: workspace.isSplitViewActive ? settings.t("退出分屏", "Exit Split View") : settings.t("并排打开同一份 PDF", "Open Same PDF Side by Side"),
+                subtitle: workspace.isSplitViewActive
+                    ? settings.t("返回标签页并保留阅读位置", "Return to tabs and keep reading positions")
+                    : settings.t("从当前页开始独立浏览", "Read independently from the current page"),
                 keywords: ["split", "same", "compare", "分屏", "对照"], shortcut: "⌘\\", iconName: "rectangle.split.2x1", category: .view
-            ),
-            CommandPaletteItem(
+            ))
+        }
+        if !workspace.isSplitViewActive && workspace.primaryState.hasLoadedContent {
+            items.append(CommandPaletteItem(
+                id: "cmd:open-file-on-right", title: settings.t("在右侧打开文件…", "Open File on Right…"),
+                subtitle: settings.t("选择要并排浏览的文件", "Choose a file to view alongside this one"),
+                keywords: ["open", "split", "right", "打开", "分屏", "右侧"], iconName: "rectangle.split.2x1", category: .view
+            ))
+        }
+        if workspace.canShowVisualDiff {
+            items.append(CommandPaletteItem(
                 id: "cmd:visual-diff",
-                title: workspace.isVisualDiffEnabled ? (en ? "Disable Split Visual Diff" : "关闭分屏视觉 Diff 对比") : (en ? "Enable Split Visual Diff (Linked Scroll)" : "开启分屏视觉 Diff 对比（联动滚动）"),
-                subtitle: en ? "Highlight pixel differences between Left and Right PDFs" : "高亮标出左右修订稿的像素差异",
+                title: workspace.isVisualDiffEnabled ? settings.t("关闭像素差异", "Hide Visual Diff") : settings.t("显示像素差异", "Show Visual Diff"),
+                subtitle: settings.t("切换左右 PDF 的像素差异高亮", "Toggle the pixel-difference overlay for the two PDFs"),
                 keywords: ["diff", "compare", "revision", "visual", "对比", "差异"], shortcut: "⌥⌘D", iconName: "square.on.square.intersection.dashed", category: .research
-            ),
+            ))
+        }
+        items += [
             CommandPaletteItem(
                 id: "cmd:research-index",
                 title: en ? "Research Index (Figures, Acronyms & Citation Backlinks)" : "科研索引（图表/公式 · 缩略语 · 引文反查）",
@@ -267,7 +285,8 @@ public struct CommandPaletteView: View {
             return
         }
         switch item.id {
-        case "cmd:split-same": workspace.toggleSplitView()
+        case "cmd:toggle-split": workspace.toggleSplitView()
+        case "cmd:open-file-on-right": workspace.promptOpenFileOnRight()
         case "cmd:visual-diff": workspace.toggleVisualDiff()
         case "cmd:research-index": workspace.setSidebarMode(visible: true, tab: .research)
         case "cmd:preflight": workspace.showPreflightSheet = true

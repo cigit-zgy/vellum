@@ -85,13 +85,19 @@ final class ReaderWindowTabs: ObservableObject {
         return true
     }
 
-    func separateSplitViewIntoTabs(_ tab: WorkspaceController) {
-        guard tab.hasDistinctComparison, let idx = tabs.firstIndex(where: { $0 === tab }),
-              let rightState = tab.detachSplitStatePreservingViewports() else { return }
+    func exitSplitView(_ tab: WorkspaceController) {
+        guard tab.isSplitViewActive, let idx = tabs.firstIndex(where: { $0 === tab }) else { return }
+        let wasFocusedOnRight = tab.activePane == .right
+        guard tab.hasDistinctComparison else {
+            tab.closePane(wasFocusedOnRight ? .left : .right)
+            return
+        }
+        guard let rightState = tab.detachSplitStatePreservingViewports() else { return }
         let detachedTab = WorkspaceController(primaryState: rightState)
         detachedTab.showSidebar = tab.showSidebar
         detachedTab.sidebarWidth = tab.sidebarWidth
         tabs.insert(detachedTab, at: idx + 1)
+        select(wasFocusedOnRight ? detachedTab : tab)
     }
 
     func adoptDetachedTab(_ tab: WorkspaceController) { active.cleanupAll(); tabs = [tab]; active = tab }
@@ -157,6 +163,10 @@ final class WindowRouter {
     }
 
     func openNewWindow() { requestWindow(.empty) }
+
+    func exitSplitView(_ workspace: WorkspaceController) {
+        entry(containing: workspace)?.tabs?.exitSplitView(workspace)
+    }
 
     func closeTab(_ workspace: WorkspaceController, pane: WorkspacePane? = nil) {
         guard let entry = entry(containing: workspace), let tabs = entry.tabs else { return }

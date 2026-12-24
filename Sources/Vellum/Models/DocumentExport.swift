@@ -27,6 +27,9 @@ final class ExportAccessoryController: NSObject {
     private let formatPopup = NSPopUpButton()
     private let resolutionPopup = NSPopUpButton()
     private let qualitySlider = NSSlider(value: 0.85, minValue: 0.3, maxValue: 1.0, target: nil, action: nil)
+    private let scopeLabel = NSTextField(labelWithString: "")
+    private let pdfScope: String
+    private let imageScope: String
     private let resolutionRow: NSStackView
     private let qualityRow: NSStackView
     private weak var panel: NSSavePanel?
@@ -36,8 +39,18 @@ final class ExportAccessoryController: NSObject {
     var dpi: CGFloat { CGFloat(Self.resolutions[max(0, resolutionPopup.indexOfSelectedItem)]) }
     var quality: Double { qualitySlider.doubleValue }
 
-    init(panel: NSSavePanel, initial: ExportFormat, english: Bool) {
+    init(panel: NSSavePanel, sourceURL: URL?, pageCount: Int, imagePages: [Int], english: Bool) {
         self.panel = panel
+        pdfScope = english ? "Whole document · \(pageCount) pages" : "整份文档 · \(pageCount) 页"
+        if imagePages.count > 1 {
+            imageScope = english
+                ? "\(imagePages.count) selected pages · one image per page"
+                : "已选 \(imagePages.count) 页 · 每页一张图"
+        } else if let pageIndex = imagePages.first {
+            imageScope = english ? "Page \(pageIndex + 1)" : "第 \(pageIndex + 1) 页"
+        } else {
+            imageScope = english ? "No available pages" : "没有可导出的页面"
+        }
         func makeLabel(_ text: String) -> NSTextField {
             let field = NSTextField(labelWithString: text)
             field.alignment = .right
@@ -45,12 +58,19 @@ final class ExportAccessoryController: NSObject {
             return field
         }
         formatPopup.addItems(withTitles: ExportFormat.allCases.map(\.title))
-        formatPopup.selectItem(at: initial.rawValue)
+        formatPopup.selectItem(at: ExportFormat.pdf.rawValue)
         resolutionPopup.addItems(withTitles: Self.resolutions.map { english ? "\($0) pixels/inch" : "\($0) 像素/英寸" })
         resolutionPopup.selectItem(at: 1)
         qualitySlider.widthAnchor.constraint(equalToConstant: 180).isActive = true
 
+        let sourceLabel = NSTextField(labelWithString: sourceURL?.lastPathComponent ?? "Vellum")
+        sourceLabel.toolTip = sourceURL?.path
+        sourceLabel.lineBreakMode = .byTruncatingMiddle
+        sourceLabel.maximumNumberOfLines = 1
+        sourceLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 285).isActive = true
+        let sourceRow = NSStackView(views: [makeLabel(english ? "Document:" : "文档："), sourceLabel])
         let formatRow = NSStackView(views: [makeLabel(english ? "Format:" : "格式："), formatPopup])
+        let scopeRow = NSStackView(views: [makeLabel(english ? "Pages:" : "范围："), scopeLabel])
         resolutionRow = NSStackView(views: [makeLabel(english ? "Resolution:" : "分辨率："), resolutionPopup])
         let least = NSTextField(labelWithString: english ? "Least" : "最低")
         let best = NSTextField(labelWithString: english ? "Best" : "最佳")
@@ -58,7 +78,7 @@ final class ExportAccessoryController: NSObject {
         best.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         qualityRow = NSStackView(views: [makeLabel(english ? "Quality:" : "品质："), least, qualitySlider, best])
 
-        let stack = NSStackView(views: [formatRow, resolutionRow, qualityRow])
+        let stack = NSStackView(views: [sourceRow, formatRow, scopeRow, resolutionRow, qualityRow])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -74,6 +94,7 @@ final class ExportAccessoryController: NSObject {
 
     private func refresh() {
         let current = format
+        scopeLabel.stringValue = current == .pdf ? pdfScope : imageScope
         resolutionRow.isHidden = current == .pdf
         qualityRow.isHidden = !current.supportsQuality
         panel?.allowedContentTypes = [current.contentType]
@@ -108,25 +129,24 @@ extension ReaderState {
         }
     }
 
-    public func exportAsPDF() { presentExport(initial: .pdf, lockFormat: true) }
-    public func exportDocument() { presentExport(initial: .pdf, lockFormat: false) }
-
-    private func presentExport(initial: ExportFormat, lockFormat: Bool) {
+    public func exportDocument() {
         guard let doc = document else { return }
+        let imagePages = effectivePageTargets()
         let s = AppSettings.shared
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Vellum") + ".pdf"
         panel.allowedContentTypes = [.pdf]
-        panel.title = lockFormat ? s.t("导出为 PDF", "Export as PDF") : s.t("导出", "Export")
-        let accessory = lockFormat ? nil : ExportAccessoryController(panel: panel, initial: initial, english: s.isEnglish)
-        panel.accessoryView = accessory?.view
+        panel.title = s.t("导出", "Export")
+        let accessory = ExportAccessoryController(
+            panel: panel, sourceURL: fileURL, pageCount: doc.pageCount, imagePages: imagePages, english: s.isEnglish
+        )
+        panel.accessoryView = accessory.view
 
         let complete: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
-            withExtendedLifetime(accessory) {}
-            self.performExport(doc: doc, to: url, format: accessory?.format ?? .pdf, dpi: accessory?.dpi ?? 150, quality: accessory?.quality ?? 0.85)
+            self.performExport(doc: doc, to: url, format: accessory.format, imagePages: imagePages, dpi: accessory.dpi, quality: accessory.quality)
         }
         if let window = pdfView?.window, window.attachedSheet == nil {
             panel.beginSheetModal(for: window, completionHandler: complete)
@@ -135,7 +155,7 @@ extension ReaderState {
         }
     }
 
-    private func performExport(doc: PDFDocument, to url: URL, format: ExportFormat, dpi: CGFloat, quality: Double) {
+    private func performExport(doc: PDFDocument, to url: URL, format: ExportFormat, imagePages: [Int], dpi: CGFloat, quality: Double) {
         let s = AppSettings.shared
         if format == .pdf {
             do {
@@ -147,17 +167,16 @@ extension ReaderState {
             return
         }
 
-        let targets = effectivePageTargets()
         let base = url.deletingPathExtension()
         let ext = url.pathExtension.isEmpty ? (format.contentType.preferredFilenameExtension ?? "png") : url.pathExtension
-        let written = targets.reduce(into: 0) { count, index in
+        let written = imagePages.reduce(into: 0) { count, index in
             guard let page = doc.page(at: index) else { return }
-            let dest = targets.count == 1
+            let dest = imagePages.count == 1
                 ? url
                 : base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent)-\(index + 1)").appendingPathExtension(ext)
             if Self.writeImage(of: page, to: dest, format: format, dpi: dpi, quality: quality) { count += 1 }
         }
-        if written == targets.count, written > 0 {
+        if written == imagePages.count, written > 0 {
             showToast(written == 1
                 ? s.t("已导出 \(url.lastPathComponent)", "Exported \(url.lastPathComponent)")
                 : s.t("已导出 \(written) 页图像", "Exported \(written) page images"))

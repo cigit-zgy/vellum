@@ -51,7 +51,7 @@ public struct ContentView: View {
             onActivatePane: { workspace.activePane = pane },
             onOpenFilePanel: {
                 if pane == .right {
-                    workspace.promptOpenFileInSplitView()
+                    workspace.promptOpenFileOnRight()
                 } else {
                     WindowRouter.shared.promptOpenFiles()
                 }
@@ -419,14 +419,10 @@ struct ReaderTopBar: View {
     private var splitViewMenu: some View {
         let title = settings.t("分屏视图选项", "Split View Options")
         return Menu {
+            Button(settings.t("替换右侧文件…", "Replace File on Right…")) { workspace.promptOpenFileOnRight() }
             Button(settings.t("交换左右视图", "Swap Left & Right")) { workspace.swapSplitPanes() }
-            if workspace.hasDistinctComparison {
-                Button(settings.t("拆分为两个标签页", "Separate into Two Tabs")) {
-                    tabs.separateSplitViewIntoTabs(workspace)
-                }
-            }
             Divider()
-            Button(settings.t("关闭分屏", "Close Split View")) { workspace.closeSplitView() }
+            Button(settings.t("退出分屏", "Exit Split View")) { tabs.exitSplitView(workspace) }
         } label: {
             Image(systemName: "rectangle.split.2x1")
                 .font(.system(size: 13, weight: .medium))
@@ -633,7 +629,7 @@ struct ReaderTopBar: View {
                 tabs.select(tab)
                 if tab.hasDistinctComparison { tab.activePane = pane }
             case .unlinkPair:
-                tabs.separateSplitViewIntoTabs(tab)
+                tabs.exitSplitView(tab)
             }
         }
     }
@@ -779,8 +775,8 @@ private struct ReaderTabButton: View {
         .contentShape(Rectangle())
         .onHover { hoveredPaperclip = $0 }
         .gesture(tabDragOrTapGesture(for: .unlinkPair))
-        .accessibilityLabel(settings.t("已缝合的分屏对比（点击拆分）", "Stitched comparison (click to unlink)"))
-        .help(settings.t("点击拆分为两个独立标签 · 拖动任一标签跨过别针可交换左右", "Click to unlink · Drag either tab across the paperclip to swap left & right"))
+        .accessibilityLabel(settings.t("已配对的分屏（点击退出）", "Paired split view (click to exit)"))
+        .help(settings.t("点击退出分屏 · 拖动任一标签跨过别针可交换左右", "Click to exit split view · Drag either tab across the paperclip to swap left & right"))
     }
 
     private func tabDragOrTapGesture(for target: ReaderTabTapTarget) -> some Gesture {
@@ -852,14 +848,17 @@ private struct ReaderTabButton: View {
             tab.toggleContactSheet()
         }
         .disabled(state.document == nil)
-        Button(settings.t("在分屏视图中对比 PDF", "Compare PDF in Split View")) {
-            tabs.select(tab)
-            tab.compareSamePDF()
-        }
-        .disabled(tab.primaryState.document == nil || (tab.isSplitViewActive && !hasPair))
-        Button(settings.t("在分屏视图中打开 PDF…", "Open PDF in Split View…")) {
-            tabs.select(tab)
-            tab.promptOpenFileInSplitView()
+        if !tab.isSplitViewActive {
+            Button(settings.t("并排打开同一份 PDF", "Open Same PDF Side by Side")) {
+                tabs.select(tab)
+                tab.openSamePDFSideBySide()
+            }
+            .disabled(state.document == nil)
+            Button(settings.t("在右侧打开文件…", "Open File on Right…")) {
+                tabs.select(tab)
+                tab.promptOpenFileOnRight()
+            }
+            .disabled(!state.hasLoadedContent)
         }
         Divider()
         Button(settings.t("关闭标签页", "Close Tab")) { WindowRouter.shared.closeTab(tab, pane: pane) }

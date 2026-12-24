@@ -175,7 +175,6 @@ struct VellumCommands: Commands {
             }
             Divider()
             cmd("导出…", "Export…", disabled: noDoc) { active?.exportDocument() }
-            cmd("导出为 PDF…", "Export as PDF…", disabled: noDoc) { active?.exportAsPDF() }
             cmd("压缩与归档打包…", "Compress & Package Archive…", key: "c", mods: [.command, .option], disabled: workspace == nil) {
                 workspace?.showCompressionSheet = true
             }
@@ -213,16 +212,20 @@ struct VellumCommands: Commands {
             sidebarTabButton(Self.sidebarTabShortcuts[4])
 
             Divider()
+            if workspace?.isSplitViewActive == true {
+                cmd("退出分屏", "Exit Split View", key: "\\") { workspace?.toggleSplitView() }
+            } else {
+                cmd("并排打开同一份 PDF", "Open Same PDF Side by Side", key: "\\", disabled: noDoc) {
+                    workspace?.toggleSplitView()
+                }
+                cmd("在右侧打开文件…", "Open File on Right…", disabled: workspace?.primaryState.hasLoadedContent != true) {
+                    workspace?.promptOpenFileOnRight()
+                }
+            }
             cmd(
-                (workspace?.isSplitViewActive ?? false) ? "关闭分屏" : "在分屏视图中对比 PDF",
-                (workspace?.isSplitViewActive ?? false) ? "Close Split View" : "Compare PDF in Split View",
-                key: "\\", disabled: noDoc
-            ) { workspace?.toggleSplitView() }
-            cmd("在分屏视图中打开 PDF…", "Open PDF in Split View…") { workspace?.promptOpenFileInSplitView() }
-            cmd(
-                (workspace?.isVisualDiffEnabled ?? false) ? "关闭分屏视觉 Diff 对比" : "开启分屏视觉 Diff 对比",
-                (workspace?.isVisualDiffEnabled ?? false) ? "Disable Split Visual Diff" : "Enable Split Visual Diff",
-                key: "d", mods: [.command, .option], disabled: noDoc
+                (workspace?.isVisualDiffEnabled ?? false) ? "关闭像素差异" : "显示像素差异",
+                (workspace?.isVisualDiffEnabled ?? false) ? "Hide Visual Diff" : "Show Visual Diff",
+                key: "d", mods: [.command, .option], disabled: workspace?.canShowVisualDiff != true
             ) { workspace?.toggleVisualDiff() }
 
             Divider()

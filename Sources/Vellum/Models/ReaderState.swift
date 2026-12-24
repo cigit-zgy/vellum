@@ -351,6 +351,10 @@ public final class ReaderState: ObservableObject {
     }
 
     public func openFile(_ url: URL) {
+        openFile(url, recordRecent: true)
+    }
+
+    func openFile(_ url: URL, recordRecent: Bool) {
         let canonicalNew = url.standardizedFileURL.resolvingSymlinksInPath().path
         if let current = canonicalFilePath, current == canonicalNew, hasLoadedContent { return }
         guard let validated = try? VellumFileSafety.validateDocumentURL(url) else {
@@ -377,7 +381,7 @@ public final class ReaderState: ObservableObject {
             hasUnsavedAnnotations = false
             invalidateResearchIndex()
             loadScientificAsset(at: validated.url, kind: validated.kind, resetZoom: true)
-            NSDocumentController.shared.noteNewRecentDocumentURL(validated.url)
+            if recordRecent { NSDocumentController.shared.noteNewRecentDocumentURL(validated.url) }
             return
         }
 
@@ -399,7 +403,7 @@ public final class ReaderState: ObservableObject {
         }
         currentPageIndex = 0
         installPDFDocument(doc, url: url, restorePosition: restorePos, signature: PDFFileWatcher.readSignature(for: url), preserveSearch: false, bumpReloadTrigger: false, invalidatePrewarmCache: false)
-        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        if recordRecent { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
         startWatching(url)
     }
 
