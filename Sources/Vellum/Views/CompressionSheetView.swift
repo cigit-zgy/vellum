@@ -4,10 +4,21 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VellumCore
 
+private struct CompressionPackaging: Equatable, Sendable {
+    let selectedFormat: VellumArchiveFormat
+    let hasPrimaryDocument: Bool
+    let attachments: [URL]
+
+    var allowsSingleFile: Bool { hasPrimaryDocument && attachments.isEmpty }
+
+    var format: VellumArchiveFormat {
+        selectedFormat == .none && !allowsSingleFile ? .zip : selectedFormat
+    }
+}
+
 private struct CompressionJobSpec: Equatable, Sendable {
     let sourceURL: URL?
     let kind: VellumDocumentKind
-    let hasActiveContent: Bool
     let pdfSnapshotData: Data?
     let svgText: String?
     let markdownNotes: String?
@@ -17,9 +28,8 @@ private struct CompressionJobSpec: Equatable, Sendable {
     let dimensionCap: AssetDimensionCap
     let lossyQualityBucket: Int
     let svgDecimals: Int
-    let archiveFormat: VellumArchiveFormat
     let includeNotesInArchive: Bool
-    let extraURLs: [URL]
+    let packaging: CompressionPackaging
 }
 
 /// Unified Document, Scientific Figure (PSD/TIFF/PNG/JPEG/WebP/SVG) & Submission Archive Compression Studio (`⌥⌘C`).
@@ -34,11 +44,11 @@ public struct CompressionSheetView: View {
     @State private var dimensionCap: AssetDimensionCap = .original
     @State private var lossyQuality: Double = 0.84
     @State private var svgDecimals: Int = 2
-    @State private var archiveFormat: VellumArchiveFormat = .none
+    @State private var selectedArchiveFormat: VellumArchiveFormat = .none
     @State private var includeNotesInArchive: Bool = true
     @State private var extraAttachmentURLs: [URL] = []
 
-    @State private var cachedResult: CompressionArtifactResult? = nil
+    @State private var completedJob: (packaging: CompressionPackaging, artifact: CompressionArtifactResult)?
     @State private var isComputing: Bool = false
     @State private var computeGeneration: Int = 0
     @State private var errorMessage: String? = nil
@@ -51,6 +61,15 @@ public struct CompressionSheetView: View {
 
     private var hasPrimaryDocument: Bool {
         state.document != nil || state.assetImage != nil || state.svgSourceText != nil
+    }
+
+    private var packaging: CompressionPackaging {
+        CompressionPackaging(selectedFormat: selectedArchiveFormat, hasPrimaryDocument: hasPrimaryDocument, attachments: extraAttachmentURLs)
+    }
+
+    private var cachedResult: CompressionArtifactResult? {
+        guard let completedJob, completedJob.packaging == packaging else { return nil }
+        return completedJob.artifact
     }
 
     public var body: some View {
@@ -89,10 +108,10 @@ public struct CompressionSheetView: View {
                     saveCompressedOutput()
                 } label: {
                     Label(
-                        archiveFormat == .none
+                        packaging.format == .none
                             ? settings.t("导出压缩文件…", "Save Compressed File…")
                             : settings.t("导出压缩归档包…", "Save Compressed Archive…"),
-                        systemImage: archiveFormat == .none ? "arrow.down.doc.fill" : "archivebox.fill"
+                        systemImage: packaging.format == .none ? "arrow.down.doc.fill" : "archivebox.fill"
                     )
                 }
                 .buttonStyle(.borderedProminent)
@@ -111,9 +130,8 @@ public struct CompressionSheetView: View {
         .onChange(of: dimensionCap) { _, _ in triggerRecompute() }
         .onChange(of: Int((lossyQuality * 20).rounded())) { _, _ in triggerRecompute() }
         .onChange(of: svgDecimals) { _, _ in triggerRecompute() }
-        .onChange(of: archiveFormat) { _, _ in triggerRecompute() }
         .onChange(of: includeNotesInArchive) { _, _ in triggerRecompute() }
-        .onChange(of: extraAttachmentURLs) { _, _ in triggerRecompute() }
+        .onChange(of: packaging) { _, _ in triggerRecompute() }
     }
 
     private var headerRow: some View {
@@ -230,15 +248,24 @@ public struct CompressionSheetView: View {
     }
 
     private var archivePackagingSection: some View {
-        sectionCard(settings.t("投稿归档打包（可选）", "Archive Packaging (Optional)")) {
-            Picker(settings.t("输出封装", "Container"), selection: $archiveFormat) {
-                ForEach(VellumArchiveFormat.allCases) { fmt in
+        sectionCard(settings.t("投稿归档打包", "Archive Packaging")) {
+            Picker(settings.t("输出封装", "Container"), selection: Binding(
+                get: { packaging.format },
+                set: { selectedArchiveFormat = $0 }
+            )) {
+                ForEach(VellumArchiveFormat.allCases.filter { $0 != .none || packaging.allowsSingleFile }) { fmt in
                     Text(fmt.label(english: settings.isEnglish)).tag(fmt)
                 }
             }
             .pickerStyle(.segmented)
 
-            if archiveFormat != .none, state.document != nil, !state.annotations.isEmpty {
+            if hasPrimaryDocument && !extraAttachmentURLs.isEmpty {
+                Text(settings.t("随附文件需一起打包。移除随附文件后可单文件直出。", "Companion files require an archive. Remove them to export a single file."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            if packaging.format != .none, state.document != nil, !state.annotations.isEmpty {
                 Toggle(
                     settings.t("在压缩包内附带当前批注摘录 (.md)", "Include Markdown annotation notes (.md) in archive"),
                     isOn: $includeNotesInArchive
@@ -304,9 +331,6 @@ public struct CompressionSheetView: View {
                 assetFormat = .pngQuantized8Bit
             }
         }
-        if !hasPrimaryDocument {
-            archiveFormat = .zip
-        }
     }
 
     private func promptAddCompanionFiles() {
@@ -316,9 +340,6 @@ public struct CompressionSheetView: View {
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             for u in panel.urls where !extraAttachmentURLs.contains(where: { $0.path == u.path }) {
                 extraAttachmentURLs.append(u)
-            }
-            if archiveFormat == .none {
-                archiveFormat = .zip
             }
         }
     }
@@ -338,7 +359,6 @@ public struct CompressionSheetView: View {
         return CompressionJobSpec(
             sourceURL: state.fileURL,
             kind: state.documentKind,
-            hasActiveContent: hasPrimaryDocument,
             pdfSnapshotData: pdfBytes,
             svgText: state.svgSourceText,
             markdownNotes: notesText,
@@ -348,23 +368,22 @@ public struct CompressionSheetView: View {
             dimensionCap: dimensionCap,
             lossyQualityBucket: Int((lossyQuality * 100).rounded()),
             svgDecimals: svgDecimals,
-            archiveFormat: archiveFormat,
             includeNotesInArchive: includeNotesInArchive,
-            extraURLs: extraAttachmentURLs
+            packaging: packaging
         )
     }
 
     private func triggerRecompute() {
+        computeGeneration &+= 1
+        let token = computeGeneration
+        completedJob = nil
         let spec = buildJobSpec()
-        guard spec.hasActiveContent || !spec.extraURLs.isEmpty else {
-            cachedResult = nil
+        guard spec.packaging.hasPrimaryDocument || !spec.packaging.attachments.isEmpty else {
             isComputing = false
             errorMessage = nil
             return
         }
 
-        computeGeneration &+= 1
-        let token = computeGeneration
         isComputing = true
         errorMessage = nil
         let isEng = settings.isEnglish
@@ -375,10 +394,8 @@ public struct CompressionSheetView: View {
                 guard computeGeneration == token else { return }
                 isComputing = false
                 if let computed {
-                    cachedResult = computed
-                    errorMessage = nil
+                    completedJob = (spec.packaging, computed)
                 } else {
-                    cachedResult = nil
                     errorMessage = isEng ? "Unable to compress the selected input." : "无法压缩当前输入文件。"
                 }
             }
@@ -386,6 +403,7 @@ public struct CompressionSheetView: View {
     }
 
     nonisolated private static func executeCompressionJob(_ spec: CompressionJobSpec) -> CompressionArtifactResult? {
+        let archiveFormat = spec.packaging.format
         var entries: [ArchiveEntryItem] = []
         var totalOriginalBytes: Int64 = 0
         let baseStem = spec.sourceURL?.deletingPathExtension().lastPathComponent ?? "Vellum-Archive"
@@ -395,7 +413,7 @@ public struct CompressionSheetView: View {
         var singleExts: Set<String> = ["bin"]
         var singleUTType: UTType = .data
 
-        if spec.hasActiveContent {
+        if spec.packaging.hasPrimaryDocument {
             let diskSize = spec.sourceURL
                 .flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber }?
                 .int64Value
@@ -416,7 +434,7 @@ public struct CompressionSheetView: View {
                 singleUTType = .pdf
                 entries.append(ArchiveEntryItem(filename: fname, data: outPDF))
 
-                if spec.archiveFormat != .none, spec.includeNotesInArchive, let md = spec.markdownNotes {
+                if archiveFormat != .none, spec.includeNotesInArchive, let md = spec.markdownNotes {
                     let mdData = Data(md.utf8)
                     entries.append(ArchiveEntryItem(filename: "\(baseStem)-notes.md", data: mdData))
                 }
@@ -451,18 +469,13 @@ public struct CompressionSheetView: View {
             }
         }
 
-        for extraURL in spec.extraURLs {
-            if let extraData = try? Data(contentsOf: extraURL) {
-                totalOriginalBytes += Int64(extraData.count)
-                entries.append(ArchiveEntryItem(filename: extraURL.lastPathComponent, data: extraData))
-            }
+        for extraURL in spec.packaging.attachments {
+            guard let extraData = try? Data(contentsOf: extraURL) else { return nil }
+            totalOriginalBytes += Int64(extraData.count)
+            entries.append(ArchiveEntryItem(filename: extraURL.lastPathComponent, data: extraData))
         }
 
-        let effectiveArchive: VellumArchiveFormat = (spec.archiveFormat == .none && entries.count > 1)
-            ? .zip
-            : spec.archiveFormat
-
-        if effectiveArchive == .none {
+        if archiveFormat == .none {
             guard let out = singleData else { return nil }
             return CompressionArtifactResult(
                 data: out,
@@ -474,32 +487,29 @@ public struct CompressionSheetView: View {
             )
         }
 
-        guard let archiveBytes = VellumCompressionEngine.buildArchive(entries: entries, format: effectiveArchive) else {
+        guard let archiveBytes = VellumCompressionEngine.buildArchive(entries: entries, format: archiveFormat) else {
             return nil
         }
-        let archiveName = "\(baseStem)-bundle.\(effectiveArchive.fileSuffix)"
+        let archiveName = "\(baseStem)-bundle.\(archiveFormat.fileSuffix)"
         return CompressionArtifactResult(
             data: archiveBytes,
             suggestedFilename: archiveName,
-            allowedExtensions: effectiveArchive.allowedExtensions,
-            contentType: effectiveArchive.contentType,
+            allowedExtensions: archiveFormat.allowedExtensions,
+            contentType: archiveFormat.contentType,
             originalBytes: totalOriginalBytes,
             compressedBytes: Int64(archiveBytes.count)
         )
     }
 
     private func saveCompressedOutput() {
-        guard let artifact = cachedResult else { return }
+        guard !isComputing, let artifact = cachedResult else { return }
         state.runModalSaveExport(
             defaultFilename: artifact.suggestedFilename,
             contentType: artifact.contentType,
             failureZhPrefix: "压缩导出失败",
             failureEnPrefix: "Compression export failed"
         ) { dest in
-            var allowed = artifact.allowedExtensions
-            let chosenExt = dest.pathExtension.lowercased()
-            if !chosenExt.isEmpty { allowed.insert(chosenExt) }
-            try VellumFileSafety.atomicWriteValidatedBytes(artifact.data, allowedExtensions: allowed, to: dest)
+            try VellumFileSafety.atomicWriteValidatedBytes(artifact.data, allowedExtensions: artifact.allowedExtensions, to: dest)
             let sizeStr = ByteCountFormatter.string(fromByteCount: artifact.compressedBytes, countStyle: .file)
             let pctStr = artifact.savedPercent >= 0.1 ? String(format: "（节省 %.1f%%）", artifact.savedPercent) : ""
             let pctStrEn = artifact.savedPercent >= 0.1 ? String(format: " (-%.1f%%)", artifact.savedPercent) : ""

@@ -76,6 +76,10 @@ public final class WorkspaceController: ObservableObject {
         return left != right
     }
 
+    var canShowVisualDiff: Bool {
+        hasDistinctComparison && primaryState.document != nil && splitState?.document != nil
+    }
+
     var windowTitle: String { tabTitle(for: .left) }
 
     func tabTitle(for pane: WorkspacePane) -> String {
@@ -178,41 +182,73 @@ public final class WorkspaceController: ObservableObject {
         visualDiffChangedPercent = 0
     }
 
-    public func toggleSplitView() { isSplitViewActive ? closeSplitView() : compareSamePDF() }
+    public func toggleSplitView() {
+        if isSplitViewActive { WindowRouter.shared.exitSplitView(self) }
+        else { openSamePDFSideBySide() }
+    }
 
-    func compareSamePDF() {
-        guard let url = primaryState.fileURL else { return }
-        if let right = splitState, right.canonicalFilePath == primaryState.canonicalFilePath {
-            activePane = .right
-        } else {
-            openURLInSplitPane(url)
+    func openSamePDFSideBySide() {
+        guard !isSplitViewActive, primaryState.document != nil, let url = primaryState.fileURL,
+              let right = prepareRightPane(for: url) else { return }
+        let pageIndex = max(0, min(primaryState.currentPageIndex, right.pageCount - 1))
+        snapshotPanes([primaryState])
+        let viewport = primaryState.pendingRestorePosition
+        let pageViewport = viewport.flatMap { $0.pageIndex == pageIndex ? $0 : nil }
+        right.displayLayout = primaryState.displayLayout
+        right.pendingRestorePosition = SavedPosition(
+            pageIndex: pageIndex,
+            pointX: pageViewport?.pointX ?? 0,
+            pointY: pageViewport?.pointY ?? 99_999,
+            scaleFactor: viewport?.scaleFactor ?? 1,
+            autoScales: viewport?.autoScales ?? true,
+            displayModeRaw: right.displayLayout.pdfDisplayMode.rawValue
+        )
+        right.currentPageIndex = pageIndex
+        splitState = right
+        activePane = .right
+    }
+
+    private func prepareRightPane(for url: URL) -> ReaderState? {
+        let reader = ReaderState()
+        reader.openFile(url, recordRecent: false)
+        guard reader.hasLoadedContent, reader.assetLoadError == nil else {
+            let message = reader.assetLoadError ?? AppSettings.shared.t("无法在右侧打开文件", "Unable to open file on the right")
+            reader.cleanup()
+            focusedState.showToast(message, isError: true)
+            return nil
         }
+        return reader
     }
 
     public func openURLInSplitPane(_ url: URL) {
-        if let right = splitState {
-            right.openFile(url)
-        } else {
-            let right = ReaderState(initialURL: url)
-            guard right.hasLoadedContent else { right.cleanup(); return }
-            splitState = right
+        let previous = splitState
+        if let previous, previous.assetLoadError == nil,
+           previous.canonicalFilePath == url.standardizedFileURL.resolvingSymlinksInPath().path {
+            activePane = .right
+            return
         }
+        guard let right = prepareRightPane(for: url) else { return }
+        if let previous, !previous.confirmDiscardOrSaveIfDirty() {
+            right.cleanup()
+            return
+        }
+        if previous == nil { snapshotPanes([primaryState]) }
+        previous?.cleanup()
+        splitState = right
         activePane = .right
-        if isVisualDiffEnabled { refreshVisualDiff() }
-    }
-
-    public func closeSplitView() {
-        guard let right = splitState, right.confirmDiscardOrSaveIfDirty() else { return }
-        resetVisualDiffState(clearCache: true)
-        isLeftPaneLocked = false
-        right.cleanup()
-        splitState = nil
-        activePane = .left
+        if let openedURL = right.fileURL { NSDocumentController.shared.noteNewRecentDocumentURL(openedURL) }
+        if isVisualDiffEnabled {
+            if canShowVisualDiff {
+                diffCache.removeAllObjects()
+                refreshVisualDiff()
+            } else {
+                resetVisualDiffState(clearCache: true)
+            }
+        }
     }
 
     public func toggleVisualDiff() {
-        if !isSplitViewActive { compareSamePDF() }
-        guard splitState != nil else { return }
+        guard canShowVisualDiff else { return }
         if !isVisualDiffEnabled {
             isVisualDiffEnabled = true
             bindLinkedDiffSync()
@@ -223,7 +259,7 @@ public final class WorkspaceController: ObservableObject {
     }
 
     private func bindLinkedDiffSync() {
-        diffPageSyncObserver = primaryState.$currentPageIndex.removeDuplicates().sink { [weak self] newPage in
+        diffPageSyncObserver = primaryState.$currentPageIndex.removeDuplicates().dropFirst().sink { [weak self] newPage in
             guard let self, self.isVisualDiffEnabled, !self.isSyncingLinkedPage, !self.isLeftPaneLocked else { return }
             if let right = self.splitState, right.document != nil {
                 self.isSyncingLinkedPage = true
@@ -271,15 +307,20 @@ public final class WorkspaceController: ObservableObject {
     }
 
     func closePane(_ pane: WorkspacePane) {
-        guard splitState != nil else { return }
-        if pane == .right {
-            closeSplitView()
-        } else if primaryState.confirmDiscardOrSaveIfDirty() {
-            swapSplitPanes()
-            splitState?.cleanup()
-            splitState = nil
-            activePane = .left
+        guard let right = splitState else { return }
+        let closing = pane == .left ? primaryState : right
+        let keeping = pane == .left ? right : primaryState
+        guard closing.confirmDiscardOrSaveIfDirty() else { return }
+        snapshotPanes([keeping])
+        resetVisualDiffState(clearCache: true)
+        isLeftPaneLocked = false
+        if pane == .left {
+            primaryState = keeping
+            observePrimaryState()
         }
+        closing.cleanup()
+        splitState = nil
+        activePane = .left
     }
 
     public func swapSplitPanes() {
@@ -290,6 +331,10 @@ public final class WorkspaceController: ObservableObject {
         observePrimaryState()
         splitState = left
         activePane = (activePane == .left) ? .right : .left
+        if isVisualDiffEnabled {
+            bindLinkedDiffSync()
+            refreshVisualDiff()
+        }
     }
 
     func mergeSplitPane(with otherState: ReaderState, placingOtherOn side: WorkspacePane) {
@@ -311,6 +356,8 @@ public final class WorkspaceController: ObservableObject {
     func detachSplitStatePreservingViewports() -> ReaderState? {
         guard let right = splitState else { return nil }
         snapshotPanes([primaryState, right])
+        resetVisualDiffState(clearCache: true)
+        isLeftPaneLocked = false
         splitState = nil
         activePane = .left
         return right
@@ -320,13 +367,18 @@ public final class WorkspaceController: ObservableObject {
         if let url { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
-    public func promptOpenFileInSplitView() {
+    func promptOpenFileOnRight() {
+        let previous = splitState
         let panel = NSOpenPanel()
         panel.allowedContentTypes = VellumSupportedContentTypes.all
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
+        panel.title = previous == nil
+            ? AppSettings.shared.t("在右侧打开文件", "Open File on Right")
+            : AppSettings.shared.t("替换右侧文件", "Replace File on Right")
         let didChoose: (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
-            if response == .OK, let url = panel?.url { self?.openURLInSplitPane(url) }
+            guard let self, self.splitState === previous, response == .OK, let url = panel?.url else { return }
+            self.openURLInSplitPane(url)
         }
         if let window = WindowRouter.shared.window(for: self) {
             if window.attachedSheet == nil { panel.beginSheetModal(for: window, completionHandler: didChoose) }

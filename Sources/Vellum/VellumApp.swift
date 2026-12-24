@@ -109,6 +109,7 @@ private struct ReaderWindowBody: View {
         .ignoresSafeArea(.container, edges: .top)
         .background(PureFullScreenBridge(tabs: tabs, workspace: workspace, windowRequestID: requestID))
         .focusedSceneObject(workspace)
+        .focusedSceneObject(tabs)
     }
 }
 
@@ -137,6 +138,7 @@ struct VellumApp: App {
 
 struct VellumCommands: Commands {
     @FocusedObject private var focusedWorkspace: WorkspaceController?
+    @FocusedObject private var focusedTabs: ReaderWindowTabs?
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var clipboard = PDFPageClipboard.shared
 
@@ -173,7 +175,6 @@ struct VellumCommands: Commands {
             }
             Divider()
             cmd("导出…", "Export…", disabled: noDoc) { active?.exportDocument() }
-            cmd("导出为 PDF…", "Export as PDF…", disabled: noDoc) { active?.exportAsPDF() }
             cmd("压缩与归档打包…", "Compress & Package Archive…", key: "c", mods: [.command, .option], disabled: workspace == nil) {
                 workspace?.showCompressionSheet = true
             }
@@ -207,20 +208,23 @@ struct VellumCommands: Commands {
                 withAnimation(.easeInOut(duration: 0.18)) { workspace?.setSidebarMode(visible: false) }
             }
             ForEach(0..<4, id: \.self) { idx in sidebarTabButton(Self.sidebarTabShortcuts[idx]) }
-            cmd("缩图清单", "Contact Sheet", key: "6", mods: [.command, .option], disabled: noDoc) { workspace?.toggleContactSheet() }
             sidebarTabButton(Self.sidebarTabShortcuts[4])
 
             Divider()
+            if workspace?.isSplitViewActive == true {
+                cmd("退出分屏", "Exit Split View", key: "\\") { workspace?.toggleSplitView() }
+            } else {
+                cmd("并排打开同一份 PDF", "Open Same PDF Side by Side", key: "\\", disabled: noDoc) {
+                    workspace?.toggleSplitView()
+                }
+                cmd("在右侧打开文件…", "Open File on Right…", disabled: workspace?.primaryState.hasLoadedContent != true) {
+                    workspace?.promptOpenFileOnRight()
+                }
+            }
             cmd(
-                (workspace?.isSplitViewActive ?? false) ? "关闭分屏" : "在分屏视图中对比 PDF",
-                (workspace?.isSplitViewActive ?? false) ? "Close Split View" : "Compare PDF in Split View",
-                key: "\\", disabled: noDoc
-            ) { workspace?.toggleSplitView() }
-            cmd("在分屏视图中打开 PDF…", "Open PDF in Split View…") { workspace?.promptOpenFileInSplitView() }
-            cmd(
-                (workspace?.isVisualDiffEnabled ?? false) ? "关闭分屏视觉 Diff 对比" : "开启分屏视觉 Diff 对比",
-                (workspace?.isVisualDiffEnabled ?? false) ? "Disable Split Visual Diff" : "Enable Split Visual Diff",
-                key: "d", mods: [.command, .option], disabled: noDoc
+                (workspace?.isVisualDiffEnabled ?? false) ? "关闭像素差异" : "显示像素差异",
+                (workspace?.isVisualDiffEnabled ?? false) ? "Hide Visual Diff" : "Show Visual Diff",
+                key: "d", mods: [.command, .option], disabled: workspace?.canShowVisualDiff != true
             ) { workspace?.toggleVisualDiff() }
 
             Divider()
@@ -266,6 +270,12 @@ struct VellumCommands: Commands {
             cmd("查找上一个", "Find Previous", key: "g", mods: [.command, .shift]) { active?.previousSearchHit() }
         }
 
+        CommandGroup(after: .windowArrangement) {
+            cmd("移到新窗口", "Move to New Window", disabled: (focusedTabs?.tabs.count ?? 0) < 2) {
+                if let tab = focusedTabs?.active { WindowRouter.shared.detachTab(tab) }
+            }
+        }
+
         CommandMenu(settings.t("标注", "Annotations")) {
             cmd("区域框选标注（公式与图表）", "Area Box Annotation", key: "b", mods: [.command, .shift], disabled: noDoc) {
                 active?.isAreaSelectionMode.toggle()
@@ -278,7 +288,7 @@ struct VellumCommands: Commands {
 
         CommandMenu(settings.t("页面", "Pages")) {
             let noRotateTarget = noDoc || ((active?.showPageThumbnails ?? false) && (active?.selectedPageIndices.isEmpty ?? true))
-            cmd("缩图清单", "Contact Sheet", disabled: noDoc) { workspace?.toggleContactSheet() }
+            cmd("缩图清单", "Contact Sheet", key: "6", mods: [.command, .option], disabled: noDoc) { workspace?.toggleContactSheet() }
             Divider()
             cmd("插入空白页", "Insert Blank Page", disabled: noDoc) { active?.insertBlankPage() }
             cmd("追加文件…", "Append File…", disabled: noDoc) { active?.promptAppendPDFFile() }

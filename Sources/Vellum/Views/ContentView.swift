@@ -51,7 +51,7 @@ public struct ContentView: View {
             onActivatePane: { workspace.activePane = pane },
             onOpenFilePanel: {
                 if pane == .right {
-                    workspace.promptOpenFileInSplitView()
+                    workspace.promptOpenFileOnRight()
                 } else {
                     WindowRouter.shared.promptOpenFiles()
                 }
@@ -309,9 +309,11 @@ struct ReaderTopBar: View {
     @ObservedObject var workspace: WorkspaceController
     @ObservedObject var splitDrag: TabSplitDragController
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var tabFrames: [Int: CGRect] = [:]
     @State private var tabStripFrameInWindow: CGRect = .zero
+    @State private var isOpenButtonHovered = false
     @State private var drag = TabBarDragState()
     @State private var settlingTabID: UUID?
     @State private var settlingOffsetX: CGFloat = 0
@@ -383,9 +385,54 @@ struct ReaderTopBar: View {
                 }
                 .layoutPriority(1)
             }
+            if workspace.isSplitViewActive {
+                splitViewMenu
+            }
+            openFileButton
             WindowDragHandle().frame(width: 18)
         }
         .frame(height: Self.height)
+    }
+
+    private var openFileButton: some View {
+        let title = settings.t("打开文件…", "Open File…")
+        return Button {
+            WindowRouter.shared.promptOpenFiles(from: workspace)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isOpenButtonHovered ? Color.primary : Color.secondary)
+                .frame(width: 30, height: 25)
+                .background {
+                    if isOpenButtonHovered {
+                        RoundedRectangle(cornerRadius: 8).fill(VellumPalette.selectionFill(colorScheme))
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .onHover { isOpenButtonHovered = $0 }
+        .accessibilityLabel(title)
+        .help("\(title) (⌘O)")
+    }
+
+    private var splitViewMenu: some View {
+        let title = settings.t("分屏视图选项", "Split View Options")
+        return Menu {
+            Button(settings.t("替换右侧文件…", "Replace File on Right…")) { workspace.promptOpenFileOnRight() }
+            Button(settings.t("交换左右视图", "Swap Left & Right")) { workspace.swapSplitPanes() }
+            Divider()
+            Button(settings.t("退出分屏", "Exit Split View")) { tabs.exitSplitView(workspace) }
+        } label: {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.system(size: 13, weight: .medium))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(width: 30, height: 25)
+        .accessibilityLabel(title)
+        .help(title)
     }
 
     private func tabCell(idx: Int, tab: WorkspaceController, liveOffset: CGFloat) -> some View {
@@ -582,7 +629,7 @@ struct ReaderTopBar: View {
                 tabs.select(tab)
                 if tab.hasDistinctComparison { tab.activePane = pane }
             case .unlinkPair:
-                tabs.separateSplitViewIntoTabs(tab)
+                tabs.exitSplitView(tab)
             }
         }
     }
@@ -728,8 +775,8 @@ private struct ReaderTabButton: View {
         .contentShape(Rectangle())
         .onHover { hoveredPaperclip = $0 }
         .gesture(tabDragOrTapGesture(for: .unlinkPair))
-        .accessibilityLabel(settings.t("已缝合的分屏对比（点击拆分）", "Stitched comparison (click to unlink)"))
-        .help(settings.t("点击拆分为两个独立标签 · 拖动任一标签跨过别针可交换左右", "Click to unlink · Drag either tab across the paperclip to swap left & right"))
+        .accessibilityLabel(settings.t("已配对的分屏（点击退出）", "Paired split view (click to exit)"))
+        .help(settings.t("点击退出分屏 · 拖动任一标签跨过别针可交换左右", "Click to exit split view · Drag either tab across the paperclip to swap left & right"))
     }
 
     private func tabDragOrTapGesture(for target: ReaderTabTapTarget) -> some Gesture {
@@ -791,40 +838,29 @@ private struct ReaderTabButton: View {
     private func tabMenu(_ pane: WorkspacePane, state: ReaderState) -> some View {
         Button(settings.t("在访达中显示", "Show File in Finder")) { tab.showFileInFinder(state.fileURL) }
             .disabled(state.fileURL == nil)
-        Button(settings.t("打开文件…", "Open File…")) { WindowRouter.shared.promptOpenFiles(from: tab) }
-        Button(settings.t("压缩与归档打包…", "Compress & Package Archive…")) {
-            focusSegment(pane)
-            tab.showCompressionSheet = true
-        }
         Button(settings.t("导出…", "Export…")) {
             focusSegment(pane)
             state.exportDocument()
         }
         .disabled(state.document == nil)
-        Button(settings.t("在分屏视图中对比 PDF", "Compare PDF in Split View")) {
-            tabs.select(tab)
-            tab.compareSamePDF()
-        }
-        .disabled(tab.primaryState.document == nil || (tab.isSplitViewActive && !hasPair))
-        Button(settings.t("在分屏视图中打开 PDF…", "Open PDF in Split View…")) {
-            tabs.select(tab)
-            tab.promptOpenFileInSplitView()
-        }
-        if tab.isSplitViewActive {
-            Button(settings.t("交换左右视图", "Swap Left & Right")) { tab.swapSplitPanes() }
-            if hasPair {
-                Button(settings.t("拆分为两个标签页", "Separate into Two Tabs")) { tabs.separateSplitViewIntoTabs(tab) }
-            }
-            Button(settings.t("关闭分屏", "Close Split View")) { tab.closeSplitView() }
-        }
-        if tabs.tabs.count > 1 {
-            Button(settings.t("移到新窗口", "Move to New Window")) { WindowRouter.shared.detachTab(tab) }
-        }
         Button(settings.t("缩图清单", "Contact Sheet")) {
             focusSegment(pane)
             tab.toggleContactSheet()
         }
         .disabled(state.document == nil)
+        if !tab.isSplitViewActive {
+            Button(settings.t("并排打开同一份 PDF", "Open Same PDF Side by Side")) {
+                tabs.select(tab)
+                tab.openSamePDFSideBySide()
+            }
+            .disabled(state.document == nil)
+            Button(settings.t("在右侧打开文件…", "Open File on Right…")) {
+                tabs.select(tab)
+                tab.promptOpenFileOnRight()
+            }
+            .disabled(!state.hasLoadedContent)
+        }
+        Divider()
         Button(settings.t("关闭标签页", "Close Tab")) { WindowRouter.shared.closeTab(tab, pane: pane) }
     }
 }
