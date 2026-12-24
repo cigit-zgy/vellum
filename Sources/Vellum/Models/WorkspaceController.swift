@@ -191,7 +191,8 @@ public final class WorkspaceController: ObservableObject {
         guard !isSplitViewActive, primaryState.document != nil, let url = primaryState.fileURL,
               let right = prepareRightPane(for: url) else { return }
         let pageIndex = max(0, min(primaryState.currentPageIndex, right.pageCount - 1))
-        let viewport = primaryState.captureViewportSnapshot() ?? primaryState.pendingRestorePosition
+        snapshotPanes([primaryState])
+        let viewport = primaryState.pendingRestorePosition
         let pageViewport = viewport.flatMap { $0.pageIndex == pageIndex ? $0 : nil }
         right.displayLayout = primaryState.displayLayout
         right.pendingRestorePosition = SavedPosition(
@@ -231,6 +232,7 @@ public final class WorkspaceController: ObservableObject {
             right.cleanup()
             return
         }
+        if previous == nil { snapshotPanes([primaryState]) }
         previous?.cleanup()
         splitState = right
         activePane = .right
