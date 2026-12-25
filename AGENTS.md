@@ -11,8 +11,7 @@ Vellum 是面向科研人员与 LaTeX / Typst 作者的 macOS 原生（`Swift 6`
    `./scripts/build_app.sh --skip-install`
 2. 运行 `VellumCore` 确定性属性、安全边界与性能基准测试套件（35 组）：
    `BIN_DIR=$(swift build --disable-sandbox -c release --show-bin-path) && swift build --disable-sandbox -c release --product VellumTestRunner && "$BIN_DIR/VellumTestRunner"`
-3. 打包自包含压缩磁盘镜像（输出至 `tmp/build/Vellum-<version>-macOS-arm64.dmg`）：
-   `./scripts/package_dmg.sh --skip-build --no-install`
+3. 构建并打包自包含压缩磁盘镜像：`./scripts/package_dmg.sh --no-install`。复用已构建的应用包时可加 `--skip-build`。默认输出带版本号的 `tmp/build/Vellum-<version>-macOS-arm64.dmg`，校验通过后更新主检出目录旁的 `Vellum-latest.dmg`。指定 `--output` 时仅使用指定路径。
 
 ## 标准目录职责契约
 
