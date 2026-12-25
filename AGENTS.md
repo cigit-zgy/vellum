@@ -11,7 +11,7 @@ Vellum 是面向科研人员与 LaTeX / Typst 作者的 macOS 原生（`Swift 6`
    `./scripts/build_app.sh --skip-install`
 2. 运行 `VellumCore` 确定性属性、安全边界与性能基准测试套件（35 组）：
    `BIN_DIR=$(swift build --disable-sandbox -c release --show-bin-path) && swift build --disable-sandbox -c release --product VellumTestRunner && "$BIN_DIR/VellumTestRunner"`
-3. 构建并打包自包含压缩磁盘镜像：`./scripts/package_dmg.sh --no-install`。复用已构建的应用包时可加 `--skip-build`。默认输出带版本号的 `tmp/build/Vellum-<version>-macOS-arm64.dmg`，校验通过后更新主检出目录旁的 `Vellum-latest.dmg`。指定 `--output` 时仅使用指定路径。
+3. 构建并打包自包含压缩磁盘镜像：`./scripts/package_dmg.sh --no-install`。复用已构建的应用包时可加 `--skip-build`。默认在 `tmp/build/` 生成带版本号的镜像，校验通过后更新主检出根目录的 `Vellum.dmg`。指定 `--output` 时仅使用指定路径。
 
 ## 标准目录职责契约
 
@@ -33,10 +33,11 @@ Vellum 是面向科研人员与 LaTeX / Typst 作者的 macOS 原生（`Swift 6`
 
 ## 根目录授权例外
 
-以下条目经用户明确授权保留于仓库根目录，以兼容 Swift Package Manager 原生编译与 GitHub 开源协议自动识别：
+以下条目经用户明确授权保留于仓库根目录：
 
 - `Package.swift`：2026-12-20 用户授权保留于根目录，Swift 6 原生包清单入口（定义 `VellumCore`、`Vellum` 与 `VellumTestRunner`）
 - `Sources`：2026-12-20 用户授权保留于根目录，SwiftPM 标准源码目录（含 `Sources/VellumCore` 单一真相源内核与 `Sources/Vellum` 原生桌面交互层）
 - `LICENSE`：2026-12-20 用户授权保留于根目录，MIT 开源许可证标准识别入口
 - `.build`：2026-12-20 用户授权保留于根目录（已入 `.gitignore`），SwiftPM 本地增量编译缓存目录
 - `.swiftpm`：2026-12-20 用户授权保留于根目录（已入 `.gitignore`），SwiftPM 与 Xcode 工作区本地状态目录
+- `Vellum.dmg`：2026-12-25 用户指定的最新版本地安装镜像，默认打包通过后更新（已入 `.gitignore`）
