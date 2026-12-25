@@ -2,6 +2,9 @@
 tmp/
 00_archive/
 
+# 用户指定的固定本地安装镜像
+/Vellum.dmg
+
 # SwiftPM 本地构建缓存与工程元数据（已在 AGENTS.md 登记根目录授权例外）
 .build/
 .swiftpm/
